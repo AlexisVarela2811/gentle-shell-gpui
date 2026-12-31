@@ -219,7 +219,7 @@ mod tests {
     }
 
     /// S7: a terminal left on another machine is listed in the sidebar, so
-    /// it stays.
+    /// it stays; so is one of this computer's by another of its addresses.
     #[gpui_kit::test]
     fn a_terminal_on_another_machine_is_no_welcome(cx: &mut TestAppContext) {
         let (workspace, mut cx) = nothing_open(cx);
@@ -234,6 +234,21 @@ mod tests {
             cx.update(|_, cx| remote::set_terminal_list(&served.1.fingerprint, left, cx));
             assert_eq!(says(&workspace, &mut cx), expected);
         }
+
+        let mut hello = plain::hello();
+        hello["instance"] = "run".into();
+        let there = served.1.fingerprint.as_str();
+        let _ends = [gentle_core::remote_machines::THIS_MACHINE, there].map(|machine| {
+            let (ours, theirs) = pair();
+            cx.update(|_, cx| remote::reconnect(machine, Some(ours), &hello, cx));
+            theirs
+        });
+        let left = vec![TerminalInfo {
+            terminal: "shell".into(),
+            cwd: "/srv/box".into(),
+        }];
+        cx.update(|_, cx| remote::set_terminal_list(there, left, cx));
+        assert_eq!(says(&workspace, &mut cx), Welcomes::No);
     }
 
     /// The shells of a machine that offers terminals are listed apart from its

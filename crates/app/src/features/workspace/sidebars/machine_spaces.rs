@@ -514,10 +514,17 @@ impl Workspace {
     }
 
     /// Follow Remote access: machines removed from the list, to forget their
-    /// workspaces, and the agents the servers list as failed.
+    /// workspaces, one found to be this computer, and the agents the servers list as failed.
     pub(in super::super) fn follow_machines(cx: &mut Context<Self>) -> Subscription {
         cx.observe_global::<remote::Remote>(|this, cx| {
             this.forget_removed_machine_spaces(cx);
+            // Found to be this computer, it isn't there to be selected.
+            if (this.selected_machine.as_deref())
+                .is_some_and(|machine| remote::is_this_computer(machine, cx))
+            {
+                this.selected_machine = None;
+                cx.notify();
+            }
             this.sync_marks(cx);
         })
     }

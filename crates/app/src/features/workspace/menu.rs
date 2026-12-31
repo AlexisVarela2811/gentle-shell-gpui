@@ -519,10 +519,8 @@ impl Workspace {
         let machines: Vec<_> = crate::features::remote::get(cx)
             .map(|state| {
                 state
-                    .machines()
-                    .iter()
                     // This machine's sessions are the workspaces' tabs.
-                    .filter(|m| gentle_core::remote_machines::in_machines(&m.saved))
+                    .other_machines()
                     .map(|m| {
                         let sessions: Vec<_> = m
                             .sessions
@@ -602,10 +600,8 @@ impl Workspace {
                             .icon(Icon::new(IconName::Server))
                             .checked(on_machine)
                             .on_click(move |_, _, cx| {
-                                let _ = weak.update(cx, |ws, cx| {
-                                    ws.selected_machine = Some(machine.clone());
-                                    cx.notify();
-                                });
+                                let _ = weak
+                                    .update(cx, |ws, cx| ws.select_machine(machine.clone(), cx));
                             }),
                     );
                     for (at, label) in sessions {
