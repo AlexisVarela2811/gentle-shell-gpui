@@ -96,7 +96,7 @@ impl Workspace {
                 let bounded = !searching && self.spaces.len() > 1;
                 let mut guide = v_flex()
                     .id(("accordion-tabs", space.index))
-                    .track_scroll(&self.tab_list.group_scroll(space.index))
+                    .track_scroll(&self.tab_list.group_scroll(self.spaces[space.index].id))
                     .when(bounded, |guide| {
                         guide
                             .max_h(rems(GROUP_MAX_HEIGHT / 16.))

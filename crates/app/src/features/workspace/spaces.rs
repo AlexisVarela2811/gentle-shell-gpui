@@ -571,6 +571,7 @@ impl Workspace {
         let space = self.spaces.remove(index);
         self.remember_folder(space.root.clone());
         self.forget_closed_in(index);
+        self.tab_list.forget_group(space.id);
         for tab in space.tabs {
             for pane in tab.leaves() {
                 // An agent a server runs is left running there, detached,
