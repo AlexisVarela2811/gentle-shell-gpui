@@ -166,6 +166,7 @@ fn the_plan_limits_an_agent_tells_show(cx: &mut TestAppContext) {
         });
         played.settle(&view, cx);
         assert!(!drawn(cx, "plan-limits-chip"));
+        assert_eq!(drawn(cx, "plan-limits-waiting"), agent == Agent::Claude);
         assert!(played.sent_of("desktop").is_empty());
         let limits = json!([{"name": "claude", "limitReached": false, "windows": [{"label": "7d",
             "usedPercent": 23, "windowSeconds": 604_800, "resetAt": null}]}]);
@@ -178,6 +179,7 @@ fn the_plan_limits_an_agent_tells_show(cx: &mut TestAppContext) {
         played.session.deliver(&relay::event(SESSION, widget));
         played.settle(&view, cx);
         assert!(drawn(cx, "plan-limits-chip"), "{provider}");
+        assert!(!drawn(cx, "plan-limits-waiting"));
     }
 }
 

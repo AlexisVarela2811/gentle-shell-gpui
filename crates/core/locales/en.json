@@ -1397,6 +1397,7 @@
   "session.plan.stale": "stale",
   "session.plan.title": "Plan usage limits",
   "session.plan.unavailable": "unavailable",
+  "session.plan.waiting": "Waiting for plan data",
   "session.plan.updating": "updating…",
   "session.plan.with_plan.prefix": "Plan usage limits ·",
   "session.sleep.asleep": "Asleep",

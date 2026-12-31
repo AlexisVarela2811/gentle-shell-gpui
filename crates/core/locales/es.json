@@ -1397,6 +1397,7 @@
   "session.plan.stale": "desactualizado",
   "session.plan.title": "Límites de uso del plan",
   "session.plan.unavailable": "no disponible",
+  "session.plan.waiting": "Esperando datos del plan",
   "session.plan.updating": "actualizando…",
   "session.plan.with_plan.prefix": "Límites de uso del plan ·",
   "session.sleep.asleep": "En reposo",
