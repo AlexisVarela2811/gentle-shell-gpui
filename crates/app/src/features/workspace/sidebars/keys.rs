@@ -44,9 +44,9 @@ pub(in super::super) struct TabList {
     browsing: Option<(Option<usize>, Option<FocusHandle>)>,
     /// The highlight moved: scroll it into view when it is next laid out.
     reveal: Rc<Cell<bool>>,
-    /// Each workspace's own tab list, which scrolls inside the Accordion
-    /// once it is taller than its share.
-    groups: RefCell<HashMap<usize, ScrollHandle>>,
+    /// Each workspace's own tab list, by the workspace's id, which scrolls
+    /// inside the Accordion once it is taller than its share.
+    groups: RefCell<HashMap<u64, ScrollHandle>>,
     /// The horizontal tab strip's scroll.
     pub(in super::super) strip: ScrollHandle,
     /// The compact rail's scroll.
@@ -107,9 +107,14 @@ impl TabList {
         }
     }
 
-    /// Workspace `space`'s own tab list scroll.
-    pub(super) fn group_scroll(&self, space: usize) -> ScrollHandle {
-        self.groups.borrow_mut().entry(space).or_default().clone()
+    /// The own tab list scroll of the workspace with this id.
+    pub(super) fn group_scroll(&self, id: u64) -> ScrollHandle {
+        self.groups.borrow_mut().entry(id).or_default().clone()
+    }
+
+    /// The workspace with this id is gone, and its scroll with it.
+    pub(in super::super) fn forget_group(&self, id: u64) {
+        self.groups.borrow_mut().remove(&id);
     }
 
     pub(super) fn browsing(&self) -> bool {
@@ -453,7 +458,7 @@ impl Workspace {
             }
             // A long workspace scrolls on its own unless a search lists all.
             TabLayout::Vertical if self.spaces.len() > 1 && !self.searching(cx) => (
-                self.tab_list.group_scroll(space),
+                self.tab_list.group_scroll(self.spaces[space].id),
                 TabListKind::Accordion,
                 Some(space),
             ),
@@ -496,7 +501,7 @@ impl Workspace {
     /// the whole list scrolls to that.
     pub(super) fn reveal_highlight(&self, space: usize) -> impl IntoElement {
         let (scroll, reveal) = (self.tab_list.scroll.clone(), self.tab_list.reveal.clone());
-        let group = self.tab_list.group_scroll(space);
+        let group = self.tab_list.group_scroll(self.spaces[space].id);
         canvas(
             move |mut row, window, _| {
                 if !reveal.take() {
@@ -715,7 +720,7 @@ mod tests {
             }
         });
         draw(cx);
-        let list = ws.read_with(cx, |ws, _| ws.tab_list.group_scroll(1));
+        let list = ws.read_with(cx, |ws, _| ws.tab_list.group_scroll(ws.spaces[1].id));
         list.set_offset(point(px(0.), px(-200.)));
         draw(cx);
         let (id, before) = first_in_view(&ws, 1, &list, cx);
@@ -793,7 +798,7 @@ mod tests {
             ws.spaces[1].tabs.extend((30..80).map(saved));
         });
         draw(cx);
-        let list = ws.read_with(cx, |ws, _| ws.tab_list.group_scroll(1));
+        let list = ws.read_with(cx, |ws, _| ws.tab_list.group_scroll(ws.spaces[1].id));
         list.set_offset(point(px(0.), px(-200.)));
         draw(cx);
         ws.update(cx, |ws, cx| ws.toggle_sidebar_space(1, cx));
@@ -913,7 +918,9 @@ mod tests {
             ws.spaces[1].tabs.extend((30..80).map(saved));
         });
         draw(cx);
-        let lists = ws.read_with(cx, |ws, _| [0, 1].map(|s| ws.tab_list.group_scroll(s)));
+        let lists = ws.read_with(cx, |ws, _| {
+            [0, 1].map(|s| ws.tab_list.group_scroll(ws.spaces[s].id))
+        });
         lists
             .iter()
             .for_each(|l| l.set_offset(point(px(0.), px(-200.))));
@@ -933,6 +940,56 @@ mod tests {
                 "{before:?} -> {after:?}"
             );
         }
+    }
+
+    /// Issue #1235: moving a workspace, or removing the one before it, keeps
+    /// each workspace's own list where it was scrolled.
+    #[::gpui::test]
+    fn a_moved_workspace_keeps_its_own_scroll(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            ws.spaces[0].tabs.extend((130..180).map(saved));
+            ws.spaces[1].tabs.extend((30..80).map(saved));
+            let mut third = Space::new("C".into(), std::env::temp_dir());
+            third.sidebar_expanded = true;
+            third.tabs = (230..280).map(saved).collect();
+            ws.spaces.push(third);
+        });
+        draw(cx);
+        let scroll = |ws: &Workspace, space: usize| ws.tab_list.group_scroll(ws.spaces[space].id);
+        // How far down each workspace's list is drawn, by name.
+        let scrolled = |cx: &mut VisualTestContext| {
+            draw(cx);
+            ws.read_with(cx, |ws, _| {
+                let rows = ws.tab_list.rows.borrow();
+                let mut drawn: Vec<_> = (0..ws.spaces.len())
+                    .map(|space| {
+                        let top = ws.spaces[space].tabs.iter().filter_map(|t| rows.get(&t.id));
+                        let top = top
+                            .map(|row| row.top())
+                            .min_by(|a, b| a.partial_cmp(b).unwrap());
+                        let list = scroll(ws, space).bounds().top();
+                        (ws.spaces[space].name.clone(), (list - top.unwrap()).round())
+                    })
+                    .collect();
+                drawn.sort_by(|a, b| a.0.cmp(&b.0));
+                drawn
+            })
+        };
+        ws.read_with(cx, |ws, _| {
+            scroll(ws, 1).set_offset(point(px(0.), px(-200.)));
+            scroll(ws, 2).set_offset(point(px(0.), px(-90.)));
+        });
+        let before = scrolled(cx);
+        assert!(
+            before[1].1 > before[2].1 && before[2].1 > before[0].1,
+            "B and C are scrolled apart: {before:?}"
+        );
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.drop_workspace_on_row(1, 0, window, cx)));
+        assert_eq!(scrolled(cx), before, "B dragged above A");
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.delete_workspace(1, window, cx)));
+        assert_eq!(scrolled(cx), before[1..], "A removed");
     }
 
     /// While a search lists every match, the whole list scrolls, and that

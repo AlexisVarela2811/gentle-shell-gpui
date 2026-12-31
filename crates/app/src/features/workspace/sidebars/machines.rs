@@ -820,7 +820,10 @@ impl Workspace {
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, window, cx| this.open_remote_access(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_remote_access(window, cx)
+                }),
             )
             .child(
                 h_flex()
