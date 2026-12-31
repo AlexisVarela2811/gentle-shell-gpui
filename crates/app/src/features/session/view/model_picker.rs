@@ -68,18 +68,27 @@ impl SessionView {
         let agent = Agent::of_provider(&provider).filter(|_| missing.sign_in);
         let sign_in = agent.map(|agent| {
             let selector = format!("model-sign-in-{provider}");
-            h_flex().child(
-                div().debug_selector(move || selector.clone()).child(
-                    Button::new(SharedString::from(format!("sign-in-{provider}")))
-                        .small()
-                        .icon(Icon::new(IconName::LogIn))
-                        .label(language::text(cx, "providers.sign_in"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.set_model_picker(false, window, cx);
-                            cx.emit(crate::features::session::SessionEvent::SignIn(agent));
-                        })),
-                ),
-            )
+            let privacy = if agent == Agent::Claude {
+                "model-privacy-claude"
+            } else {
+                "model-privacy-antigravity"
+            };
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .child(
+                    div().debug_selector(move || selector.clone()).child(
+                        Button::new(SharedString::from(format!("sign-in-{provider}")))
+                            .small()
+                            .icon(Icon::new(IconName::LogIn))
+                            .label(language::text(cx, "providers.sign_in"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_model_picker(false, window, cx);
+                                cx.emit(crate::features::session::SessionEvent::SignIn(agent));
+                            })),
+                    ),
+                )
+                .child(crate::features::settings::privacy_link(privacy, cx))
         });
         let selector = format!("model-missing-{provider}");
         v_flex()

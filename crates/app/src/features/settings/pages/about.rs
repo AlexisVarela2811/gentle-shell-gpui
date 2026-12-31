@@ -40,6 +40,18 @@ fn link(id: &'static str, label: String, url: &'static str) -> ActionButton {
         .on_click(move |_, _, cx| cx.open_url(url))
 }
 
+/// Keep the current editor or sign-in flow open while reading the same guidance.
+pub(crate) fn privacy_link(id: &'static str, cx: &App) -> ActionButton {
+    link(
+        id,
+        language::text(cx, "settings.about.use"),
+        "https://github.com/Gentleman-Programming/gentle-shell-gpui/blob/c82eb74ff3c660682d7886b7027e320ad9334936/docs/privacy.md#subscription-agents",
+    )
+    .ghost()
+    .xsmall()
+    .debug_selector(move || id.into())
+}
+
 pub(super) fn about_section(cx: &App) -> Div {
     section(IconName::Info, "Gentle Shell")
         .child(row(

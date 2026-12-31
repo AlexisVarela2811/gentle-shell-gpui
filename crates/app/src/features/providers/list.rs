@@ -75,8 +75,16 @@ impl ProvidersView {
             && let Some(key) = use_notice
         {
             column = column.child(
-                notice(IconName::Info, ui::muted(), language::text(cx, key))
-                    .debug_selector(move || key.into()),
+                v_flex()
+                    .items_start()
+                    .child(
+                        notice(IconName::Info, ui::muted(), language::text(cx, key))
+                            .debug_selector(move || key.into()),
+                    )
+                    .child(crate::features::settings::privacy_link(
+                        "providers-privacy",
+                        cx,
+                    )),
             );
         }
         for (title, list) in groups {

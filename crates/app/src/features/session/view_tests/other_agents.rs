@@ -655,6 +655,9 @@ fn the_picker_says_why_a_providers_models_are_missing(cx: &mut TestAppContext) {
                 let whole = cx.debug_bounds("model-missing-antigravity").unwrap();
                 let notice = cx.debug_bounds("model-use-antigravity").unwrap();
                 let copy = cx.debug_bounds("model-sign-in-antigravity").unwrap();
+                let link = cx.debug_bounds("model-privacy-antigravity").unwrap();
+                assert!(link.left() >= whole.left() && link.right() <= whole.right());
+                assert!(copy.right() <= link.left() || copy.bottom() <= link.top());
                 assert!(notice.top() >= whole.top() && notice.bottom() <= copy.top());
                 assert!(notice.left() >= whole.left() && notice.right() <= whole.right());
                 assert!(copy.left() > whole.left() && copy.right() <= whole.right());

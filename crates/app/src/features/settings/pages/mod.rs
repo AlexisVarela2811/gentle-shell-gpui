@@ -14,6 +14,8 @@ mod integrations;
 mod remote_access;
 mod updates;
 
+pub(crate) use about::privacy_link;
+
 use super::{SettingsView, models, navigation::SettingsPage, snapshot::Snapshot};
 use crate::shared::{language, ui};
 use gpui_kit::component::spinner::Spinner;

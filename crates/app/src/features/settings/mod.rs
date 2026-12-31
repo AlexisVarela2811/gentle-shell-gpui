@@ -58,6 +58,7 @@ mod workspaces;
 
 pub use claude::forget_claude_auth;
 pub use events::SettingsEvent;
+pub(crate) use pages::privacy_link;
 pub use snapshot::npm_name;
 
 use navigation::SettingsPage;

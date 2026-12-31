@@ -598,6 +598,24 @@ impl ProfilesView {
                     )
                     .child(self.render_all(cx))
                     .children(jobs)
+                    .child(
+                        h_flex()
+                            .px_1()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(ui::muted())
+                                    .whitespace_normal()
+                                    .child(language::text(cx, "profiles.table.providers")),
+                            )
+                            .child(crate::features::settings::privacy_link(
+                                "profiles-privacy",
+                                cx,
+                            )),
+                    )
                     .child(self.render_facts(cx)),
             )
             .into_any_element()

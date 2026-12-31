@@ -640,6 +640,8 @@ fn the_orchestrator_on_antigravity_says_rdd_doesnt_run(cx: &mut TestAppContext) 
         draw(cx);
         assert_eq!(noted(NO_RDD, cx), 1, "{width} at {rem}");
         let pane = cx.debug_bounds("profiles-editor-pane").unwrap();
+        let privacy = cx.debug_bounds("profiles-privacy").unwrap();
+        assert!(privacy.left() >= pane.left() && privacy.right() <= pane.right());
         let note = cx.debug_bounds("orchestrator-no-rdd").unwrap();
         assert!(note.left() >= pane.left() && note.right() <= pane.right());
         assert!(note.bottom() <= pane.bottom(), "in view at {width}, {rem}");
