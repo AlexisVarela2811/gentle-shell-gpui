@@ -136,6 +136,8 @@ or tailscale://host with --tailnet.
 ";
 
 fn main() -> ExitCode {
+    // SAFETY: the first statement of `main`: no other thread runs yet.
+    unsafe { pi_rpc::drop_relative_path_entries() };
     let command = std::env::args().nth(1).unwrap_or_default();
     let result = match command.as_str() {
         "version" | "--version" | "-V" => {

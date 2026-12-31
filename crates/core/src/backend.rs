@@ -300,11 +300,24 @@ pub fn is_windows_file(path: &str) -> bool {
 }
 
 /// The PATH [`path_probe`] printed, fenced from anything the rc files wrote.
+/// Only its absolute folders: agents start in the project's, where a relative
+/// or empty entry would find the project's own `gentle-shell` or `node`. With
+/// none, the system's: no PATH at all would leave the one the backend has,
+/// where such entries may be.
 pub fn parse_path_probe(out: &str) -> Option<String> {
     let start = out.find(PATH_START)? + PATH_START.len();
     let end = out[start..].find(PATH_END)? + start;
-    let path = out[start..end].trim();
-    (!path.is_empty()).then(|| path.to_string())
+    let printed = out[start..end].trim();
+    if printed.is_empty() {
+        return None;
+    }
+    let dirs = printed.split(':').filter(|dir| dir.starts_with('/'));
+    let path = dirs.collect::<Vec<_>>().join(":");
+    Some(if path.is_empty() {
+        "/usr/bin:/bin".to_string()
+    } else {
+        path
+    })
 }
 
 /// The [`LOGIN_VARS`] [`path_probe`] printed that have a value. A proxy's
@@ -765,6 +778,15 @@ mod tests {
         assert_eq!(
             parse_path_probe(out).as_deref(),
             Some("/home/ana/.nvm/bin:/usr/bin")
+        );
+        // A relative or empty entry there would be the project's folder.
+        assert_eq!(
+            parse_path_probe("__GENTLE_PATH_START__.:/a::b/c:/d:__GENTLE_PATH_END__").as_deref(),
+            Some("/a:/d")
+        );
+        assert_eq!(
+            parse_path_probe("__GENTLE_PATH_START__tools:.:__GENTLE_PATH_END__").as_deref(),
+            Some("/usr/bin:/bin")
         );
         assert_eq!(parse_path_probe("no markers"), None);
         assert_eq!(
