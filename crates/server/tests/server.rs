@@ -5508,9 +5508,11 @@ tell() {
   printf '{"type":"%s","%s":{"role":"custom","details":{"%s":{"%s":"%s","status":"%s"}}}}\n' "$@"
 }
 play() {
-  steps=$(cat "$1" 2>/dev/null)
+  steps="$(cat "$1" 2>/dev/null) "
   rm -f "$1"
-  for step in $steps; do printf '%s ' "$step" >> "$1-begun"; case $step in
+  # Not `for step in $steps`: macOS's bash 3.2 plays the exit inside the
+  # `IFS= read` below, where nothing splits.
+  while [ -n "${steps% }" ]; do step=${steps%% *}; steps=${steps#* }; printf '%s ' "$step" >> "$1-begun"; case $step in
     start) printf '{"type":"agent_start"}\n' ;;
     settle) printf '{"type":"agent_settled","aborted":false}\n' ;;
     aborted) printf '{"type":"agent_settled","aborted":true}\n' ;;
