@@ -187,6 +187,9 @@ pub struct BrowserCard {
 
 pub enum PaletteEvent {
     Run(PaletteAction),
+    /// The inline rename closed, committed or not: the workspaces may have
+    /// changed behind it, so the list wants them as they are now.
+    RenameClosed,
     Close,
 }
 
@@ -468,6 +471,16 @@ impl PaletteView {
             .collect()
     }
 
+    /// The names of the workspaces listed now, in order.
+    #[cfg(test)]
+    pub(crate) fn listed_workspaces(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|row| row.workspace.is_some())
+            .map(|row| row.title.clone())
+            .collect()
+    }
+
     pub fn category(&self) -> Category {
         self.category
     }
@@ -480,7 +493,9 @@ impl PaletteView {
     ) {
         self.category = category;
         self.selected = 0;
-        self.renaming = None;
+        if self.renaming.take().is_some() {
+            cx.emit(PaletteEvent::RenameClosed);
+        }
         self.scroll.scroll_to_item(0);
         let placeholder = category.placeholder(cx);
         self.query.update(cx, |state, cx| {
@@ -493,11 +508,21 @@ impl PaletteView {
 
     /// The workspaces changed while the switcher is open (an agent started,
     /// finished or asked something): re-list them in place.
-    pub fn set_workspaces(&mut self, workspaces: Vec<WorkspaceRow>, cx: &mut Context<Self>) {
+    pub fn set_workspaces(
+        &mut self,
+        workspaces: Vec<WorkspaceRow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.workspaces = workspaces;
-        // The field goes with its workspace.
-        self.renaming
+        // The field goes with its workspace, and leaves the keyboard it had
+        // to the search field.
+        let gone = self
+            .renaming
             .take_if(|renaming| !self.workspaces.iter().any(|w| w.id == renaming.id));
+        if gone.is_some_and(|gone| gone.input.focus_handle(cx).is_focused(window)) {
+            self.query.update(cx, |state, cx| state.focus(window, cx));
+        }
         self.refresh_rows(cx);
         cx.notify();
     }

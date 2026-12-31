@@ -78,12 +78,14 @@ impl Workspace {
             window,
             |this, view, event: &PaletteEvent, window, cx| match event {
                 PaletteEvent::Close => this.close_overlay(window, cx),
-                PaletteEvent::Run(PaletteAction::RenameWorkspace { id, name }) => {
-                    // Renaming happens in place; the switcher stays open and
-                    // lists the names as they are now.
-                    this.rename_workspace_by_id(*id, name.clone(), cx);
+                PaletteEvent::RenameClosed => {
                     let rows = this.workspace_rows(cx);
-                    view.update(cx, |view, cx| view.set_workspaces(rows, cx));
+                    view.update(cx, |view, cx| view.set_workspaces(rows, window, cx));
+                }
+                PaletteEvent::Run(PaletteAction::RenameWorkspace { id, name }) => {
+                    // Renaming happens in place; the switcher stays open, and
+                    // lists the new name on `RenameClosed`.
+                    this.rename_workspace_by_id(*id, name.clone(), cx);
                 }
                 PaletteEvent::Run(PaletteAction::ForgetFolder(folder)) => {
                     // Removed in place too; the switcher stays open.

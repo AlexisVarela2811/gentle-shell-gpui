@@ -518,8 +518,9 @@ mod tests {
         );
     }
 
-    /// Issue #1235: a rename whose workspace is gone from a refreshed list
-    /// ends, so the keys act on the rows shown; another's stays open.
+    /// Issue #1235: a refreshed list without the workspace being renamed ends
+    /// the rename and gives the keyboard to the search field; one that still
+    /// has it leaves the field typing.
     #[gpui::test]
     fn a_rename_ends_with_its_workspace(cx: &mut TestAppContext) {
         let row = |index: usize, id: u64| WorkspaceRow {
@@ -532,13 +533,48 @@ mod tests {
         };
         let rows = vec![row(0, 10), row(1, 11), row(2, 12)];
         let (view, cx) = open(cx, Category::Workspaces, rows, Vec::new());
-        view.update_in(cx, |this, window, cx| {
-            this.start_rename(12, window, cx);
-            this.set_workspaces(vec![row(0, 10), row(1, 12)], cx);
-            assert!(this.renaming.is_some(), "12 only moved");
-            this.set_workspaces(vec![row(0, 10)], cx);
-            assert!(this.renaming.is_none(), "12 is gone");
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = ran.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
         });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        // The field open on 12, then a refresh with `rows`.
+        let refresh_renaming = |rows: Vec<WorkspaceRow>, cx: &mut VisualTestContext| {
+            view.update_in(cx, |this, window, cx| this.start_rename(12, window, cx));
+            draw(cx);
+            view.update_in(cx, |this, window, cx| this.set_workspaces(rows, window, cx));
+            draw(cx);
+        };
+
+        refresh_renaming(vec![row(0, 10), row(1, 12)], cx);
+        cx.simulate_input("New");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(query(&view, cx), "", "the field kept the keyboard");
+        assert_eq!(
+            ran.borrow_mut().drain(..).collect::<Vec<_>>(),
+            [PaletteAction::RenameWorkspace {
+                id: 12,
+                name: "New".into()
+            }]
+        );
+
+        refresh_renaming(vec![row(0, 10), row(1, 11)], cx);
+        cx.simulate_input("w1");
+        assert_eq!(query(&view, cx), "w1", "the search field has the keyboard");
+        // From Create workspace “w1” to w10.
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(*ran.borrow(), [PaletteAction::SwitchWorkspace(0)]);
     }
 
     /// Recent folders follow the workspaces in their own group, most recent
@@ -652,7 +688,7 @@ mod tests {
             cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
                 seen.borrow_mut().push(match event {
                     PaletteEvent::Run(action) => Some(action.clone()),
-                    PaletteEvent::Close => None,
+                    PaletteEvent::RenameClosed | PaletteEvent::Close => None,
                 });
             })
             .detach();

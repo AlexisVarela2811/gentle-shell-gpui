@@ -301,11 +301,11 @@ fn command_root(root: PathBuf) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Category, Command, Create, CreateOutcome, Output, PaneKind, PaneTree, Rename,
-        RenameOutcome, SessionView, Space, protocol, workspaces,
+        Category, Command, Create, CreateOutcome, Output, Overlay, PaneKind, PaneTree, Rename,
+        RenameOutcome, SessionView, Space, Workspace, protocol, workspaces,
     };
     use crate::features::workspace::menu::WorkspaceMenuSource;
-    use gpui_kit::{AppContext as _, Modifiers, TestAppContext, VisualTestContext};
+    use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
     use pi_rpc::workspace_ipc::SelectedWorkspace;
     use std::path::Path;
 
@@ -924,17 +924,15 @@ mod tests {
     const B: (&str, &str) = ("palette-row-1", "palette-rename-1");
     const C: (&str, &str) = ("palette-row-2", "palette-rename-2");
 
-    /// Workspaces A (shown), B, C and D with the switcher open: their names
-    /// after typing `typed` in the rename field of `row` and Enter. `behind`
-    /// runs with the field open or, when `early`, before its pencil is
-    /// clicked.
-    fn names_after_switcher_rename(
+    /// Workspaces A (shown), B, C and D with the switcher open and the rename
+    /// field of `row` in it. `behind` runs with the field open or, when
+    /// `early`, before its pencil is clicked.
+    fn switcher_renaming(
         cx: &mut TestAppContext,
         row: (&'static str, &'static str),
-        typed: &str,
         early: bool,
         behind: Command,
-    ) -> Vec<String> {
+    ) -> (Entity<Workspace>, VisualTestContext) {
         let spaces = ["A", "B", "C", "D"]
             .map(|name| Space::new(name.into(), std::env::temp_dir()))
             .into();
@@ -979,11 +977,24 @@ mod tests {
         if !early {
             run(&mut cx);
         }
+        (ws, cx)
+    }
+
+    /// The workspaces' names after typing `typed` in [`switcher_renaming`]'s
+    /// field and Enter.
+    fn names_after_switcher_rename(
+        cx: &mut TestAppContext,
+        row: (&'static str, &'static str),
+        typed: &str,
+        early: bool,
+        behind: Command,
+    ) -> Vec<String> {
+        let (ws, mut cx) = switcher_renaming(cx, row, early, behind);
         if !typed.is_empty() {
             cx.simulate_input(typed);
         }
         cx.simulate_keystrokes("enter");
-        draw(&mut cx);
+        cx.run_until_parked();
         ws.read_with(&cx, |ws, _| {
             ws.spaces.iter().map(|space| space.name.clone()).collect()
         })
@@ -1035,6 +1046,44 @@ mod tests {
                 ["A", "B", "Outside", "D"],
                 "renamed before the pencil: {early}"
             );
+        }
+    }
+
+    /// Issue #1235: however the switcher's field closes without a rename, the
+    /// switcher lists the name given outside meanwhile, and saves nothing.
+    #[gpui::test]
+    fn a_switcher_rename_that_changes_nothing_lists_the_outside_name(cx: &mut TestAppContext) {
+        for close in ["enter", "escape", "another category"] {
+            let rename = Command::Rename {
+                name: "C".into(),
+                new_name: "Outside".into(),
+            };
+            let (ws, mut cx) = switcher_renaming(cx, C, false, rename);
+            let switcher = ws.update(&mut cx, |ws, _| {
+                // The rename outside scheduled its own save.
+                ws.save_task = None;
+                let Some((Overlay::Palette(view), _)) = &ws.overlay else {
+                    panic!("the switcher is open");
+                };
+                view.clone()
+            });
+            if close == "another category" {
+                switcher.update_in(&mut cx, |view, window, cx| {
+                    view.set_category(Category::Workspaces, window, cx)
+                });
+            } else {
+                cx.simulate_keystrokes(close);
+            }
+            cx.run_until_parked();
+            assert_eq!(
+                switcher.read_with(&cx, |view, _| view.listed_workspaces()),
+                ["A", "B", "Outside", "D"],
+                "closed by {close}"
+            );
+            ws.read_with(&cx, |ws, _| {
+                assert!(ws.overlay.is_some(), "{close} closed the switcher");
+                assert!(ws.save_task.is_none(), "{close} saved");
+            });
         }
     }
 

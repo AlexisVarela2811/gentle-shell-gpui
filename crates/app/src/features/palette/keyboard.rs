@@ -123,6 +123,7 @@ impl PaletteView {
                 name: name.to_string(),
             }));
         }
+        cx.emit(PaletteEvent::RenameClosed);
         self.query.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
     }
