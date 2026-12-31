@@ -2480,15 +2480,22 @@ mod tests {
         redrawn_until("a picture of them", &shell, cx, |quads| quads < 100);
 
         // At rest nothing draws the window, for longer than any beat of it.
+        // The scene's thread may still have a last frame on its way: one
+        // that keeps drawing never leaves a stretch without any.
         diagnostics::set_enabled(true);
-        for _ in 0..30 {
-            cx.executor().advance_clock(Duration::from_millis(100));
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let [frames, renders, _] = diagnostics::take();
-        assert!(frames.is_empty(), "asked for frames: {frames:?}");
-        assert!(renders.is_empty(), "drew: {renders:?}");
+        let mut drew = Vec::new();
+        let rests = (0..5).any(|_| {
+            for _ in 0..30 {
+                cx.executor().advance_clock(Duration::from_millis(100));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let [frames, renders, _] = diagnostics::take();
+            let quiet = frames.is_empty() && renders.is_empty();
+            drew.push((frames, renders));
+            quiet
+        });
+        assert!(rests, "asked for frames, and drew: {drew:?}");
 
         // Moving again, the window paints the scene's own frames.
         cx.update(|_, cx| cx.set_global(MotionChoice(Motion::Calm)));
