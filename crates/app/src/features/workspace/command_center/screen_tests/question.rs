@@ -265,3 +265,60 @@ fn a_choice_says_what_the_agent_told_about_it(cx: &mut TestAppContext) {
     home.redraw();
     home.quiet_about("Drafts get lost");
 }
+
+/// The cards the app knows are read in its language, in the list, in the
+/// panel and in what it says went, and answer with the agent's own option,
+/// byte for byte. One it doesn't know is shown as it came.
+#[gpui::test]
+fn a_known_card_is_in_the_users_language(cx: &mut TestAppContext) {
+    let trust = "Trust this folder? It has its own Claude settings, which can run commands on this \
+        computer.\n/repo";
+    let mut home = Home::new(cx);
+    home.cx
+        .update(|_, cx| crate::shared::language::use_for_test("es", cx));
+    home.ask(
+        ONE,
+        "a",
+        titled(
+            "Allow Write? /w/a.txt",
+            &["Allow once", "Allow for this session", "Deny"],
+        ),
+    );
+    home.ask(TWO, "b", titled(trust, &["Trust", "Don't trust"]));
+    home.ask(
+        THREE,
+        "c",
+        titled("Allow Write? /w/a.txt", &["Allow once", "Remember"]),
+    );
+    home.redraw();
+    home.says("1. ¿Permitir Write? /w/a.txt");
+    home.says("2. ¿Confías en esta carpeta?");
+    home.says("3. Allow Write? /w/a.txt");
+    home.click("command-center-row-1");
+    home.redraw();
+    for shown in [
+        "¿Permitir Write? /w/a.txt",
+        "Permitir una vez",
+        "Permitir durante esta sesión",
+        "Denegar",
+    ] {
+        home.says(shown);
+    }
+    home.quiet_about("Allow");
+    home.click("command-center-option-1");
+    assert_eq!(home.sent(ONE, 1), [json!(["a", "Allow for this session"])]);
+    // The next one opens, under what went.
+    home.redraw();
+    home.says("Permitir durante esta sesión");
+    home.says("Tiene sus propios ajustes de Claude");
+    home.says("No confiar");
+    home.quiet_about("Trust");
+    home.click("command-center-option-1");
+    assert_eq!(home.sent(TWO, 1), [json!(["b", "Don't trust"])]);
+    home.redraw();
+    home.says("Allow Write? /w/a.txt");
+    home.says("Allow once");
+    home.says("Remember");
+    home.click("command-center-option-0");
+    assert_eq!(home.sent(THREE, 1), [json!(["c", "Allow once"])]);
+}

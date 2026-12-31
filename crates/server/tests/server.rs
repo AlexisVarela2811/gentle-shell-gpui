@@ -10272,6 +10272,10 @@ fn phone_private_bot_intake_is_owner_only_and_only_records_queued_work() {
     let texts: Value = serde_json::from_str(texts.split_once("</script>").unwrap().0).unwrap();
     assert_eq!(texts["en"]["phone.bots.queued"], "Queued");
     assert_eq!(texts["es"]["phone.bots.queued"], "En cola");
+    // The cards it knows, by the words the agents ask them in.
+    assert_eq!(texts["en"]["session.permission.once"], "Allow once");
+    assert_eq!(texts["es"]["session.permission.once"], "Permitir una vez");
+    assert_eq!(texts["es"]["session.trust.yes"], "Confiar");
 
     let bots = "/api/bots?machine=this";
     let assignments = "/api/bot-assignments";

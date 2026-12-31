@@ -285,6 +285,8 @@ fn localized_index(template: &[u8]) -> &[u8] {
                     key.starts_with("phone.bots.")
                         || key.starts_with("phone.ui.")
                         || key.starts_with("bots.status.")
+                        || key.starts_with("session.permission.")
+                        || key.starts_with("session.trust.")
                         || matches!(
                             key.as_str(),
                             "bots.title"

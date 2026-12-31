@@ -22,15 +22,18 @@ export function useShell(root, bar) {
 // The phone's own words come from the catalog the host puts in the page
 // (crates/core/locales, `phone.ui.*`); a text the catalog lacks reads as its key.
 let words = null;
-export function useTexts(catalog) {
+let english = null; // the words the agents ask their cards in
+export function useTexts(catalog, wire = catalog) {
   words = catalog;
+  english = wire;
   setCopyLabels({ copy: ui('copy_code'), copied: ui('copied') });
 }
 function ui(name, vars = {}) {
   const text = (words || botTexts)?.[`phone.ui.${name}`] ?? name;
   // In one pass: what a value says is never taken for a place or a pattern.
-  return text.replace(/\{(\w+)\}/g, (all, k) => (k in vars ? String(vars[k]) : all));
+  return fill(text, vars);
 }
+const fill = (text, vars) => text.replace(/\{(\w+)\}/g, (all, k) => (k in vars ? String(vars[k]) : all));
 
 // ---------------------------------------------------------------------------
 // Formatting
@@ -3277,7 +3280,7 @@ export function center(was) {
     if (!q?.req.here) {
       const reading = q && online(machine) && unread(q);
       const told = q && details?.data?.dialog?.id === q.req.id;
-      return h('div', { class: 'ask' }, about?.of > 1 && h('p', { class: 'qh' }, ui('center_question_of', about)), h('p', { class: 'q' }, q ? q.req.title : ui('center_unsaid')), aboutQuestion(about), about?.descriptions && h('ul', { class: 'ask-options' }, Object.entries(about.descriptions).map(([label, text]) => h('li', {}, h('b', {}, label), text && ` ${text}`))),
+      return h('div', { class: 'ask' }, about?.of > 1 && h('p', { class: 'qh' }, ui('center_question_of', about)), h('p', { class: 'q' }, q ? shownCard(q.req).title : ui('center_unsaid')), aboutQuestion(about), about?.descriptions && h('ul', { class: 'ask-options' }, Object.entries(about.descriptions).map(([label, text]) => h('li', {}, h('b', {}, label), text && ` ${text}`))),
         q && h('p', { class: 'msg', role: 'status' }, reading ? ui('center_subagent_reading') : [online(machine) && !told && `${ui('center_subagent_unread')} `, ui('center_in_session')]));
     }
     const target = chosen;
@@ -3360,7 +3363,8 @@ export function center(was) {
   function sessionButton(x, { question = false, why = false } = {}) {
     const { machine, session } = x;
     const [group, word] = CENTER_STATES[stateOf(session)];
-    const { asked, title } = session.question || {};
+    const { asked } = session.question || {};
+    const { title } = shownCard(session.question || {});
     const k = key(machine.id, session.id);
     const kind = question ? 'ask' : why ? 'failed' : 'row';
     const todo = kind === 'row' && todoOf(session);
@@ -3528,6 +3532,50 @@ function planList(tasks) {
     h('span', { class: 'ps' }, ui(`plan_${x.status}`)))));
 }
 
+const splitOnce = (text, by) => {
+  const at = text.indexOf(by);
+  return at < 0 ? [] : [text.slice(0, at), text.slice(at + by.length)];
+};
+
+// A question as the reader sees it: the permission and trust cards of the
+// Claude and Antigravity agents, which ask in English, in the phone's language;
+// any other as it came. The app's own rule (`select_labels`,
+// session/view/dialogs.rs) over the same catalog. Only to show: an answer
+// carries the option as it came.
+function shownCard({ title, options }) {
+  const card = Array.isArray(options) && title && (trustCard(title, options) || permissionCard(title, options));
+  return card || { title, options };
+}
+const wireText = (name) => english?.[`session.${name}`] ?? '';
+const cardText = (name, vars = {}) => fill((words || botTexts)?.[`session.${name}`] || wireText(name), vars);
+
+function permissionCard(title, options) {
+  const [before, after] = splitOnce(wireText('permission.ask'), '{tool}');
+  if (!before || !after) return null; // an older page, without these texts
+  const [role, rest] = splitOnce(title, before);
+  const [tool, subject] = splitOnce(rest ?? '', after);
+  // A role's name can come before it.
+  if (!tool || tool.includes('\n') || (role && !role.endsWith(': ')) || (subject && !subject.startsWith(' '))) return null;
+  const names = options.length === 2 ? ['once', 'deny']
+    : options.length === 3 ? ['once', options[1] === wireText('permission.edits') ? 'edits' : 'session', 'deny'] : [];
+  const found = options.map((option) => names.find((name) => wireText(`permission.${name}`) === option));
+  if (!names.length || !names.every((name) => found.includes(name))) return null;
+  return { title: `${role}${cardText('permission.ask', { tool })}${subject}`, options: found.map((name) => cardText(`permission.${name}`)) };
+}
+
+function trustCard(title, options) {
+  const names = [['yes', 'no'], ['open', 'do_not_open']]
+    .find((pair) => options.length === 2 && pair.every((name, i) => wireText(`trust.${name}`) === options[i]));
+  const [before, after] = splitOnce(wireText('trust.asks'), '{agent}');
+  const [heading, folder] = splitOnce(title, '\n');
+  if (!names || !before || !after || folder == null) return null;
+  const [role, rest] = splitOnce(heading, before);
+  const [agent, more] = splitOnce(rest ?? '', after);
+  if (agent == null || (more && more !== ` ${fill(wireText('trust.only'), { agent })}`)) return null;
+  const says = [cardText('trust.asks', { agent }), more && cardText('trust.only', { agent })].filter(Boolean).join(' ');
+  return { title: `${role}${says}\n${folder}`, options: names.map((name) => cardText(`trust.${name}`)) };
+}
+
 // A question the agent waits on: `answer` gets what is chosen. With `field`
 // false the words are written elsewhere, beside what says whose question it is.
 // `about` is what the agent said of it, when it came (api/session-details).
@@ -3538,6 +3586,7 @@ function askCard(q, { machine, session, answer, field: written = true, about = n
   const r = q.req;
   const id = `ask-${r.id}`;
   const disabled = q.busy || q.done || off || sending;
+  const shown = shownCard(r);
   let body;
   if (r.method === 'confirm') {
     body = [
@@ -3556,8 +3605,9 @@ function askCard(q, { machine, session, answer, field: written = true, about = n
       marks ? h('div', { class: 'acts' }, r.options.filter((option, i) => !r.marks[i] && option !== r.own).map((option, i) => h('button', { class: 'btn primary', type: 'button', disabled, 'data-key': `${id}-end-${i}`, onclick: () => answer({ value: option }) }, option)))
       : h('div', { class: 'choices' }, (r.options || []).filter((option) => option !== r.own).map((option, i) => {
         const label = typeof option === 'string' ? option : option?.label ?? String(option);
+        const read = shown.options === r.options ? label : shown.options[i];
         return h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-${i}`, onclick: () => answer({ value: label }) },
-        about?.descriptions?.[label] ? h('span', { class: 'described' }, label, h('small', {}, about.descriptions[label])) : label, icon('chev', 'go'));
+        about?.descriptions?.[label] ? h('span', { class: 'described' }, read, h('small', {}, about.descriptions[label])) : read, icon('chev', 'go'));
       })),
       h('button', { class: 'ghost dismiss', type: 'button', disabled, 'data-key': `${id}-x`, onclick: () => answer({ cancelled: true }) }, ui('ask_dismiss')),
     ];
@@ -3582,7 +3632,7 @@ function askCard(q, { machine, session, answer, field: written = true, about = n
   }
   return h('article', { class: 'ask', 'aria-labelledby': `${id}-q` },
     h('p', { class: 'qh' }, icon('error', 'm'), [about?.of > 1 ? ui('center_question_of', about) : ui('question'), ...(written ? [basename(session?.cwd), machine?.name] : [])].filter(Boolean).join(' · ')),
-    h('h2', { class: 'q', id: `${id}-q` }, r.title || ui(r.method === 'confirm' ? 'ask_allow' : 'ask_untitled')),
+    h('h2', { class: 'q', id: `${id}-q` }, shown.title || ui(r.method === 'confirm' ? 'ask_allow' : 'ask_untitled')),
     aboutQuestion(about),
     body,
     h('p', { class: 'outcome', role: 'status' }, q.busy || sending ? ui('ask_sending') : q.done ? ui('ask_answered') : ''),
@@ -4367,7 +4417,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       }
     }
     const open = [...c.questions.values()].at(-1);
-    if (open) remember({ lead: open.req.title || open.req.message || 'Asks a question' });
+    if (open) remember({ lead: shownCard(open.req).title || open.req.message || 'Asks a question' });
   }
 
   // A question the reader answered leaves its decision in the transcript:
@@ -4375,7 +4425,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   function answered(q, payload, at = Date.now()) {
     const r = q.req;
     const verb = payload?.cancelled ? 'dismissed' : r.method === 'confirm' ? (payload?.confirmed ? 'approved' : 'denied') : 'answered';
-    const subject = r.method === 'confirm' ? r.message || r.title : payload?.value;
+    const picked = r.options?.indexOf(payload?.value) ?? -1;
+    const subject = r.method === 'confirm' ? r.message || r.title : picked < 0 ? payload?.value : shownCard(r).options[picked];
     return push({ kind: 'trail', verb, at, subject: subject ? firstLine(subject, 80) : '' });
   }
 
@@ -4497,7 +4548,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       case 'extension_ui_request':
         if (DIALOGS.has(r.method)) {
           addQuestion(r);
-          remember({ lead: r.title || r.message || 'Asks a question' });
+          remember({ lead: shownCard(r).title || r.message || 'Asks a question' });
         } else if (r.method === 'notify' && r.message) {
           push({ kind: 'notice', retold: r.id === 'profile', text: r.id === 'profile' ? withNames(r.message) : r.message, tone: r.notifyType === 'error' ? 'bad' : r.notifyType === 'warning' ? 'warn' : '' });
         }
@@ -6435,6 +6486,7 @@ const botTexts = (() => {
   const catalogs = JSON.parse(source.textContent);
   const language = navigator.language.toLowerCase().split('-')[0];
   if (catalogs[language]) botLang = language;
+  english = catalogs.en;
   return { ...catalogs.en, ...catalogs[language] };
 })();
 

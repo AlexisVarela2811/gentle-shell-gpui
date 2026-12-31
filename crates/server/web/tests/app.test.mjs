@@ -5947,6 +5947,69 @@ test('answering an approval leaves «Approved · time» where it was asked; deny
   assert.equal(classed(root, 'trail').length, 1, 'the trail is not');
 });
 
+// The cards of the Claude and Antigravity agents (crates/pi-rpc/src/agents),
+// which ask in English, and how a phone in Spanish shows them.
+const spanish = JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8'));
+const TRUST = 'Trust this folder? It has its own Claude settings, which can run commands on this computer.';
+const ONLY = "Trust this folder? It has its own Antigravity settings, which can run commands on this computer. Antigravity can't leave them out, so it only opens if you trust the folder.";
+const CONFIAS = '¿Confías en esta carpeta? Tiene sus propios ajustes de Claude, que pueden ejecutar comandos en este equipo.';
+const SOLO = '¿Confías en esta carpeta? Tiene sus propios ajustes de Antigravity, que pueden ejecutar comandos en este equipo. Antigravity no puede dejarlos fuera, así que solo se abre si confías en la carpeta.';
+const KNOWN_CARDS = [
+  ['Allow Write? /w/$&.txt', ['Allow once', 'Allow for this session', 'Deny'], '¿Permitir Write? /w/$&.txt', ['Permitir una vez', 'Permitir durante esta sesión', 'Denegar']],
+  ['Allow Edit? /w/a.txt', ['Allow once', 'Allow all edits for this session', 'Deny'], '¿Permitir Edit? /w/a.txt', ['Permitir una vez', 'Permitir todas las ediciones durante esta sesión', 'Denegar']],
+  ["explorer: Allow Bash? echo 'Allow once?'", ['Allow once', 'Deny'], "explorer: ¿Permitir Bash? echo 'Allow once?'", ['Permitir una vez', 'Denegar']],
+  [`${TRUST}\n/repo`, ['Trust', "Don't trust"], `${CONFIAS}\n/repo`, ['Confiar', 'No confiar']],
+  [`explorer: ${ONLY}\n/repo`, ['Trust and open', "Don't open"], `explorer: ${SOLO}\n/repo`, ['Confiar y abrir', 'No abrir']],
+];
+const UNKNOWN_CARDS = [
+  ['Pick one', ['Allow once', 'Deny']],
+  ['Allow Write? /w/a.txt', ['Allow once', 'Remember', 'Deny']],
+  ['Allow Write? /w/a.txt', ['Allow once', 'Allow once']],
+  ['Please Allow Write? /w/a.txt', ['Allow once', 'Deny']],
+  ['Trust?\n/repo', ['Trust', "Don't trust"]],
+  [`${TRUST} Really.\n/repo`, ['Trust', "Don't trust"]],
+  [`${TRUST}\n/repo`, ['Yes', 'No']],
+];
+const choicesOf = (root) => byTag(classed(root, 'choices')[0], 'BUTTON');
+
+test('a card the phone knows is in its language and answers with the agent’s own words', async (t) => {
+  const posts = [];
+  const session = { id: 's3', state: 'waiting', title: 'Port', cwd: '/w' };
+  const { root, sources, leaves } = page(t, [studio([session])], async (path, sent) => {
+    if (path === 'api/answer') posts.push(JSON.parse(sent.body));
+    return answer({ ok: true });
+  });
+  const view = app.conversation('m', 's3');
+  leaves.push(() => view.leave());
+  const stream = sources.find((s) => s.url.startsWith('api/session'));
+  app.useTexts(spanish, botCatalog);
+  for (const [title, options, heading, labels] of KNOWN_CARDS) {
+    for (const [i, option] of options.entries()) {
+      const id = `${title} ${i}`;
+      stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [{ id, method: 'select', title, options }] });
+      await settle();
+      assert.equal(classed(root, 'q')[0].textContent, heading);
+      assert.deepEqual(choicesOf(root).map(textOf), labels);
+      await choicesOf(root)[i].click();
+      await settle();
+      assert.deepEqual(posts.splice(0), [{ machine: 'm', session: 's3', id, value: option }]);
+      assert.ok(textOf(classed(root, 'trail')[0]).endsWith(` ${labels[i]}`), 'what was answered, as it was read');
+    }
+  }
+});
+
+test('a card the phone doesn’t know keeps its own text, and in English every one does', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's3', state: 'waiting', title: 'Port', cwd: '/w' });
+  const cards = [...UNKNOWN_CARDS.map((card) => [spanish, ...card]), ...KNOWN_CARDS.map((card) => [botCatalog, ...card])];
+  for (const [n, [catalog, title, options]] of cards.entries()) {
+    app.useTexts(catalog, botCatalog);
+    stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [{ id: `q${n}`, method: 'select', title, options }] });
+    await settle();
+    assert.equal(classed(root, 'q')[0].textContent, title);
+    assert.deepEqual(choicesOf(root).map(textOf), options);
+  }
+});
+
 test('denying an approval leaves «Denied · time», marked as a refusal', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's2', state: 'waiting', title: 'Other', cwd: '/work/b' });
   stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [{ id: 'q2', method: 'confirm', title: 'Run?', message: 'rm -rf build' }] });
@@ -9287,6 +9350,31 @@ test('Command center: who needs you is listed in the host’s order, answered th
   c.feed(boxed([doing('b', 'working'), doing('w', 'working'), doing('a', 'working')]));
   assert.equal(c.panel().hidden, true);
   assert.match(textOf(c.root), /Nobody needs you/);
+});
+
+test('Command center: a card the phone knows is in its language, and one it doesn’t know as it came', async (t) => {
+  const [title, options, heading, labels] = KNOWN_CARDS[0];
+  const [other, others] = UNKNOWN_CARDS[1];
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'qa', title, options }), asks('b', 2, { id: 'qb', title: other, options: others })])]);
+  app.useTexts(spanish, botCatalog);
+  c.feed(boxed([asks('a', 1, { id: 'qa', title, options, asked: 1 }), asks('b', 2, { id: 'qb', title: other, options: others, asked: 1 })]));
+  assert.deepEqual(c.queue().map((row) => textOf(classed(row, 'ct')[0])), [heading, other]);
+  await c.tap(c.queue()[0]);
+  assert.equal(textOf(classed(c.panel(), 'q')[0]), heading);
+  assert.deepEqual(choicesOf(c.panel()).map(textOf), labels);
+  await c.tap(labels[1]);
+  c.feed(boxed([asks('b', 1, { id: 'qb', title: other, options: others }), doing('a', 'working')]));
+  assert.equal(textOf(classed(c.panel(), 'q')[0]), other);
+  assert.deepEqual(choicesOf(c.panel()).map(textOf), others);
+  await c.tap(others[0]);
+  assert.deepEqual(answersOf(c.posts).map(({ id, value }) => [id, value]), [['qa', options[1]], ['qb', others[0]]]);
+});
+
+test('Command center: a phone in Spanish reads the cards from the catalogs its page came with', async (t) => {
+  const { root, sources } = await phoneViews(t, 'es-AR-x-cards');
+  const [title, options, heading] = KNOWN_CARDS[0];
+  sources[0].fire('machines', [boxed([asks('a', 1, { id: 'qa', title, options })])]);
+  assert.equal(classed(classed(root, 'center-ask')[0], 'ct')[0].textContent, heading);
 });
 
 test('Command center: a press answers only the question on screen when it began, never as the next tap of a series', async (t) => {

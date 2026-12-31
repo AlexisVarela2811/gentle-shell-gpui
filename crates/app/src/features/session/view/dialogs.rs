@@ -574,7 +574,11 @@ fn option_matches(option: &str, current: &str) -> bool {
             && option[current.len()..].starts_with([' ', '—', '-', '('])
 }
 
-fn select_labels(
+/// What a select the app knows says in its language: its title, its options'
+/// labels and which one is in force. The tab's card and the Command center
+/// both show it, and answer with the option as it came. The phone has the same
+/// rule for the cards of the agents (`shownCard`, `crates/server/web/app.js`).
+pub(crate) fn select_labels(
     title: &str,
     options: &[String],
     cx: &App,

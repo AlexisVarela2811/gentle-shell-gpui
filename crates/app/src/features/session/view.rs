@@ -58,7 +58,7 @@ pub(crate) use voice::voice_confirm_card;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
-pub(crate) use dialogs::{checkbox_box, checkbox_option};
+pub(crate) use dialogs::{checkbox_box, checkbox_option, select_labels};
 use live::{ConfirmedSkill, Relay, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;

@@ -1133,7 +1133,7 @@ impl CommandCenter {
         let rows = waiting.into_iter().enumerate().filter_map(|(ix, key)| {
             let entry = self.entry(&key)?;
             let asks = self.asks(&key, cx);
-            let asks = asks.map(|question| one_line(&question.title, LINE_MOST));
+            let asks = asks.map(|question| one_line(&question.shown(cx).0, LINE_MOST));
             let from = format!("{} · {}", entry.title, place(entry));
             let (first, second) = match asks {
                 Some(asks) => (asks, from),
@@ -1366,7 +1366,7 @@ impl CommandCenter {
             language::text(cx, "command_center.close")
         };
         let (head, sub) = match &reading {
-            Some(question) => (question.title.clone(), format!("{title} · {place}")),
+            Some(question) => (question.shown(cx).0, format!("{title} · {place}")),
             None => (title, place),
         };
         let position = quiet("command-center-position", position).flex_1();
@@ -2188,18 +2188,19 @@ impl CommandCenter {
         let shown = live || answered || away;
         let area = match &question.kind {
             QuestionKind::Choose(options) if shown => {
+                let labels = question.shown(cx).1;
                 let options = options.iter().enumerate();
                 let options = options.filter(|(_, option)| !OWN_WORDS.contains(&option.as_str()));
                 area.children(options.enumerate().map(|(at, (ix, option))| {
-                    let value = option.clone();
+                    let (value, label) = (option.clone(), labels[ix].clone());
                     let told = told.options.get(ix).filter(|told| told.label == *option);
                     let heard = match told.and_then(|told| told.description.as_ref()) {
-                        Some(means) => format!("{option}, {means}"),
-                        None => option.clone(),
+                        Some(means) => format!("{label}, {means}"),
+                        None => label.clone(),
                     };
                     let row = choice(("command-center-option", at), heard);
-                    let row = row.child(option_words(ix, option, told));
-                    self.option(row, at, value, live, cx)
+                    let row = row.child(option_words(ix, &label, told));
+                    self.option(row, at, value, label, live, cx)
                 }))
             }
             QuestionKind::Several(options) if shown => {
@@ -2226,7 +2227,7 @@ impl CommandCenter {
                         .aria_toggled(marked.into())
                         .child(checkbox_box(marked))
                         .child(option_words(ix, label, told));
-                    self.option(row, ix, option.clone(), live, cx)
+                    self.option(row, ix, option.clone(), label.to_string(), live, cx)
                 });
                 let rows: Vec<_> = rows.collect();
                 // What ends the list, as its agent calls it.
@@ -2380,13 +2381,14 @@ impl CommandCenter {
         })
     }
 
-    /// The `row` of the option `at`, which answers with `value` while the
-    /// question is `live`.
+    /// The `row` of the option `at`, read as `label`, which answers with
+    /// `value` while the question is `live`.
     fn option(
         &self,
         row: Stateful<Div>,
         at: usize,
         value: String,
+        label: String,
         live: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2404,7 +2406,7 @@ impl CommandCenter {
             .map(|row| match live {
                 true => row.on_click(cx.listener(move |this, _, window, cx| {
                     let answer = UiAnswer::Value(value.clone());
-                    this.answer(answer, &value, window, cx)
+                    this.answer(answer, &label, window, cx)
                 })),
                 false => row.opacity(0.6),
             })
