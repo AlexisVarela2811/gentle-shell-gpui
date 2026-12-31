@@ -1213,6 +1213,13 @@ impl DesktopResponse {
         PermissionModeState::from_data(self.data()?)
     }
 
+    /// Folder grants are separate from the mode. Older peers don't report them.
+    pub fn folder_edits(&self) -> bool {
+        self.result
+            .as_ref()
+            .is_ok_and(|data| data["folder_edits"] == true)
+    }
+
     /// The response to `set_permission_mode`.
     pub fn set_permission_mode(&self) -> Result<SetPermissionModeResult, DesktopRpcError> {
         SetPermissionModeResult::from_data(self.data()?)

@@ -31,6 +31,11 @@ impl Grants {
         new
     }
 
+    /// A file or a Claude suggestion alone never covers a folder.
+    pub fn folder_edits(&self) -> bool {
+        self.0.iter().any(|grant| grant["folder"].is_string())
+    }
+
     /// The user chose a permission mode.
     pub fn mode_chosen(&mut self) {
         self.0.retain(|grant| !is_of_a_mode(grant));

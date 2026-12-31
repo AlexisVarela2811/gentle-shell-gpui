@@ -823,22 +823,14 @@ impl SessionView {
     /// request the user just picked.
     fn sync_permission_ui(&mut self, cx: &mut Context<Self>) {
         let confirmed = self.permission.confirmed();
-        let mut changed = false;
-        if let Some(mode) = confirmed.mode.map(super::from_desktop_mode)
-            && self.mode != Some(mode)
-        {
+        if let Some(mode) = confirmed.mode.map(super::from_desktop_mode) {
             self.mode = Some(mode);
-            changed = true;
         }
-        if let Some(default_mode) = confirmed.default_mode.map(super::from_desktop_mode)
-            && self.default_mode != Some(default_mode)
-        {
+        if let Some(default_mode) = confirmed.default_mode.map(super::from_desktop_mode) {
             self.default_mode = Some(default_mode);
-            changed = true;
         }
-        if changed {
-            cx.notify();
-        }
+        // The folder grant can change without either mode changing.
+        cx.notify();
     }
 
     /// Hand Gentle Desktop requests to the backend. Each one is a `prompt` the

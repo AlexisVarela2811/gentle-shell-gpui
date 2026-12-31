@@ -40,7 +40,12 @@ impl SessionView {
         let current = self.mode;
         let default = self.mode_to_be();
         let pending = default.filter(|d| current.is_some_and(|c| c != *d));
-        let (icon, color) = mode_style(current);
+        let folder_edits = self.permission.confirmed().folder_edits;
+        let (icon, color) = if folder_edits && current == Some(PermissionMode::Normal) {
+            (IconName::FolderOpen, ui::warning())
+        } else {
+            mode_style(current)
+        };
         let weak = cx.entity().downgrade();
         let permissions = language::text(cx, "session.permissions.title");
         let label = match (current, pending) {
@@ -64,18 +69,24 @@ impl SessionView {
                 format!("{mode} {label}")
             }
         };
-        // Every mode is its icon alone, in its color: Normal quiet, the
-        // riskier ones in their warning tones; the name is in the tooltip.
+        let tooltip = if folder_edits {
+            let grant = language::text(cx, "session.permissions.folder_edits");
+            format!("{tooltip} · {grant}")
+        } else {
+            tooltip
+        };
         let trigger = Button::new("mode-picker")
             .ghost()
             .xsmall()
             .rounded(px(999.))
             .icon(Icon::new(icon))
-            .text_color(if current == Some(PermissionMode::Normal) {
-                ui::faint()
-            } else {
-                color
-            })
+            .text_color(
+                if !folder_edits && current == Some(PermissionMode::Normal) {
+                    ui::faint()
+                } else {
+                    color
+                },
+            )
             .tooltip(tooltip);
         let toggle = weak.clone();
         Popover::new("mode-popover")
@@ -185,6 +196,18 @@ impl SessionView {
                             .pb_1()
                             .child(ui::section_label(permissions.clone())),
                     )
+                    .when(folder_edits, |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .px_2()
+                                .text_size(rems(12. / 16.))
+                                .text_color(ui::warning())
+                                .child(language::text(cx, "session.permissions.folder_edits")),
+                        )
+                    })
                     .children(rows)
                     .child(
                         div()

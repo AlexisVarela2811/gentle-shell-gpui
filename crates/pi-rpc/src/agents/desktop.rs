@@ -224,14 +224,14 @@ pub(super) fn request(
         Some("get_permission_mode") => {
             // What the user chose: "Allow for this session" can leave claude
             // in a freer one.
-            let data = json!({"mode": pi.mode, "default_mode": pi.default_mode,
-                "chosen_mode": pi.log.chosen_mode});
+            let mut data = pi.permission_state();
+            data["chosen_mode"] = json!(pi.log.chosen_mode);
             (reply(""), Ok(data))
         }
         Some("set_permission_mode") => {
             let mode = params["mode"].as_str().unwrap_or_default();
             if mode.parse::<PermissionMode>().is_ok() {
-                pi.grants.mode_chosen();
+                pi.clear_mode_grants();
                 agent.set_mode(mode, reply("permission_unavailable"), pi, link);
                 return None;
             }
@@ -241,7 +241,7 @@ pub(super) fn request(
         // in `METHODS`: only the server asks it.
         Some("allow_for_session") => match params["grants"].as_array() {
             Some(grants) => {
-                pi.grants.add(grants.clone());
+                pi.add_grants(grants.clone());
                 (reply(""), Ok(json!({})))
             }
             None => invalid("There are no grants"),

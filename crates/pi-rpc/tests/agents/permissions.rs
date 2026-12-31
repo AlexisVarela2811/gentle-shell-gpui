@@ -231,6 +231,42 @@ fn edits_allowed_in_one_stay_edits_in_the_others() {
     assert_eq!(*kinds[0], json!({"claude": mode}));
     assert_eq!(*kinds[1], json!({"file": file("a.txt")}));
     assert!(kinds[2]["folder"].is_string() && kinds.len() == 3);
+
+    // Replay after startup, then read the same state as a reattaching tab.
+    let restarted = with_claude();
+    restarted.script(
+        0,
+        &[
+            crate::claude::want_control("set_permission_mode", "m"),
+            crate::claude::say_ok("m", json!({"mode": "default"})),
+        ],
+    );
+    let mut pi = restarted.start();
+    let narrow = json!([kinds[0], kinds[1], {"command": "ls"}]);
+    pi.desktop("allow_for_session", json!({"grants": narrow}));
+    let before = pi.desktop("get_permission_mode", json!({}));
+    assert_ne!(before["data"]["folder_edits"], true);
+    pi.desktop("allow_for_session", json!({"grants": grants}));
+    let after = pi.desktop("get_permission_mode", json!({}));
+    assert_eq!(after["data"]["folder_edits"], true);
+    for key in ["mode", "chosen_mode", "default_mode"] {
+        assert_eq!(after["data"][key], before["data"][key]);
+    }
+    assert_eq!(after["data"]["mode"], "normal");
+    let reset = pi.desktop("set_permission_mode", json!({"mode": "normal"}));
+    assert_eq!(reset["ok"], true);
+    let now = pi.desktop("get_permission_mode", json!({}));
+    assert_ne!(now["data"]["folder_edits"], true);
+    let changes: Vec<_> = pi
+        .all("extension_ui_request")
+        .into_iter()
+        .filter(|r| r["widgetKey"] == "gentle-desktop-rpc")
+        .map(desktop_payload)
+        .filter(|r| r["event"] == "permission_mode_changed")
+        .map(|r| r["data"].get("folder_edits").cloned())
+        .collect();
+    assert_eq!(changes, [Some(json!(true)), None]);
+
     let write = |name: &str| json!({"Path": file(name), "Content": "b"});
     let asks = |folder: Folder, mode| turn(&folder, &grants, mode).is_some();
     assert!(!asks(agy_wants("write_file", write("b.txt")), None));
@@ -355,6 +391,43 @@ fn a_rule_is_not_enough_for_a_command_that_also_needs_a_folder() {
     let outside = with_claude();
     outside.script(0, &steps);
     assert!(turn(&outside, &grants, None).is_some());
+}
+
+#[test]
+fn leaving_a_conversation_reports_the_end_of_its_folder_grant() {
+    let folder = with_claude();
+    folder.script(1, &answers("Hi"));
+    let mut pi = folder.start();
+    let first = pi.file();
+    pi.prompt("hi");
+    pi.settled();
+    let work = dunce::canonicalize(&folder.work).unwrap();
+    for command in [
+        json!({"type": "new_session"}),
+        json!({"type": "switch_session", "sessionPath": first}),
+    ] {
+        let grants = json!({"grants": [{"folder": work}]});
+        assert_eq!(pi.desktop("allow_for_session", grants)["ok"], true);
+        let before = pi.desktop("get_permission_mode", json!({}));
+        assert_eq!(before["data"]["folder_edits"], true);
+        assert_eq!(before["data"]["mode"], "normal");
+        let seen = pi.all("extension_ui_request").len();
+        pi.get(command);
+        // The same attached tab doesn't issue another permission read.
+        let changes: Vec<_> = pi
+            .all("extension_ui_request")
+            .into_iter()
+            .skip(seen)
+            .filter(|r| r["widgetKey"] == "gentle-desktop-rpc")
+            .map(desktop_payload)
+            .filter(|r| r["event"] == "permission_mode_changed")
+            .collect();
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0]["data"].get("folder_edits").is_none());
+        assert_eq!(changes[0]["data"]["mode"], "normal");
+        let after = pi.desktop("get_permission_mode", json!({}));
+        assert!(after["data"].get("folder_edits").is_none());
+    }
 }
 
 /// Whoever runs the session waits for the answer: a server doesn't change what

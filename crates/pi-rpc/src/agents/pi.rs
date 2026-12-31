@@ -201,6 +201,9 @@ impl Pi {
 
     /// Another conversation, with a new agent process behind it.
     pub fn replace_log(&mut self, log: Log) {
+        // The tab stays attached. Report the grant ending while the outgoing
+        // mode is still known, not the next agent's startup placeholder.
+        self.clear_mode_grants();
         let old = std::mem::replace(self, Self::new(log, self.provider));
         // Ids and numbers go on: the app is the same.
         self.next_ui = old.next_ui;
@@ -418,8 +421,22 @@ impl Pi {
             return;
         }
         let previous = std::mem::replace(&mut self.mode, mode.into());
-        let data = json!({"mode": mode, "previous_mode": previous,
-            "default_mode": self.default_mode, "persisted": false, "source": source});
+        self.tell_permissions(Some(&previous), source);
+    }
+
+    pub fn permission_state(&self) -> Value {
+        let mut data = json!({"mode": self.mode, "default_mode": self.default_mode});
+        if self.grants.folder_edits() {
+            data["folder_edits"] = json!(true);
+        }
+        data
+    }
+
+    fn tell_permissions(&mut self, previous: Option<&str>, source: &str) {
+        let mut data = self.permission_state();
+        data["previous_mode"] = json!(previous.unwrap_or(&self.mode));
+        data["persisted"] = json!(false);
+        data["source"] = json!(source);
         self.desktop_event("permission_mode_changed", data);
     }
 
@@ -466,10 +483,28 @@ impl Pi {
         self.saved(saved);
     }
 
+    // A grant can change what runs without asking even when the mode stays put.
+    pub fn add_grants(&mut self, grants: Vec<Value>) -> Vec<Value> {
+        let before = self.grants.folder_edits();
+        let added = self.grants.add(grants);
+        if !before && self.grants.folder_edits() {
+            self.tell_permissions(None, "external");
+        }
+        added
+    }
+
+    pub fn clear_mode_grants(&mut self) {
+        let before = self.grants.folder_edits();
+        self.grants.mode_chosen();
+        if before {
+            self.tell_permissions(None, "external");
+        }
+    }
+
     /// The user allowed `grants` for the session. Whoever starts us keeps them,
     /// for the agent that goes on with it.
     pub fn allowed(&mut self, grants: Vec<Value>) {
-        let grants = self.grants.add(grants);
+        let grants = self.add_grants(grants);
         if !grants.is_empty() {
             self.desktop_event("allowed_for_session", json!({"grants": grants}));
         }

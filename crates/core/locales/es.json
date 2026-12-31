@@ -1224,6 +1224,7 @@
   "session.history.omitted": "Se omitieron mensajes porque la conversación era demasiado grande para cargarla completa. La conversación completa sigue guardada en el disco.",
   "session.history.section": "Historial de prompts · este agente",
   "session.permissions.applies_now": "Se aplica ahora a esta conversación y a las nuevas.",
+  "session.permissions.folder_edits": "Ediciones en la carpeta permitidas para esta sesión",
   "session.permissions.mode_auto": "Auto",
   "session.permissions.mode_auto_description": "Un clasificador decide con el contexto de la conversación",
   "session.permissions.mode_normal": "Normal",

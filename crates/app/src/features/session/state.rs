@@ -1946,6 +1946,7 @@ pub(in crate::features::session) mod desktop {
             pub(in crate::features::session) mode: Option<PermissionMode>,
             pub(in crate::features::session) default_mode: Option<PermissionMode>,
             pub(in crate::features::session) persisted: Option<bool>,
+            pub(in crate::features::session) folder_edits: bool,
         }
 
         /// The one pending `set_permission_mode` intent: the mode and persist
@@ -2361,6 +2362,7 @@ pub(in crate::features::session) mod desktop {
             fn apply_get(&mut self, response: DesktopResponse) -> Applied {
                 match response.permission_mode() {
                     Ok(state) => {
+                        self.confirmed.folder_edits = response.folder_edits();
                         self.confirmed.mode = Some(state.mode);
                         self.confirmed.default_mode = Some(state.default_mode);
                         Applied::default()
@@ -2397,6 +2399,7 @@ pub(in crate::features::session) mod desktop {
                             mode: Some(result.mode),
                             default_mode: Some(result.default_mode),
                             persisted: Some(result.persisted),
+                            folder_edits: false,
                         };
                         match result.persist_error {
                             Some(error) => Applied {
@@ -2441,6 +2444,7 @@ pub(in crate::features::session) mod desktop {
                             mode: Some(change.mode),
                             default_mode: Some(change.default_mode),
                             persisted: Some(change.persisted),
+                            folder_edits: event.data["folder_edits"] == true,
                         };
                         Applied::default()
                     }
@@ -5451,6 +5455,37 @@ mod tests {
             None,
             "get does not report whether the default is saved"
         );
+    }
+
+    #[test]
+    fn permission_folder_edits_follow_reattach_and_same_mode_events() {
+        let (mut permission, mut session) = permission_ready(&["permission_mode_changed"]);
+        let applied = permission.get_permission_mode(&mut session);
+        let id = applied.sends[0].request.request_id();
+        let data = json!({"mode": "normal", "default_mode": "normal", "folder_edits": true});
+        permission.apply(&mut session, &desktop_widget(set_mode_lines(id, data)));
+        assert!(permission.confirmed().folder_edits);
+
+        // Picking the checked row must still send the explicit choice.
+        let applied =
+            permission.set_permission_mode(&mut session, PermissionMode::Normal, Some(true));
+        let request = &applied.sends[0].request;
+        assert_eq!(request.method(), DesktopMethod::SetPermissionMode);
+        assert!(permission.confirmed().folder_edits);
+
+        for (seq, allowed) in [(1, false), (2, true)] {
+            let mut change = permission_change("normal", "normal", "normal", false);
+            change["source"] = json!("external");
+            if allowed {
+                change["folder_edits"] = json!(true);
+            }
+            let widget = desktop_widget(permission_event_lines(seq, change));
+            permission.apply(&mut session, &widget);
+            assert_eq!(permission.confirmed().folder_edits, allowed);
+            assert_eq!(permission.confirmed().mode, Some(PermissionMode::Normal));
+        }
+        permission.reset(&mut session);
+        assert!(!permission.confirmed().folder_edits);
     }
 
     #[test]
