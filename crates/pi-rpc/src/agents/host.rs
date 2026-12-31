@@ -25,7 +25,7 @@ use super::tools_host::{self, EVENT, Prompt, ToolsHost, Untold, When};
 use super::trust::{self, Trust};
 use super::{Agent, Answer, Image, Link, Message, Options, Reply, now_ms, uuid};
 use crate::StderrTail;
-use crate::desktop_rpc::{PermissionMode, SessionsScope};
+use crate::desktop_rpc::SessionsScope;
 use crate::harness::{self, Harness};
 
 /// How long the agent has to end by itself. Whoever started us waits 3 s
@@ -219,23 +219,12 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
 fn new_log(sessions: &Path, options: &Options, cwd: &Path) -> Log {
     let mut log = Log::create(sessions, options.spec, cwd);
     if options.role_prompt.is_none()
-        && let Some(mode) = default_mode()
+        && let Some(mode) = crate::permission_mode::default_mode()
     {
         // It waits for the first message: nothing is written yet, or fails.
-        let _ = log.mode(&mode);
+        let _ = log.mode(mode.id());
     }
     log
-}
-
-/// The user's default permission mode, as Gentle Shell keeps and reads it
-/// (`lib/permission-mode-policy.ts`): none in a file that isn't just so.
-fn default_mode() -> Option<String> {
-    let file = crate::resolve_homes().config.join("permission-mode.json");
-    let kept: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-    let mode = kept["mode"].as_str()?;
-    mode.parse::<PermissionMode>().ok()?;
-    let whole = json!({"schema": "gentle-pi.permission-mode/v1", "mode": mode});
-    (kept == whole).then(|| mode.into())
 }
 
 /// Starts the agent on the conversation of `pi.log`.
@@ -1000,13 +989,27 @@ impl Host {
         }
     }
 
-    /// Its answer, when the model there is doesn't take that one.
-    fn set_effort(&mut self, level: &str, reply: Reply) -> Option<(Reply, Result<Value, String>)> {
-        let model = self.pi.model_info();
-        if thinking_levels(&model).contains(&level) {
-            self.agent.set_effort(level, reply, &mut self.link);
+    /// Sets the effort nearest to `level` that the model there is has. The
+    /// answer, when it has none.
+    fn set_effort(
+        &mut self,
+        level: &str,
+        mut reply: Reply,
+    ) -> Option<(Reply, Result<Value, String>)> {
+        if let Some(nearest) = self.pi.nearest_effort(level) {
+            if let Reply::Profile { set, .. } = &mut reply {
+                // The one it will say.
+                *set = Some(nearest.clone());
+            }
+            self.agent.set_effort(&nearest, reply, &mut self.link);
             return None;
         }
+        if level == "off" {
+            // The only one it offers: it has it already.
+            self.pi.effort_chosen(level, reply);
+            return None;
+        }
+        let model = self.pi.model_info();
         let name = model["name"].as_str().unwrap_or_default();
         Some((reply, Err(format!("{name} has no {level} effort"))))
     }

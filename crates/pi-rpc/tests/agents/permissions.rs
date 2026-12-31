@@ -14,6 +14,10 @@ fn default_is(folder: &Folder, text: &str) {
     std::fs::write(config.join("permission-mode.json"), text).unwrap();
 }
 
+fn default_in(folder: &Folder) -> String {
+    folder.read("gentle-ai/permission-mode.json")
+}
+
 fn mode_file(mode: &str) -> String {
     json!({"schema": "gentle-pi.permission-mode/v1", "mode": mode}).to_string()
 }
@@ -44,6 +48,102 @@ fn a_new_session_begins_in_the_users_default_mode() {
     let mode = folder.start().desktop("get_permission_mode", json!({}));
     assert_eq!(mode["data"]["mode"], "yolo", "the nearest it has");
     assert_eq!(mode["data"]["chosen_mode"], "super-yolo");
+}
+
+/// "Applies now to this conversation and to new ones".
+#[test]
+fn a_mode_chosen_to_be_kept_is_the_one_new_sessions_begin_in() {
+    let claude = with_claude();
+    claude.script(
+        1,
+        &[
+            crate::claude::want_control("set_permission_mode", "m"),
+            crate::claude::say_ok("m", json!({"mode": "default"})),
+        ],
+    );
+    for folder in [claude, with_agy()] {
+        default_is(&folder, &mode_file("yolo"));
+        let mut pi = folder.start();
+        let chosen = json!({"mode": "normal", "persist": true});
+        let answer = pi.desktop("set_permission_mode", chosen);
+        assert_eq!(
+            answer["data"],
+            json!({"mode": "normal", "default_mode": "normal", "persisted": true,
+                "changed": true})
+        );
+        let event = json!({"method": "setWidget", "widgetKey": "gentle-desktop-rpc"});
+        let event = desktop_payload(&pi.until(event));
+        assert_eq!(event["event"], "permission_mode_changed");
+        assert_eq!(event["data"]["persisted"], true);
+        assert_eq!(event["data"]["default_mode"], "normal");
+        let kept: Value = serde_json::from_str(&default_in(&folder)).unwrap();
+        assert_eq!(
+            kept,
+            json!({"schema": "gentle-pi.permission-mode/v1", "mode": "normal"})
+        );
+        pi.finish();
+        let mut pi = folder.start();
+        let mode = pi.desktop("get_permission_mode", json!({}));
+        assert_eq!(mode["data"]["mode"], "normal");
+        assert_eq!(mode["data"]["chosen_mode"], "normal");
+    }
+}
+
+/// As the server tells it when it wakes: Antigravity's can be only the nearest.
+#[test]
+fn a_mode_only_told_to_a_session_is_no_default() {
+    let folder = with_agy();
+    default_is(&folder, &mode_file("super-yolo"));
+    let mut pi = folder.start();
+    for params in [
+        json!({"mode": "normal"}),
+        json!({"mode": "yolo", "persist": false}),
+    ] {
+        let answer = pi.desktop("set_permission_mode", params);
+        assert_eq!(answer["data"]["persisted"], false);
+        assert_eq!(answer["data"]["default_mode"], "super-yolo");
+        assert_eq!(answer["data"].get("persist_error"), None);
+        assert_eq!(default_in(&folder), mode_file("super-yolo"));
+    }
+    // One it refuses isn't kept either.
+    default_is(&folder, &mode_file("auto"));
+    let refused = json!({"mode": "super-yolo", "persist": true});
+    let answer = pi.desktop("set_permission_mode", refused);
+    assert_eq!(answer["ok"], false);
+    assert_eq!(default_in(&folder), mode_file("auto"));
+}
+
+#[test]
+fn a_default_mode_that_cannot_be_saved_still_changes_the_session() {
+    let folder = with_agy();
+    // A file where its folder would be.
+    std::fs::write(folder.dir.join("gentle-ai"), "").unwrap();
+    let mut pi = folder.start();
+    let answer = pi.desktop(
+        "set_permission_mode",
+        json!({"mode": "yolo", "persist": true}),
+    );
+    assert_eq!(answer["ok"], true, "{answer}");
+    let data = &answer["data"];
+    assert_eq!(data["mode"], "yolo");
+    assert_eq!(data["default_mode"], "normal");
+    assert_eq!(data["persisted"], false);
+    assert_eq!(data["persist_error"]["code"], "default_unchanged");
+    let mode = pi.desktop("get_permission_mode", json!({}));
+    assert_eq!(mode["data"]["mode"], "yolo");
+}
+
+#[test]
+fn a_default_mode_that_cannot_be_saved_leaves_no_file_behind() {
+    let folder = with_agy();
+    let config = folder.dir.join("gentle-ai");
+    // A folder where its file would be.
+    std::fs::create_dir_all(config.join("permission-mode.json")).unwrap();
+    let mode = gentle_core::gentle_state::PermissionMode::Yolo;
+    assert!(pi_rpc::save_default_mode(&config, mode).is_err());
+    let left = std::fs::read_dir(&config).unwrap();
+    let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["permission-mode.json"]);
 }
 
 /// Gentle Shell takes such a file for none too.

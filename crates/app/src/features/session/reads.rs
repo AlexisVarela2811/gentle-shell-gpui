@@ -225,7 +225,7 @@ impl SessionView {
             self.identity.answered(switched, true);
             self.identity.identified(id);
             self.reset_conversation();
-            self.reset_desktop_channel();
+            self.reset_desktop_channel(cx);
             self.refresh_state(cx);
         }
         self.send_desktop(applied.sends, cx);

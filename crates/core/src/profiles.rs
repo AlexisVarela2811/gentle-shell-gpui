@@ -26,8 +26,8 @@ pub use agents::{
     update_frontmatter_routing, with_omitted_cleared,
 };
 pub use jobs::{
-    Job, JobRoute, Shared, agent_jobs, changed_jobs, fast_state, job_route, set_fast, set_model,
-    set_thinking, shared_model, shared_thinking, takes_effort,
+    Job, JobRoute, Shared, agent_jobs, changed_jobs, fast_state, job_route, offered_levels,
+    set_fast, set_model, set_thinking, shared_model, shared_thinking, takes_effort,
 };
 pub use library::{
     GroupRow, LIBRARY_TWO_PANES, LibraryRow, ProfileGroup, group_profiles, in_use,

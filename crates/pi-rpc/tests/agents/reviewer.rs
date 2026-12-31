@@ -102,10 +102,10 @@ fn claude_reviews_locked_down_and_says_what_it_does_meanwhile() {
     assert_eq!(claude.received(), [json!({"review": "this"})]);
     nothing_is_left(&folder);
 
-    // `off` is no effort.
+    // It has none as low as `off`: the nearest.
     review(&mut pi, "o", json!({"effort": "off"}));
     assert_eq!(reply(&mut pi, "o")["result"]["text"], "Good");
-    assert_eq!(after(&args(&claude, 2), "--effort"), None);
+    assert_eq!(after(&args(&claude, 2), "--effort"), Some("low"));
 }
 
 /// Never an empty result, nor one with half an answer.

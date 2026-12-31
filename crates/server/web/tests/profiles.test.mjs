@@ -196,6 +196,33 @@ test('a model’s levels are the ones Pi says it takes; one unknown here takes a
   assert.deepEqual([rules.clampLevel('high', ['off']), rules.clampLevel('minimal', ['off', 'low', 'high'])], ['off', 'low']);
 });
 
+test('the efforts offered are the ones all the models take; of a model of Claude or Antigravity unknown here, only the saved one', () => {
+  const [sonnet, carbon, newClaude, newGemini] = ['claude-code/sonnet', 'antigravity/carbon', 'claude-code/next', 'antigravity/next'];
+  const known = { [sonnet]: ['low', 'medium', 'high', 'max'], [carbon]: ['low', 'medium', 'high'], [ASTRA]: ['xhigh'], [LOCAL]: ['off'] };
+  const takes = (model) => known[model] ?? null;
+  const offered = (...routes) => {
+    const config = Object.fromEntries(routes.map((one, at) => [`a${at}`, one]));
+    return rules.offeredLevels(config, config, Object.keys(config), takes);
+  };
+  const upToHigh = ['low', 'medium', 'high'];
+  assert.deepEqual(offered(route(sonnet)), known[sonnet]);
+  assert.deepEqual(offered(route(sonnet), route(carbon)), upToHigh);
+  assert.deepEqual(offered(route(sonnet), route(ASTRA)), []);
+  assert.deepEqual(offered(route(carbon), route(OPUS), {}), upToHigh, 'any, or an inherited model, limits nothing');
+  assert.deepEqual(offered(route(carbon), route(LOCAL)), upToHigh, 'nor one with no efforts');
+  assert.deepEqual(offered(route(LOCAL), route(LOCAL)), ['off']);
+  for (const model of [newClaude, newGemini]) {
+    assert.deepEqual(offered(route(model)), [], model);
+    assert.deepEqual(offered(route(model, 'high')), ['high'], model);
+    assert.deepEqual(offered(route(model, 'off'), route(sonnet)), [], model);
+  }
+  assert.deepEqual(offered(route(OPUS, 'high')), rules.THINKING_LEVELS);
+  // Set to inherit and not saved yet, the one it had is there to go back to.
+  const saved = { a: route(newClaude, 'high') };
+  assert.deepEqual(rules.offeredLevels({ a: route(newClaude) }, saved, ['a'], takes), ['high']);
+  assert.deepEqual(rules.offeredLevels({ a: route(newGemini) }, saved, ['a'], takes), []);
+});
+
 test('Fast is offered by Gentle Shell’s list of models, served by OpenAI', () => {
   assert.deepEqual(['openai/gpt-6.3-astra', 'openai-codex/gpt-6.2-sol', 'openrouter/gpt-6.3-astra', 'openai/gpt-4o', 'local/x'].map((model) => rules.offersFast(catalog, model)),
     [true, true, false, false, false]);

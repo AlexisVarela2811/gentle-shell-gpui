@@ -141,10 +141,10 @@ static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
 /// (`capabilities`), so it is asked for nothing else, what it reads, and
 /// the few changes the composer offers (cancel a subagent or a job, refresh
 /// the subscription usage, save a profile's edits, apply one to the session,
-/// resume a conversation of its project). It reads the permission mode and
-/// never chooses it. Settings, telemetry, other
+/// choose the session's permission mode, resume a conversation of its
+/// project). Settings, the mode new sessions begin in, telemetry, other
 /// projects' conversations and credentials stay with the computer.
-const DESKTOP_METHODS: [&str; 20] = [
+const DESKTOP_METHODS: [&str; 21] = [
     "capabilities",
     "get_subscription_usage",
     "refresh_subscription_usage",
@@ -160,6 +160,7 @@ const DESKTOP_METHODS: [&str; 20] = [
     "list_agent_definitions",
     "get_profile_binding",
     "get_permission_mode",
+    "set_permission_mode",
     "save_profile",
     "apply_profile",
     "get_status",
@@ -286,6 +287,7 @@ fn localized_index(template: &[u8]) -> &[u8] {
                         || key.starts_with("phone.ui.")
                         || key.starts_with("bots.status.")
                         || key.starts_with("session.permission.")
+                        || key.starts_with("session.permissions.mode_")
                         || key.starts_with("session.trust.")
                         || matches!(
                             key.as_str(),
@@ -1482,6 +1484,8 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
         | "list_agent_definitions"
         | "get_profile_binding"
         | "get_permission_mode" => &[],
+        // With `persist`, new sessions would begin in it too.
+        "set_permission_mode" => &["mode"],
         "list_sessions" => &["scope", "limit", "cursor"],
         "switch_session" => &["scope", "id"],
         _ => return Ok(()),
@@ -2613,8 +2617,6 @@ mod tests {
                 json!({"profile": "deep", "draft": {"config": {}}, "base": {"config": {}}, "confirmation": "9b07"}),
             ),
             ("clear_profile_binding", json!({})),
-            // The phone reads the permission mode, and never chooses it.
-            ("set_permission_mode", json!({"mode": "yolo"})),
         ] {
             assert_eq!(
                 desktop_allowed(method, &params).map_err(|(status, _)| status),
@@ -2678,6 +2680,17 @@ mod tests {
                 Err(400),
                 "{method} {params}"
             );
+        }
+    }
+
+    #[test]
+    fn the_phone_chooses_the_permission_mode_of_its_session_only() {
+        let allowed = |params| desktop_allowed("set_permission_mode", &params);
+        assert_eq!(allowed(json!({"mode": "yolo"})), Ok(()));
+        // The one new sessions begin in is chosen on the computer.
+        for persist in [true, false] {
+            let refused = allowed(json!({"mode": "yolo", "persist": persist}));
+            assert_eq!(refused.map_err(|(status, _)| status), Err(400));
         }
     }
 

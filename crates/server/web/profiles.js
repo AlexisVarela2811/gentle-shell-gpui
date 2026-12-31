@@ -169,6 +169,7 @@ const known = (models, route) => models.find((model) => routeOf(model) === route
 // The providers of a subscription, each run by the user's own program: Claude
 // and Antigravity.
 export const SUBSCRIPTIONS = ['claude-code', 'antigravity'];
+const isSubscription = (route) => SUBSCRIPTIONS.includes(text(route)?.split('/')[0]);
 const onAntigravity = (route) => route.split('/')[0] === 'antigravity';
 export const isReview = (key) => JOBS.find(([job]) => job === 'review')[1].includes(key);
 // A review has no tools, and Antigravity can't start without its own.
@@ -184,7 +185,7 @@ export const skipsRdd = (config) => onAntigravity(text(entryOf(config, ORCHESTRA
 export const isRoute = (route) => /^[A-Za-z0-9._~:@/+%-]+$/.test(route);
 
 // The levels `route` takes, as Pi reads them from the model's own map
-// (`getSupportedThinkingLevels`); null for one that isn't known: any.
+// (`getSupportedThinkingLevels`); null for one that isn't known.
 export function supportedLevels(models, route) {
   const model = route && known(models, route);
   if (!model) return null;
@@ -302,6 +303,23 @@ export function setThinking(config, keys, level, levels) {
     next[key] = withFields(entry, { thinking: level && supported ? clampLevel(level, supported) : level });
   }
   return next;
+}
+
+// The efforts to choose from for `keys`: the ones that all their models take. A
+// model with no efforts (it only takes `off`) limits nothing while another has
+// some. One of a subscription that isn't known has only the effort chosen for
+// it, or the one `saved` has with that model.
+export function offeredLevels(config, saved, keys, levels) {
+  const taken = keys.filter((key) => takesEffort(config, key)).map((key) => {
+    const { model, thinking } = entryOf(config, key);
+    const own = levels(text(model));
+    if (own || !isSubscription(model)) return own ?? THINKING_LEVELS;
+    const before = entryOf(saved, key);
+    return [thinking, before.model === model && before.thinking, null]; // never taken for a known one's
+  });
+  const some = taken.filter((takes) => !(takes.length === 1 && takes[0] === 'off'));
+  const all = some.length ? some : taken;
+  return all.length ? THINKING_LEVELS.filter((level) => all.every((takes) => takes.includes(level))) : [];
 }
 
 const offering = (config, keys, offers) => keys.filter((key) => text(entryOf(config, key).model) && offers(entryOf(config, key).model));

@@ -239,8 +239,7 @@ fn job_row(job: Job) -> String {
     format!("__job:{job:?}")
 }
 
-/// The levels a model of `models` takes; an unknown one takes every level
-/// (`None`).
+/// The levels a model of `models` takes; `None` for an unknown one.
 fn supported_levels(models: &[ModelChoice], model: Option<&str>) -> Option<Vec<&'static str>> {
     let model = model?;
     let choice = models.iter().find(|choice| choice.route_id() == model)?;

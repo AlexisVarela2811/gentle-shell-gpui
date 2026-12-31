@@ -1391,7 +1391,7 @@ enum ModeAction {
     /// The peer does not offer the live switch: keep the legacy save+restart
     /// path once.
     Legacy,
-    /// A failure (or a second in-flight selection): report, never fall back.
+    /// A failure: report, never fall back.
     Report,
 }
 

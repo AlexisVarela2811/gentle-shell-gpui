@@ -348,9 +348,14 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Send the next queued config request once the channel is free, then
-    /// collect the default model and pump the reads queue. Both queues share one slot.
+    /// Once the channel is free, send the permission mode that waited for it,
+    /// or else the next queued config request, then collect the default model
+    /// and pump the reads queue. They all share one slot.
     pub(super) fn sync_config(&mut self, cx: &mut Context<Self>) {
+        let chosen = self.permission.resume(self.desktop.session());
+        if !chosen.sends.is_empty() || chosen.report.is_some() {
+            self.apply_permission(chosen, cx);
+        }
         // A sleeping session starts its agent for any message: the tab asks
         // it nothing of its own (`sleep.rs`).
         if !self.asks_on_its_own() {
@@ -791,8 +796,10 @@ impl SessionView {
     /// refreshed by the same re-probe. The subscription and design slices are
     /// reset with the channel; the design canvas re-seeds once behind the new
     /// probe.
-    pub(super) fn reset_desktop_channel(&mut self) {
+    pub(super) fn reset_desktop_channel(&mut self, cx: &mut Context<Self>) {
         self.desktop.reset();
+        let dropped = self.permission.drop_waiting();
+        self.apply_permission(dropped, cx);
         self.voice_detach();
         // Its answer may have gone with what the tab missed.
         if let ModelsReload::Asked { .. } = self.models.reload {
@@ -1445,7 +1452,7 @@ impl SessionView {
         // The agent behind it may be a new one (its server restarted, or the
         // session woke up), numbering its Desktop events from 1 again: the
         // channel starts over, and the commands read below probe it (#1173).
-        self.reset_desktop_channel();
+        self.reset_desktop_channel(cx);
         self.permission.reset(self.desktop.session());
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
@@ -2060,7 +2067,7 @@ impl SessionView {
                 let left = this.hold_unseen_queue();
                 this.give_back_ids(&left, cx);
                 this.reset_conversation();
-                this.reset_desktop_channel();
+                this.reset_desktop_channel(cx);
                 this.refresh_state(cx);
             }
         });

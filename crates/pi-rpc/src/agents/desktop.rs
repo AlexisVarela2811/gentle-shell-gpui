@@ -232,7 +232,11 @@ pub(super) fn request(
             let mode = params["mode"].as_str().unwrap_or_default();
             if mode.parse::<PermissionMode>().is_ok() {
                 pi.clear_mode_grants();
-                agent.set_mode(mode, reply("permission_unavailable"), pi, link);
+                // Only the user's own choice says so: the server, which tells a
+                // session its mode, doesn't.
+                let persist = params["persist"] == true;
+                let reply = reply("permission_unavailable");
+                agent.set_mode(mode, persist, reply, pi, link);
                 return None;
             }
             invalid("There is no such permission mode")

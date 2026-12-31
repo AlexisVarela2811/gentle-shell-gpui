@@ -48,6 +48,8 @@ enum Asked {
     },
     Mode {
         mode: String,
+        /// Also for new sessions.
+        persist: bool,
         reply: Reply,
     },
     Interrupt,
@@ -129,6 +131,12 @@ impl Claude {
         }
     }
 
+    /// Whether a role in `super-yolo` runs where claude asks, for us to answer:
+    /// it would give it every tool of its MCP servers there.
+    fn answers_itself(&self) -> bool {
+        self.options.is_super_yolo_role() && roles::has_some_mcp(&self.options.role_tools)
+    }
+
     fn ask(&mut self, link: &mut Link, request: Value, asked: Asked) {
         self.next_ask += 1;
         let id = format!("gs-{}", self.next_ask);
@@ -195,8 +203,12 @@ impl Claude {
                 Ok(_) => pi.effort_chosen(&level, reply),
                 Err(error) => pi.reply(reply, Err(error)),
             },
-            Asked::Mode { mode, reply } => match result {
-                Ok(_) => pi.mode_chosen(&mode, reply),
+            Asked::Mode {
+                mode,
+                persist,
+                reply,
+            } => match result {
+                Ok(_) => pi.mode_chosen(&mode, persist, reply),
                 Err(error) => pi.reply(reply, Err(error)),
             },
             Asked::Interrupt => {
@@ -255,12 +267,18 @@ impl Claude {
             allow(link, id, &input, &[]);
             return;
         }
-        if !self.options.allows(name, tool) {
+        let memory = tool.strip_prefix("mcp__");
+        let memory = memory.and_then(|tool| tool.strip_prefix(ENGRAM)?.strip_prefix("__"));
+        if !self.options.allows(name, tool, memory.is_some()) {
             deny(link, id, "Your role doesn't have this tool.");
             return;
         }
-        let memory = tool.strip_prefix("mcp__");
-        let memory = memory.and_then(|tool| tool.strip_prefix(ENGRAM)?.strip_prefix("__"));
+        // Also where it runs without asking: a rule of the project's, what
+        // claude guards or a policy can make it ask.
+        if self.options.is_super_yolo_role() {
+            allow(link, id, &input, &[]);
+            return;
+        }
         // `--strict-mcp-config`: no other server can have that name.
         if self.options.mcp_config.is_some() && memory.is_some_and(|tool| is_memory(tool, &input)) {
             allow(link, id, &input, &[]);
@@ -707,7 +725,11 @@ impl Agent for Claude {
         // Only makes the mode available: the user picks it, or not.
         command.arg("--allow-dangerously-skip-permissions");
         // Always told: a project's settings could start it in a freer one.
-        command.args(["--permission-mode", claude_mode(pi.starting_mode())]);
+        let mode = match self.answers_itself() {
+            true => "normal",
+            false => pi.starting_mode(),
+        };
+        command.args(["--permission-mode", claude_mode(mode)]);
         // `-p` asks nobody whether to trust the project: we did.
         if self.options.project_settings {
             command.args(["--setting-sources", "project,local"]);
@@ -770,8 +792,8 @@ impl Agent for Claude {
         if let Some(model) = &pi.log.chosen_model {
             command.args(["--model", model]);
         }
-        if let Some(effort) = &pi.log.chosen_effort {
-            command.args(["--effort", effort]);
+        if let Some(level) = &pi.log.chosen_effort {
+            command.args(["--effort", effort(level)]);
         }
         if options.models {
             command.arg("--no-session-persistence");
@@ -869,10 +891,15 @@ impl Agent for Claude {
         self.ask(link, request, Asked::Effort { level, reply });
     }
 
-    fn set_mode(&mut self, mode: &str, reply: Reply, _: &mut Pi, link: &mut Link) {
+    fn set_mode(&mut self, mode: &str, persist: bool, reply: Reply, _: &mut Pi, link: &mut Link) {
         let request = json!({"subtype": "set_permission_mode", "mode": claude_mode(mode)});
         let mode = mode.into();
-        self.ask(link, request, Asked::Mode { mode, reply });
+        let asked = Asked::Mode {
+            mode,
+            persist,
+            reply,
+        };
+        self.ask(link, request, asked);
     }
 
     fn stop_subagent(&mut self, id: &str, reply: Reply, _: &mut Pi, link: &mut Link) {
@@ -960,7 +987,7 @@ pub(super) fn reviewer(
     command.arg("--no-session-persistence");
     command.args(["--setting-sources", "", "--strict-mcp-config"]);
     command.args(["--system-prompt", system, "--model", model]);
-    if let Some(level) = level.and_then(effort) {
+    if let Some(level) = level.map(effort) {
         command.args(["--effort", level]);
     }
     started_by_us(&mut command);
@@ -969,12 +996,12 @@ pub(super) fn reviewer(
     command
 }
 
-/// Claude's effort for one of Gentle Shell's: it has neither of the lowest.
-pub(super) fn effort(level: &str) -> Option<&str> {
+/// Claude's effort for one of Gentle Shell's: it has neither of the lowest, and
+/// takes one that its model doesn't have for the nearest below.
+fn effort(level: &str) -> &str {
     match level {
-        "off" => None,
-        "minimal" => Some("low"),
-        level => Some(level),
+        "off" | "minimal" => "low",
+        level => level,
     }
 }
 

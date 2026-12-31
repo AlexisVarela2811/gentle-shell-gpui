@@ -97,7 +97,8 @@ impl SessionView {
                 self.extension.asked_before.clear();
                 // Nothing the dead backend said or numbered applies any more.
                 self.desktop.reset();
-                self.permission.reset(self.desktop.session());
+                let dropped = self.permission.reset(self.desktop.session());
+                self.apply_permission(dropped, cx);
                 self.set_model_default(None, cx);
                 self.give_back_held(cx);
             }
@@ -196,7 +197,7 @@ impl SessionView {
             Some(pi_rpc::remote::AGENT_REPLACED) => {
                 // Its server lists the agent before it says this.
                 self.sync_agent(cx);
-                self.reset_desktop_channel();
+                self.reset_desktop_channel(cx);
                 self.permission.reset(self.desktop.session());
                 self.refresh_commands(cx);
             }

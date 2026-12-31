@@ -275,6 +275,31 @@ fn use_in_this_session_changes_the_model_the_effort_and_the_roles() {
     assert!(args.contains("--effort\nmax\n"), "{args}");
 }
 
+/// The nearest its model has, and it says which.
+#[test]
+fn an_effort_of_the_profile_that_the_model_doesnt_have_is_the_nearest() {
+    let (folder, _child) = with_child();
+    let mut steps = Vec::new();
+    for what in ["set_model", "apply_flag_settings"] {
+        steps.extend([want_control(what, "c"), say_ok("c", json!({}))]);
+    }
+    folder.script(1, &steps);
+    let of = |thinking: &str| json!({"orchestrator": {"model": "claude-code/claude-big-9", "thinking": thinking}});
+    has_profiles(
+        &folder,
+        "calm",
+        json!({"calm": of("off"), "middle": of("medium")}),
+    );
+    let mut pi = folder.start();
+    pi.get(json!({"type": "get_available_models"}));
+    let args = folder.read("args");
+    assert!(args.contains("--effort\nlow\n"), "{args}");
+    let note = "\nThis session now runs on claude-code/claude-big-9 · high.";
+    assert_eq!(apply(&mut pi, "middle"), applied("middle", note));
+    let state = pi.get(json!({"type": "get_state"}));
+    assert_eq!(state["thinkingLevel"], "high");
+}
+
 /// Who starts it changes what runs the session then: it knows by these words,
 /// Gentle Shell's own.
 #[test]

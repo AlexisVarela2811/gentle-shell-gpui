@@ -6624,6 +6624,77 @@ test('the efforts are asked again: another model has others', async (t) => {
   assert.deepEqual(await offered(), ['low', 'max']);
 });
 
+for (const [provider, expected] of [['claude-code', ['low', 'high', 'max']], ['antigravity', ['low', 'high', 'max']], ['openai', ['off', 'minimal', 'low', 'medium', 'high']]]) {
+  test(`when the efforts can’t be read, a model of ${provider} offers ${expected.join(', ')}`, async (t) => {
+    const thinkingLevelMap = { off: null, minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: 'max' };
+    const env = await modelPage(t, { state: { thinkingLevel: 'high', model: { provider, id: 'm', reasoning: true, thinkingLevelMap } }, on: { get_available_thinking_levels: () => answer({ success: false, error: 'no' }) } });
+    await env.chip('Effort').click();
+    await settled();
+    assert.deepEqual(byTag(env.body(), 'BUTTON').map(textOf), expected);
+  });
+}
+
+// The permission mode of the session, chosen from its bar.
+async function modeSheet(t, { mode = 'normal', provider = 'claude-code', methods = ['get_permission_mode', 'set_permission_mode'], set = () => answer({ ok: true, data: {} }) } = {}) {
+  const env = await modelPage(t, { state: { model: { ...nativeModels[0], provider } }, on: {
+    capabilities: () => answer({ ok: true, data: { methods } }),
+    get_permission_mode: () => answer({ ok: true, data: { mode } }),
+    set_permission_mode: set,
+  } });
+  const rows = () => byTag(env.body(), 'BUTTON').map((b) => ({ name: textOf(byTag(b, 'B')[0]), says: textOf(ofClass(b, 'd')[0]), on: b.getAttribute('aria-checked') === 'true', off: b.getAttribute('disabled') !== null }));
+  return { ...env, rows, open: async () => { await env.chip('Permission').click(); await settled(); } };
+}
+
+test('the permission mode is chosen for this session, and the bar says it', async (t) => {
+  const env = await modeSheet(t);
+  assert.equal(textOf(env.chip('Permission')), 'Normal');
+  await env.open();
+  assert.deepEqual(env.rows().map(({ name, on, off }) => [name, on, off]), [['Normal', true, false], ['Auto', false, false], ['YOLO', false, false], ['Super YOLO', false, false]]);
+  assert.match(textOf(env.body()), /only to this session/);
+  await byTag(env.body(), 'BUTTON')[2].click();
+  await settled();
+  assert.deepEqual(env.asked.filter(([name]) => name === 'set_permission_mode'), [['set_permission_mode', { mode: 'yolo' }, 's1']]);
+  assert.equal(textOf(env.chip('Permission')), 'YOLO');
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'the sheet closed');
+  // Changed on the computer, the bar follows it.
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'auto' }));
+  assert.equal(textOf(env.chip('Permission')), 'Auto');
+});
+
+test('a mode chosen elsewhere while this one is answered is the one the bar keeps', async (t) => {
+  const set = held(() => answer({ ok: true, data: {} }));
+  const env = await modeSheet(t, { set: set.answer });
+  await env.open();
+  const choosing = byTag(env.body(), 'BUTTON')[2].click(); // not awaited: its answer is held
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'yolo' }));
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'normal' }));
+  set.finish();
+  await choosing;
+  await settled();
+  assert.equal(textOf(env.chip('Permission')), 'Normal');
+});
+
+test('a mode Antigravity doesn’t have shows disabled, with why', async (t) => {
+  const env = await modeSheet(t, { provider: 'antigravity' });
+  await env.open();
+  assert.deepEqual(env.rows().map(({ off }) => off), [false, false, false, true]);
+  assert.equal(env.rows()[3].says, "Antigravity doesn't have it");
+});
+
+test('a mode the session refuses says why, and the bar keeps the one it has', async (t) => {
+  const env = await modeSheet(t, { set: () => answer({ error: 'Auto isn’t in your plan' }, 409) });
+  await env.open();
+  await byTag(env.body(), 'BUTTON')[1].click();
+  await settled();
+  assert.match(textOf(env.body()), /Auto isn’t in your plan/);
+  assert.equal(textOf(env.chip('Permission')), 'Normal');
+});
+
+test('a session that can’t change its mode has no control for it', async (t) => {
+  const env = await modeSheet(t, { methods: ['get_permission_mode'] });
+  assert.equal(env.chip('Permission'), undefined);
+});
+
 test('models that arrive later show in the open list, with what was searched kept', async (t) => {
   let models = nativeModels.slice(0, 2);
   const env = await modelPage(t, { on: { get_available_models: () => answer({ success: true, data: { models } }) } });
@@ -6650,14 +6721,14 @@ test('after a snapshot the permission mode and the profile are asked again, and 
     await buttonNamed(env.root, 'Details: machine, folder, model').click();
     return textOf(env.body());
   };
-  assert.match(await details(), /Permission modesuper-yolo/);
+  assert.match(await details(), /Permission modeSuper YOLO/);
   mode = 'yolo';
   profile = 'work';
   await env.says();
-  assert.match(await details(), /Permission modeyolo/, 'the one it really runs in');
+  assert.match(await details(), /Permission modeYOLO/, 'the one it really runs in');
   assert.equal(textOf(env.chip('Profiles')), 'work');
   await env.hears(desktopEvent('permission_mode_changed', { mode: 'normal' }));
-  assert.match(await details(), /Permission modenormal/);
+  assert.match(await details(), /Permission modeNormal/);
   assert.equal(env.times('set_permission_mode'), 0);
 });
 
@@ -6671,7 +6742,7 @@ test('a snapshot that comes while the session is being read has it read again', 
   await settled();
   assert.equal(reads, 2);
   await buttonNamed(env.root, 'Details: machine, folder, model').click();
-  assert.match(textOf(env.body()), /Permission modeyolo/);
+  assert.match(textOf(env.body()), /Permission modeYOLO/);
 });
 
 test('a profile chosen elsewhere shows on the chip, and its model is read', async (t) => {
@@ -6946,6 +7017,26 @@ test('a profile offers Anthropic and Gemini by subscription to the orchestrator,
   await phone.tap('Back to work');
   assert.match(phone.says('All agents'), /^opus/);
   assert.match(phone.says('Review2 agents'), /^opus/);
+});
+
+test('all the agents at once are offered only the efforts that every one’s model takes', async (t) => {
+  const taking = (...levels) => Object.fromEntries(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((level) => [level, levels.includes(level) ? level : null]));
+  const models = [{ provider: 'claude-code', id: 'opus', reasoning: true, thinkingLevelMap: taking('low', 'high', 'max') }, { provider: 'antigravity', id: 'gemini', reasoning: true, thinkingLevelMap: taking('low', 'high') }];
+  const known = { orchestrator: { model: 'claude-code/opus' }, 'gentle-ai-explore': { model: 'antigravity/gemini' } };
+  const phone = await profilesPage(t, { models: () => answer({ success: true, data: { models } }), profiles: { known, work: { ...known, 'gentle-ai-worker': { model: 'claude-code/gone' }, 'jd-fix-agent': { model: 'claude-code/gone' } } } });
+  const offered = () => byTag(ofClass(phone.body(), 'levels')[0], 'BUTTON').map(textOf).slice(1);
+  await phone.open('known', 'Orchestrator');
+  assert.deepEqual(offered(), ['low', 'high', 'max']);
+  await phone.tap('Back to known');
+  await phone.tap('All agents');
+  assert.deepEqual(offered(), ['low', 'high']);
+  await phone.tap('Back to known');
+  await phone.tap('Back to profiles');
+  await phone.open('work', 'Build2 agents');
+  assert.deepEqual(offered(), [], 'nobody here knows what it takes');
+  await phone.tap('Back to work');
+  await phone.tap('All agents');
+  assert.deepEqual(offered(), []);
 });
 
 test('the reviews show Antigravity’s models off, with why once over them, whatever is searched', async (t) => {
@@ -10302,6 +10393,29 @@ for (const [what, subagents, tasks] of [
     assert.match(rule('.runs .run-task'), /text-overflow: ellipsis; white-space: nowrap/);
   });
 }
+
+test('a subagent that waits for a permission is at work, and can be cancelled', async (t) => {
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path.startsWith('api/session-details?')) return answer({});
+    const { method, params } = JSON.parse(options.body);
+    asked.push([method, params]);
+    if (method === 'capabilities') return gentleShellSays();
+    return answer({ ok: true, success: true, data: method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'waiting' }, { id: 'a1', agent: 'worker', status: 'completed' }] } : {} });
+  });
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  const chip = all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:'));
+  assert.equal(textOf(chip), '1', 'the one at work');
+  await chip.click();
+  await settled();
+  const [cancel, ...others] = byTag(sheetBodyOf(env), 'BUTTON').filter((b) => textOf(b) === 'Cancel');
+  assert.deepEqual(others, []);
+  await cancel.click();
+  await settled();
+  assert.deepEqual(asked.filter(([method]) => method === 'cancel_subagent'), [['cancel_subagent', { id: 'a0' }]]);
+});
 
 test('a conversation’s subagents say their cost only when it is known', async (t) => {
   const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });

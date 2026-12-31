@@ -300,7 +300,7 @@ fn a_picker_that_cannot_reload_keeps_its_list(cx: &mut TestAppContext) {
     for (offers, asks) in [(false, 0), (true, 1)] {
         let agent = Agent::new(offers);
         agent.says.set("failed");
-        view.update(cx, |view, _| view.reset_desktop_channel());
+        view.update(cx, |view, cx| view.reset_desktop_channel(cx));
         let mut played = agent.connect(&view, cx);
         *agent.file.borrow_mut() = vec!["auto:new"];
         show_picker(&view, true, cx);

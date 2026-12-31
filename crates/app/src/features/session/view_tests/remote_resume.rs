@@ -730,7 +730,7 @@ fn a_tab_has_the_conversation_picked_while_it_can_come(cx: &mut TestAppContext) 
             };
             view.update_in(cx, |view, window, cx| match stage {
                 NewWhileQueued | NewWhileSent => view.new_session(window, cx),
-                Restarted => view.reset_desktop_channel(),
+                Restarted => view.reset_desktop_channel(cx),
                 Exited => view.handle_batch([Incoming::Exited(Some(1))], window, cx),
                 _ => {}
             });
