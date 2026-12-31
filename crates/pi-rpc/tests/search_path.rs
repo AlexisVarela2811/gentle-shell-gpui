@@ -141,6 +141,9 @@ fn absolute_and_home_entries_are_still_searched() {
 fn a_project_never_supplies_a_program_started_by_name() {
     const TOOL: &str = "gentle-planted-tool";
     if let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) {
+        // This copy too: macOS searches a relative entry in the folder of
+        // whoever starts the program.
+        std::env::set_current_dir(root.join("project")).unwrap();
         let run = || {
             pi_rpc::command(TOOL)
                 .current_dir(root.join("project"))
