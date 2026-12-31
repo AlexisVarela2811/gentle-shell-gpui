@@ -273,6 +273,28 @@ impl Workspace {
             }
             CommandCenterEvent::Folder => self.choose_first_folder(window, cx),
             CommandCenterEvent::Profiles => self.open_profiles_of_new(window, cx),
+            CommandCenterEvent::Providers => self.open_providers_here(window, cx),
+            CommandCenterEvent::ChooseModel => {
+                if self.ask_for_workspace(window, cx) {
+                    return;
+                }
+                let cwd = self.new_session_cwd(cx);
+                let pane = self.new_agent_pane(cwd, None, None, true, window, cx);
+                let session = self.pane_agent(pane, cx);
+                let into = self
+                    .command_center
+                    .as_ref()
+                    .and_then(|(view, _)| view.read(cx).new_session_in());
+                let space = self
+                    .spaces
+                    .iter()
+                    .position(|space| Some(all_sessions::space_site(space).id.as_str()) == into);
+                self.push_tab_in(space.unwrap_or(self.current), pane);
+                self.reveal_pane(pane, window, cx);
+                if let Some(session) = session {
+                    session.update(cx, |view, cx| view.choose_first_model(window, cx));
+                }
+            }
             CommandCenterEvent::NewSession(message, space) => {
                 let sites = self.spaces.iter().map(all_sessions::space_site);
                 let place = |id: &String| sites.clone().position(|site| site.id == *id);

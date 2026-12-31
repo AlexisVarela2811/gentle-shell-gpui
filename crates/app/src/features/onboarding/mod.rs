@@ -146,7 +146,7 @@ pub struct OnboardingView {
     _probe: Task<()>,
     _job: Task<()>,
     #[cfg(test)]
-    test_probe: Option<TestProbe>,
+    pub(crate) test_probe: Option<TestProbe>,
     #[cfg(test)]
     test_install: Option<TestInstall>,
 }

@@ -592,6 +592,7 @@ mod tests {
             need: Need::Required,
             status,
             fix: Fix::Auto,
+            subscription: None,
         }
     }
 

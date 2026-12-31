@@ -119,7 +119,12 @@ impl WelcomeView {
         cx.notify();
     }
 
-    fn check_again(&mut self, cx: &mut Context<Self>) {
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_setup(&self) -> Entity<OnboardingView> {
+        self.setup.clone()
+    }
+
+    pub(crate) fn check_again(&mut self, cx: &mut Context<Self>) {
         self.setup.update(cx, |setup, cx| setup.check_again(cx));
     }
 }

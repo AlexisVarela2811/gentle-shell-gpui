@@ -43,6 +43,13 @@ impl ProvidersView {
     /// Resolving the launcher can wait on the login-shell PATH probe, and
     /// spawning starts Node: both run on the background executor.
     pub(super) fn start(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if cx
+            .try_global::<crate::features::session::InertTestBackend>()
+            .is_some()
+        {
+            return;
+        }
         self._io = cx.spawn_in(window, async move |this, cx| {
             let (helper, rx) = cx
                 .background_executor()

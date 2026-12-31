@@ -93,6 +93,8 @@ pub enum CommandCenterEvent {
     Folder,
     /// Open the profiles.
     Profiles,
+    Providers,
+    ChooseModel,
     /// What is written and not sent, or who it is for, changed: it is to be
     /// saved ([`CommandCenter::unsent`]).
     Unsent,
@@ -245,6 +247,7 @@ pub struct CommandCenter {
     moving: Option<Move>,
     /// The default model of a new session, as the welcome says it.
     model: Option<String>,
+    connected: Option<bool>,
     map: Map,
     /// What the sessions, their subagents and the user tell each other, by
     /// the milliseconds since `began`.
@@ -586,6 +589,7 @@ impl CommandCenter {
             boxed: Rc::default(),
             moving: None,
             model: None,
+            connected: None,
             map: Map::new(window, cx),
             traffic: Traffic::default(),
             noted_beside: false,

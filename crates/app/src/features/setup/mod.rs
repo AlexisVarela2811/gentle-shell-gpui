@@ -25,6 +25,7 @@ use serde_json::json;
 use crate::features::app_update::Extraction;
 use crate::shared::language;
 
+pub(crate) use extras::welcome_connected;
 pub use fetch::diagram_renderer_source;
 pub use probe::platform_label;
 use probe::{DEADLINE, Version, capture, parse_version};
@@ -75,6 +76,8 @@ pub struct Check {
     pub need: Need,
     pub status: Status,
     pub fix: Fix,
+    /// A separate sign-in that the Shell's registry cannot rule out.
+    pub subscription: Option<String>,
 }
 
 /// Progress and tool output, one line at a time.
@@ -182,6 +185,7 @@ pub struct Words {
     provider_signed_in: String,
     provider_key_set: String,
     provider_claude_sign_in: String,
+    subscription: String,
     provider_none: String,
     // Gentle Shell and its setup.
     shell_missing: String,
@@ -417,6 +421,7 @@ impl Words {
             provider_signed_in: text("setup.provider.signed_in"),
             provider_key_set: text("setup.provider.key_set"),
             provider_claude_sign_in: text("setup.provider.claude_sign_in"),
+            subscription: text("provider.claude_code"),
             provider_none: text("setup.provider.none"),
             shell_missing: text("setup.shell.missing"),
             shell_no_pi: text("setup.shell.no_pi"),
@@ -737,6 +742,8 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
                 need,
                 status,
                 fix,
+                subscription: (id == CheckId::Provider && signed_in == Some(true))
+                    .then(|| words.subscription.clone()),
             }
         })
         .collect()

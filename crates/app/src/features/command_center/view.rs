@@ -1311,7 +1311,8 @@ impl CommandCenter {
         let entry = self.entry(&talk.key).cloned();
         let title = entry.as_ref().map(|entry| entry.title.clone());
         let (key, title) = (talk.key.clone(), title.unwrap_or_else(|| self.title(&talk)));
-        let gone = match self.place(&talk, cx) {
+        let destination = self.place(&talk, cx);
+        let gone = match destination {
             Place::Here => None,
             Place::Moved => Some("command_center.moved"),
             Place::Away => Some("command_center.away"),
@@ -1406,7 +1407,23 @@ impl CommandCenter {
                     .children(failure),
             );
         if let Some(gone) = gone {
-            return panel.child(status("command-center-closed", language::text(cx, gone)));
+            let panel = panel.child(status("command-center-closed", language::text(cx, gone)));
+            return panel.when(destination == Place::Closed && self.written(cx), |panel| {
+                let label = language::text(cx, "command_center.reuse_draft");
+                panel.child(
+                    choice("command-center-reuse-draft", label.clone())
+                        .debug_selector(|| "command-center-reuse-draft".into())
+                        .text_sm()
+                        .child(div().min_w_0().child(label))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.pressed() {
+                                this.choose(None, window, cx);
+                                this.focus_message(window, cx);
+                            }
+                        }))
+                        .test_support(),
+                )
+            });
         }
         if unknown && reading.is_none() && self.asks(&key, cx).is_none() {
             let loading = loaded == Loaded::Loading;

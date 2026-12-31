@@ -8,6 +8,7 @@
 //! something written shows it whole at once. With the first message the box
 //! goes up to its place over the map.
 
+use gpui_kit::prelude::FluentBuilder;
 use std::time::Duration;
 
 use gentle_core::rose::OPENS;
@@ -416,10 +417,44 @@ impl CommandCenter {
         let install = self.render_install(cx);
         let note = self.note.as_ref().map(|note| self.render_note(note, cx));
         let returned = self.render_returned(cx);
-        let told = install.is_some() || note.is_some() || !returned.is_empty();
+        let local = !self.new_in().is_some_and(|site| self.is_machine(site));
+        let guide = local && self.connected == Some(false);
+        let choose = local && self.connected == Some(true) && self.model.is_none();
+        let told = guide || choose || install.is_some() || note.is_some() || !returned.is_empty();
         told.then(|| {
-            let told = v_flex().min_w_0().gap_2().children(install);
-            told.children(note).children(returned)
+            let action = |id: &'static str, key, event: fn() -> CommandCenterEvent| {
+                let label = language::text(cx, key);
+                choice(id, label.clone())
+                    .debug_selector(move || id.into())
+                    .text_sm()
+                    .child(div().min_w_0().child(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.pressed() {
+                            cx.emit(event());
+                        }
+                    }))
+                    .test_support()
+            };
+            v_flex()
+                .min_w_0()
+                .gap_2()
+                .children(install)
+                .children(note)
+                .children(returned)
+                .when(guide, |panel| {
+                    panel.child(action(
+                        "command-center-providers",
+                        "command_center.welcome.providers",
+                        || CommandCenterEvent::Providers,
+                    ))
+                })
+                .when(choose, |panel| {
+                    panel.child(action(
+                        "command-center-choose-model",
+                        "command_center.welcome.choose",
+                        || CommandCenterEvent::ChooseModel,
+                    ))
+                })
         })
     }
 
@@ -464,6 +499,13 @@ impl CommandCenter {
     /// The id of the workspace or machine a new session goes to.
     pub fn new_session_in(&self) -> Option<&str> {
         self.new_in().map(|site| site.id.as_str())
+    }
+
+    pub fn set_connected(&mut self, connected: Option<bool>, cx: &mut Context<Self>) {
+        if self.connected != connected {
+            self.connected = connected;
+            cx.notify();
+        }
     }
 
     /// The default model a new session starts on, once it was read.

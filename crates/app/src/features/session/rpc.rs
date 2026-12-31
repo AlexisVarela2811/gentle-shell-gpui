@@ -1712,12 +1712,32 @@ impl SessionView {
         });
     }
 
-    pub(super) fn set_model(&mut self, model: ModelInfo, cx: &mut Context<Self>) {
+    pub(super) fn offer_profiles(&self, cx: &mut Context<Self>) {
+        self.toast_then(
+            Notification::info(language::text(cx, "command_center.welcome.default")),
+            |_, cx| {
+                cx.emit(SessionEvent::OpenScreen(
+                    gentle_core::commands::Screen::Profiles,
+                ))
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn set_model(
+        &mut self,
+        model: ModelInfo,
+        offer_profiles: bool,
+        cx: &mut Context<Self>,
+    ) {
         let command = json!({"type": "set_model", "provider": model.provider, "modelId": model.id});
         self.request(command, cx, move |this, result, cx| {
             if this.report(result).is_some() {
                 this.models.current = Some(model);
                 this.models.provisional = Provisional::Off;
+                if offer_profiles {
+                    this.offer_profiles(cx);
+                }
                 this.refresh_stats(cx);
                 this.refresh_thinking_levels(cx);
                 this.request(json!({"type": "get_state"}), cx, |this, result, _| {

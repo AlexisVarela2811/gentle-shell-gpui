@@ -34,6 +34,7 @@ pub(in crate::features::session) struct Live {
     /// Keyboard highlight of the front dialog, by dialog id.
     pub(super) dialog_cursor: Option<(String, usize)>,
     pub(in crate::features::session) model_picker: bool,
+    pub(in crate::features::session) welcome_picker: bool,
     /// Whether the composer's profile switch is open.
     pub(in crate::features::session) profile_picker: bool,
     pub(in crate::features::session) history_picker: bool,

@@ -14,6 +14,20 @@ use crate::shared::language;
 use crate::shared::ui;
 
 impl ProvidersView {
+    /// Only positive evidence from an explicitly opened local sign-in.
+    /// A failed model listing also produces an unconfigured row.
+    pub(crate) fn local_subscription(&self) -> bool {
+        self.machine.is_none()
+            && self.remote.is_none()
+            && (self
+                .providers
+                .iter()
+                .any(|row| row.configured && Agent::of_provider(&row.id).is_some())
+                || self.flow.as_ref().is_some_and(|flow| {
+                    flow.agent.is_some() && !flow.install && matches!(flow.finished, Some(Ok(())))
+                }))
+    }
+
     pub(super) fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.filter.read(cx).value().to_lowercase();
         let matching = self.providers.iter().filter(|p| {
@@ -47,9 +61,12 @@ impl ProvidersView {
             };
             groups[group].1.push(provider);
         }
-        groups[1]
-            .1
-            .sort_by_key(|p| p.oauth.as_ref().is_some_and(|o| !o.subscription));
+        groups[1].1.sort_by_key(|p| {
+            (
+                Agent::of_provider(&p.id).is_none(),
+                p.oauth.as_ref().is_some_and(|o| !o.subscription),
+            )
+        });
         if groups.iter().all(|(_, list)| list.is_empty()) {
             return v_flex()
                 .py_8()
@@ -150,7 +167,13 @@ impl ProvidersView {
         let sign_in = provider
             .oauth
             .as_ref()
-            .map(|o| o.label.clone())
+            .map(|o| {
+                if provider.id == "anthropic" {
+                    language::text(cx, "providers.row.anthropic")
+                } else {
+                    o.label.clone()
+                }
+            })
             .or_else(|| {
                 provider
                     .source
@@ -167,6 +190,10 @@ impl ProvidersView {
         let row = h_flex()
             // An id, so the row lights up as the pointer enters it.
             .id(SharedString::from(format!("provider-row-{}", provider.id)))
+            .debug_selector({
+                let id = provider.id.clone();
+                move || format!("provider-row-{id}")
+            })
             .px_2()
             .py_1p5()
             .gap_3()
@@ -197,7 +224,7 @@ impl ProvidersView {
                         d.child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .when(provider.id != "anthropic", |row| row.truncate())
                                 .text_xs()
                                 .text_color(ui::muted())
                                 .child(detail),
@@ -279,5 +306,51 @@ impl ProvidersView {
             SharedString::from(format!("provider-{}-{index}", provider.id)),
             row,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use serde_json::json;
+
+    use super::{Mode, ProviderInfo, ProvidersView};
+
+    fn row(id: &str, configured: bool) -> ProviderInfo {
+        serde_json::from_value(json!({
+            "id": id, "name": id, "configured": configured,
+            "oauth": {"label": id, "subscription": true}
+        }))
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn first_run_only_trusts_positive_subscription_evidence(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| ProvidersView::blank(Mode::Manage, window, cx));
+        view.update(cx, |view, _| {
+            for id in ["claude-code", "antigravity"] {
+                view.providers = vec![row("anthropic", false), row(id, false)];
+                assert!(!view.local_subscription());
+                view.providers = vec![row("anthropic", false), row(id, true)];
+                assert!(view.local_subscription());
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn first_run_subscription_precedes_plain_anthropic(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| ProvidersView::blank(Mode::Manage, window, cx));
+        view.update(cx, |view, cx| {
+            view.providers = vec![row("anthropic", false), row("claude-code", false)];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let claude = cx.debug_bounds("provider-row-claude-code").unwrap();
+        let plain = cx.debug_bounds("provider-row-anthropic").unwrap();
+        assert!(claude.top() < plain.top());
     }
 }

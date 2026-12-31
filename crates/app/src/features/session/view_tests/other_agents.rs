@@ -444,6 +444,29 @@ fn on_opus(cx: &mut TestAppContext) -> (Entity<SessionView>, Played, &mut Visual
     (view, played, cx)
 }
 
+#[gpui::test]
+fn first_run_offers_profiles_only_after_the_model_is_confirmed(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = on_opus(cx);
+    let choose = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.choose_first_model(window, cx));
+        });
+    };
+    choose(cx);
+    played.settle(&view, cx);
+    cx.simulate_keystrokes("escape");
+    played.settle(&view, cx);
+    assert_eq!(super::warnings(cx), 0);
+    choose(cx);
+    played.settle(&view, cx);
+    cx.simulate_keystrokes("down enter");
+    played.settle(&view, cx);
+    assert_eq!(super::warnings(cx), 0);
+    answer(&played, "set_model", json!({"success": true, "data": {}}));
+    played.settle(&view, cx);
+    assert_eq!(super::warnings(cx), 1);
+}
+
 /// S14: until the work under way ends the tab says what it goes on with, also
 /// when another device chose it, and works as before meanwhile.
 #[gpui::test]
@@ -478,7 +501,7 @@ fn a_model_that_was_not_taken_leaves_the_one_there_is(cx: &mut TestAppContext) {
     ] {
         let (view, mut played, cx) = on_opus(cx);
         view.update(cx, |view, cx| {
-            view.set_model(model("claude-code", "fable", "Fable"), cx)
+            view.set_model(model("claude-code", "fable", "Fable"), true, cx)
         });
         played.settle(&view, cx);
         answer(
@@ -492,6 +515,7 @@ fn a_model_that_was_not_taken_leaves_the_one_there_is(cx: &mut TestAppContext) {
             let items = format!("{:?}", view.transcript.items);
             assert_eq!(items.contains(why), said, "{items}");
         });
+        assert_eq!(super::warnings(cx), 0, "no offer for a rejected model");
     }
 }
 

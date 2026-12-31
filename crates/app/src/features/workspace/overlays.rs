@@ -21,6 +21,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.recheck_welcome(cx);
         self.no_folder_chosen(cx);
         match &overlay {
             // Their query took the keyboard as they were built.
@@ -1600,8 +1601,12 @@ impl Workspace {
     }
 
     /// This computer's Sign in screen.
-    fn open_providers_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self.active_cwd(cx);
+    pub(super) fn open_providers_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = if self.welcomed == super::welcomes::Welcomes::Yes {
+            self.new_session_cwd(cx)
+        } else {
+            self.active_cwd(cx)
+        };
         let view = cx.new(|cx| ProvidersView::new(cwd, window, cx));
         self.attach_providers(view, window, cx);
     }
@@ -1648,6 +1653,11 @@ impl Workspace {
                 // another machine only the tabs following its sessions,
                 // which ask their agent there (`reload_credentials`).
                 ProvidersEvent::Changed(machine) => {
+                    if machine.is_none()
+                        && let Some(view) = &this.resume_welcome
+                    {
+                        view.update(cx, |view, cx| view.check_again(cx));
+                    }
                     // A canvas' floating agent signs in from its own buttons.
                     let agents: Vec<_> = this
                         .panes
@@ -1662,6 +1672,11 @@ impl Workspace {
                     }
                 }
                 ProvidersEvent::AgentChanged(machine) => {
+                    if machine.is_none()
+                        && let Some(view) = &this.resume_welcome
+                    {
+                        view.update(cx, |view, cx| view.check_again(cx));
+                    }
                     let here = gentle_core::remote_machines::THIS_MACHINE;
                     let changed = machine.as_deref().unwrap_or(here);
                     let agents: Vec<_> = this

@@ -129,6 +129,11 @@ impl SessionView {
             )
     }
 
+    pub(crate) fn choose_first_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_model_picker(true, window, cx);
+        self.live.welcome_picker = true;
+    }
+
     pub(crate) fn set_model_picker(
         &mut self,
         open: bool,
@@ -139,6 +144,7 @@ impl SessionView {
             return;
         }
         self.live.model_picker = open;
+        self.live.welcome_picker = false;
         if open {
             // Who signed in since has them now.
             if !self.models.missing.is_empty() {
@@ -226,9 +232,12 @@ impl SessionView {
     }
 
     fn pick_model(&mut self, model: ModelInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let offer = self.live.welcome_picker;
         self.set_model_picker(false, window, cx);
         if self.models.current.as_ref() != Some(&model) {
-            self.set_model(model, cx);
+            self.set_model(model, offer, cx);
+        } else if offer && self.next_model(cx).is_none() {
+            self.offer_profiles(cx);
         }
     }
 
@@ -502,7 +511,12 @@ impl SessionView {
                                 .rounded(rems(ui::ISLAND_ROW / 16.))
                                 .bg(ui::well())
                                 .child(Icon::new(IconName::Search).xsmall().text_color(ui::faint()))
-                                .child(div().flex_1().child(Input::new(&search).appearance(false))),
+                                .child(
+                                    div()
+                                        .debug_selector(|| "session-model-search".into())
+                                        .flex_1()
+                                        .child(Input::new(&search).appearance(false)),
+                                ),
                         ),
                     )
                     .child(div().relative().child(list).vertical_scrollbar(&scroll))
