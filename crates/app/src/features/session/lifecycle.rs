@@ -1157,6 +1157,29 @@ impl SessionView {
         });
     }
 
+    /// Follow `served`, listed by this machine's server, as this tab's
+    /// session: its stand-in process goes.
+    #[cfg(all(test, unix))]
+    pub(crate) fn follow_stand_in(
+        &mut self,
+        served: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = crate::features::remote::SessionRef {
+            machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+            machine_name: "This machine".into(),
+            session: served.into(),
+            title: served.into(),
+        };
+        let (session, rx) = crate::features::remote::follow(&at, cx).unwrap();
+        self.served = Some(served.into());
+        self.backend.status = BackendStatus::Ready(Link::Remote(session));
+        self._io = cx.spawn_in(window, async move |this, cx| {
+            apply_incoming(&this, &rx, cx).await;
+        });
+    }
+
     /// Ask the stand-in backend what a real one is asked once it is up.
     #[cfg(all(test, unix))]
     pub(crate) fn ask_stand_in(&mut self, cx: &mut Context<Self>) {

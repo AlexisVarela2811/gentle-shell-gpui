@@ -902,7 +902,10 @@ impl SessionView {
     /// there"; left running, nothing is sent.
     ///
     /// [`UNDO_CLOSE_SECS`]: pi_rpc::remote::relay::UNDO_CLOSE_SECS
-    pub fn close_agent(&self, cx: &mut App) {
+    pub fn close_agent(&mut self, cx: &mut App) {
+        // Before the close: with another client on the session, it only lets
+        // go of this one, whose cancel its server then refuses.
+        self.close_lent_voice();
         if self.keep_running {
             return;
         }
