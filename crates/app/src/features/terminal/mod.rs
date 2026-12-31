@@ -357,12 +357,14 @@ impl Drop for TerminalView {
     }
 }
 
-/// The local login shell: its program and arguments.
+/// The local login shell (`$SHELL`, else the account's): its program and
+/// arguments.
 #[cfg(unix)]
 fn login_shell() -> (String, Vec<String>) {
     let program = std::env::var("SHELL")
         .ok()
         .filter(|s| !s.is_empty() && Path::new(s).exists())
+        .or_else(|| pi_rpc::account_shell()?.into_os_string().into_string().ok())
         .or_else(|| {
             Path::new("/bin/zsh")
                 .exists()
@@ -3358,6 +3360,46 @@ mod tests {
     use rio_vt::crosswords::{Crosswords, CrosswordsSize};
     use rio_vt::event::{RioEvent, WindowId};
     use rio_vt::performer::handler::Processor;
+
+    /// In copies of this program: the environment is shared by every test.
+    #[cfg(unix)]
+    #[test]
+    fn the_login_shell_is_shell_or_the_accounts() {
+        const CHILD: &str = "GENTLE_TEST_LOGIN_SHELL";
+        if std::env::var_os(CHILD).is_some() {
+            let expected = std::env::var_os("SHELL")
+                .map(std::path::PathBuf::from)
+                .or_else(pi_rpc::account_shell);
+            let (program, args) = super::login_shell();
+            // An account with no login shell has nothing to compare with.
+            if let Some(expected) = expected {
+                assert_eq!(std::path::PathBuf::from(program), expected);
+            }
+            assert_eq!(args, ["-l"]);
+            return;
+        }
+        for shell in [Some("/bin/sh"), None] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "features::terminal::tests::the_login_shell_is_shell_or_the_accounts",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("SHELL");
+            if let Some(shell) = shell {
+                child.env("SHELL", shell);
+            }
+            let out = child.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "SHELL={shell:?}: {said}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 
     /// A window showing the terminal `build` makes, and the number of
     /// [`super::TerminalEvent::ShellWrote`] it told so far.

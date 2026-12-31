@@ -32,6 +32,8 @@ pub use login::{
 pub use job::contain;
 #[cfg(windows)]
 pub use job::{child_job, whole_job};
+#[cfg(unix)]
+pub use launch::account_shell;
 #[cfg(windows)]
 pub use launch::neutral_dir;
 pub use launch::{
