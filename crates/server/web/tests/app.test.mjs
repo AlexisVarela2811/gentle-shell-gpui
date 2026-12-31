@@ -4386,6 +4386,37 @@ test('an ended session that did send its conversation keeps it above the card', 
   assert.ok(!classed(root, 'ended')[0].className.includes('error'));
 });
 
+test('a session whose server stopped is followed again once its machine is back, and says its turn was cut', async (t) => {
+  const listed = { id: 's5', state: 'working', title: 'Deploy', cwd: '/work/api' };
+  const { root, view, stream, sources } = conversationOf(t, listed);
+  const messages = [{ role: 'user', content: 'ship it' }];
+  stream.fire('snapshot', { messages, state: { isStreaming: true }, questions: [] });
+  await settle();
+  stream.fire('ended', { reason: 'the server stopped', lost: true });
+  await settle();
+  assert.equal(classed(root, 'ended')[0].hidden, true, 'not over: its server brings it back');
+  assert.match(textOf(classed(root, 'tx')[0]), /ship it/);
+  assert.equal(view.streamDown(), true, 'the page says it is reconnecting');
+  const following = () => sources.filter((s) => s.url.startsWith('api/session'));
+  const feeds = (machine) => {
+    app.state.machines = [machine];
+    view.machines();
+  };
+  // As the host lists one that worked when it was last seen.
+  feeds({ ...studio([{ ...listed, state: 'idle' }]), status: 'unreachable' });
+  assert.equal(classed(root, 'strip')[0].hidden, true, 'nothing of it works now');
+  assert.equal(following().length, 1, 'nothing to follow while it is away');
+  feeds(studio([{ ...listed, state: 'idle', restored: true, interrupted: true }]));
+  assert.equal(following().length, 2);
+  following()[1].fire('snapshot', { messages, state: { isStreaming: false }, questions: [], interrupted: true });
+  await settle();
+  assert.match(textOf(classed(root, 'tx')[0]), /ship it.*The last turn was interrupted: the server stopped/s);
+  assert.equal(classed(root, 'ended')[0].hidden, true);
+  assert.equal(classed(root, 'composer')[0].hidden, false, 'and it can be written to');
+  feeds(studio([{ ...listed, state: 'idle', restored: true, interrupted: true }]));
+  assert.equal(following().length, 2, 'followed once');
+});
+
 test('the working strip’s live region holds only its words; the ticking clock sits outside it', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', since: Date.now() - 5000, cwd: '/work/x' });
   stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });

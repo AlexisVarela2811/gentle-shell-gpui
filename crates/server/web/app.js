@@ -244,6 +244,11 @@ function stream(url, handlers, onLink) {
   return {
     revive,
     reopen: open,
+    // Closed until `reopen`, or `revive` as the page comes back.
+    pause() {
+      clearTimeout(timer);
+      source?.close();
+    },
     close() {
       stopped = true;
       clearTimeout(timer);
@@ -2277,6 +2282,7 @@ function stateMark(group, off) {
 
 function actionLine(machine, session) {
   if (session.state === 'error' && session.error) return firstLine(session.error, 160);
+  if (session.state === 'idle' && session.interrupted) return ui('session_interrupted');
   const latest = state.latest.get(key(machine.id, session.id));
   if (latest) return [plainLine(latest.lead), latest.lead && latest.code ? ' ' : '', latest.code ? h('code', {}, latest.code) : ''];
   if (session.state === 'idle' && session.restored) return ui('session_restored');
@@ -3320,7 +3326,7 @@ export function center(was) {
     return h('li', {}, sessionButton(x, options), crew && crewList(x, crew.shown, crew.more));
   }));
   const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), project(session), session.cwd, sinceText({ machine, session }),
-    todoOf(session), crewOf(session), wroteOf(machine, session), session.error, session.restored, state.latest.get(key(machine.id, session.id))];
+    todoOf(session), crewOf(session), wroteOf(machine, session), session.error, session.restored, session.interrupted, state.latest.get(key(machine.id, session.id))];
 
   function drawForYou() {
     const need = needing();
@@ -4241,6 +4247,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       c.tools.set(item.id, item);
       noteTool(item);
     }
+    if (snap?.interrupted) push({ kind: 'notice', tone: 'warn', text: ui('turn_interrupted') });
     c.working = streaming;
     // The host says how many wait, not which: none left is all it can tell.
     if (snap?.state?.pendingMessageCount === 0) {
@@ -5837,6 +5844,18 @@ export function conversation(machineId, sessionId) {
       ended(data) {
         // The browser reconnects by itself if the restart then fails.
         if (c.reloading) return;
+        // Its server stopped, and brings the session back when it returns:
+        // followed again once its machine is connected.
+        if (data?.lost) {
+          c.lost = true;
+          c.working = false;
+          c.linked = false;
+          live.pause();
+          showBanner();
+          schedule();
+          drawChrome();
+          return;
+        }
         c.ended = data?.reason || true;
         c.working = false;
         c.replaced = null;
@@ -5895,6 +5914,11 @@ export function conversation(machineId, sessionId) {
   });
   return {
     machines() {
+      const { machine, session } = meta();
+      if (c.lost && session && machine.status === 'connected') {
+        c.lost = false;
+        live.reopen();
+      }
       drawChrome();
       checkGone();
     },

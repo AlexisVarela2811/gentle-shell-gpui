@@ -217,6 +217,9 @@ impl Seen {
                     "error": session.error,
                     "restored": session.restored,
                 });
+                if session.interrupted {
+                    entry["interrupted"] = json!(true);
+                }
                 if session.hibernated {
                     entry["hibernated"] = json!(true);
                 }

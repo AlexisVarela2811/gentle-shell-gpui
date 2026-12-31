@@ -904,6 +904,10 @@ struct Session {
     session_file: Option<String>,
     /// Brought back after a restart, and no run since.
     restored: bool,
+    /// A server stopped while it was at work ([`Self::unfinished`]), and no
+    /// run since: kept across restarts, sleeps and wakes until then, so
+    /// whoever comes back to it is told.
+    interrupted: bool,
     /// Its title is the name its agent gave it, which a prompt never
     /// replaces.
     named: bool,
@@ -949,6 +953,13 @@ impl Session {
     /// waits for an answer: what it last said of its work still holds.
     fn at_work(&self) -> bool {
         matches!(self.current(), Activity::Working | Activity::Waiting)
+    }
+
+    /// Whether the server ending now leaves something of it cut, or an
+    /// earlier end did and it hasn't run since. A question alone doesn't
+    /// count: one a turn asked has the turn running.
+    fn unfinished(&self) -> bool {
+        self.interrupted || self.running || !self.background.is_empty()
     }
 
     /// What its entry in the list has for the Command center.
@@ -1325,6 +1336,7 @@ struct Start {
     bot_id: Option<String>,
     resume: Option<String>,
     restored: bool,
+    interrupted: bool,
 }
 
 struct Attachment {
@@ -1567,6 +1579,7 @@ impl State {
                 since: Some(s.since),
                 error: s.ended.clone(),
                 restored: s.restored,
+                interrupted: s.interrupted,
                 closed: s.closed.is_some(),
                 hibernated: !s.awake(),
                 session_file: s.session_file.clone(),
@@ -1626,7 +1639,8 @@ impl State {
     }
 
     /// Save the sessions to bring back after a restart, at `path`. Not
-    /// while stopping: they are taken out then, and must stay saved.
+    /// while stopping: they are taken out then, and must stay saved
+    /// ([`Server::stop`] saves them).
     fn persist(&self, path: &Path) {
         if let Err(error) = self.save(path) {
             eprintln!("could not save the sessions: {error:#}");
@@ -1637,9 +1651,13 @@ impl State {
         if self.stopping {
             return Ok(());
         }
+        saved::write(path, &self.saved())
+    }
+
+    /// The sessions to bring back after a restart, as they are now.
+    fn saved(&self) -> Vec<Saved> {
         // One closed and waiting to stop doesn't come back after a restart.
-        let list: Vec<Saved> = self
-            .sessions
+        self.sessions
             .iter()
             .filter(|s| s.closed.is_none())
             .map(|s| Saved {
@@ -1651,10 +1669,10 @@ impl State {
                 bot_id: s.bot_id.clone(),
                 hibernated: !s.awake(),
                 asleep_since: s.asleep_since,
+                interrupted: s.unfinished(),
             })
             .chain(self.parked_bots.iter().map(|(saved, _)| saved.clone()))
-            .collect();
-        saved::write(path, &list)
+            .collect()
     }
 }
 
@@ -1758,6 +1776,7 @@ impl Server {
                     bot_id: entry.bot_id.clone(),
                     resume,
                     restored: true,
+                    interrupted: entry.interrupted,
                 })
             };
             match started {
@@ -1843,8 +1862,9 @@ impl Server {
             last_followed: Instant::now(),
             work: Work::default(),
             session_file: resume,
-            // Nothing of it was interrupted: it was asleep.
+            // Nothing of it ran when the server stopped: it was asleep.
             restored: false,
+            interrupted: entry.interrupted,
             named: false,
             images: Images::default(),
             image_file: Arc::default(),
@@ -1897,6 +1917,8 @@ impl Server {
             file.is_some() && session.told.file(another && session.session_file.is_some());
         session.told.state(&data);
         if another {
+            // A turn cut in the conversation it left is not this one's.
+            session.interrupted &= session.session_file.is_none();
             session.session_file = file;
             self.intercom.look_again(id);
         } else if !renamed {
@@ -2534,38 +2556,52 @@ impl Server {
         if let Some(hub) = hub {
             hub.stop();
         }
-        let ids: Vec<String> = {
-            let state = self.state.lock().unwrap();
-            state.sessions.iter().map(|s| s.id.clone()).collect()
-        };
-        for id in &ids {
-            self.remember_file(id);
+        // The clients first: none starts another turn from here on. What is
+        // at work now ends with its agent: it comes back as interrupted.
+        let mut state = self.state.lock().unwrap();
+        let clients = std::mem::take(&mut state.clients);
+        for session in &mut state.sessions {
+            session.interrupted = session.unfinished();
         }
-        let (sessions, clients) = {
-            let mut state = self.state.lock().unwrap();
-            (
-                std::mem::take(&mut state.sessions),
-                std::mem::take(&mut state.clients),
-            )
-        };
+        let mut saved = state.saved();
         for client in &clients {
             for attachment in &client.attached {
                 if let Some(forwarding) = &attachment.forwarding {
                     forwarding.gate.close();
                 }
-                let (code, stderr) = sessions
+                let (code, stderr) = state
+                    .sessions
                     .iter()
                     .find(|session| session.id == attachment.session)
                     .map(|session| session_stop_details(Some(client.via), session))
                     .unwrap_or((None, Vec::new()));
                 let _ = client.connection.send(&wire::detached_with_details(
                     &attachment.session,
-                    "the server stopped",
+                    wire::SERVER_STOPPED,
                     code,
                     &stderr,
                 ));
             }
             client.connection.finish();
+        }
+        let ids: Vec<String> = state.sessions.iter().map(|s| s.id.clone()).collect();
+        drop(state);
+        // All at once: one that doesn't answer holds up no other.
+        std::thread::scope(|scope| {
+            for id in &ids {
+                scope.spawn(|| self.remember_file(id));
+            }
+        });
+        let sessions = std::mem::take(&mut self.state.lock().unwrap().sessions);
+        for entry in &mut saved {
+            if let Some(session) = sessions.iter().find(|session| session.id == entry.id) {
+                entry.title.clone_from(&session.title);
+                entry.session_file.clone_from(&session.session_file);
+                entry.interrupted = session.interrupted;
+            }
+        }
+        if let Err(error) = saved::write(&self.saved_path(), &saved) {
+            eprintln!("could not save the sessions: {error:#}");
         }
         for session in &sessions {
             if let Some(process) = &session.process {
@@ -4344,6 +4380,7 @@ impl Server {
             bot_id: None,
             resume,
             restored: false,
+            interrupted: false,
         })?;
         Ok(id)
     }
@@ -4432,6 +4469,7 @@ impl Server {
                 bot_id: Some(bot_id.to_owned()),
                 resume: Some(file),
                 restored: false,
+                interrupted: false,
             };
             self.save_bot_conversation(&start)?;
             Ok::<_, String>((start, process, incoming))
@@ -4512,6 +4550,7 @@ impl Server {
                 bot_id: start.bot_id.clone(),
                 hibernated: false,
                 asleep_since: None,
+                interrupted: false,
             },
             None,
         ));
@@ -4660,6 +4699,7 @@ impl Server {
                 work,
                 session_file: start.resume,
                 restored: start.restored,
+                interrupted: start.interrupted,
                 named: false,
                 images: Images::default(),
                 image_file: Arc::default(),
@@ -4840,6 +4880,7 @@ impl Server {
                 session.work = Work::track(&process);
                 session.process = Some(process);
                 session.ended = None;
+                session.interrupted &= session.session_file == resume;
                 session.session_file = resume;
                 session.since = now_ms();
                 session.awake_since = Instant::now();
@@ -4888,7 +4929,12 @@ impl Server {
                         session.sync_work();
                         if !request.method.is_dialog() {
                             let told = session.told.changed();
-                            if note_agents_ended(&mut session.background, &request) || told {
+                            let unfinished = session.unfinished();
+                            let ended = note_agents_ended(&mut session.background, &request);
+                            if session.unfinished() != unfinished {
+                                state.persist(&self.saved_path());
+                            }
+                            if ended || told {
                                 state.touched(id);
                             }
                             continue;
@@ -4906,6 +4952,7 @@ impl Server {
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
                         let told = session.told.changed();
+                        let unfinished = session.unfinished();
                         match event["type"].as_str() {
                             Some("agent_start") => {
                                 session.running = true;
@@ -4913,6 +4960,7 @@ impl Server {
                                 // The list goes out below, as it starts
                                 // working.
                                 session.restored = false;
+                                session.interrupted = false;
                             }
                             Some("tool_execution_start" | "tool_execution_end")
                                 if note_cancel(
@@ -4964,8 +5012,12 @@ impl Server {
                             _ if told => {}
                             _ => continue,
                         }
-                        if retitled {
+                        // Saved as it starts and ends its work, so a server
+                        // that is killed says what it cut when it is back.
+                        if retitled || session.unfinished() != unfinished {
                             state.persist(&self.saved_path());
+                        }
+                        if retitled {
                             state.announce();
                             crate::intercom::settle(self);
                         }
@@ -5024,6 +5076,7 @@ impl Server {
                 session.questions.clear();
                 session.told = Told::default();
                 state.refresh(id);
+                state.persist(&self.saved_path());
             }
         }
         state.announce();
@@ -5460,6 +5513,9 @@ impl Forwarder {
                         record["data"].clone(),
                         questions,
                     );
+                    if self.interrupted() {
+                        snapshot["interrupted"] = json!(true);
+                    }
                     if let Some(history) = &self.paging {
                         let file = snapshot["state"]["sessionFile"]
                             .as_str()
@@ -5550,6 +5606,16 @@ impl Forwarder {
             snapshot["historyBefore"] = json!(before);
         }
         snapshot
+    }
+
+    /// Whether a server's stop cut its session's last turn.
+    fn interrupted(&self) -> bool {
+        self.server.upgrade().is_some_and(|server| {
+            let mut state = server.state.lock().unwrap();
+            state
+                .session(&self.session)
+                .is_some_and(|session| session.interrupted)
+        })
     }
 
     /// Earlier pages, or their images, are read from the file the server
@@ -5803,6 +5869,7 @@ mod tests {
                 bot_id: None,
                 hibernated: true,
                 asleep_since: None,
+                interrupted: false,
             },
             PathBuf::new(),
             None,
@@ -6332,6 +6399,7 @@ mod tests {
                 bot_id: None,
                 hibernated: true,
                 asleep_since: None,
+                interrupted: false,
             },
             PathBuf::new(),
             None,
@@ -6433,6 +6501,7 @@ mod tests {
             bot_id: None,
             hibernated: true,
             asleep_since: None,
+            interrupted: false,
         };
         let file = file.to_string_lossy().into_owned();
         server.restore_hibernated(&entry, PathBuf::new(), Some(file));

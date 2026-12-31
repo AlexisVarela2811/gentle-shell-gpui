@@ -5329,6 +5329,223 @@ fn stop_ends_the_server_and_its_sessions() {
     assert!(String::from_utf8_lossy(&status.stdout).starts_with("not running"));
 }
 
+/// The server run by the test itself, which can kill it; stopped with it.
+struct Killable(std::process::Child);
+
+impl Killable {
+    fn run(scratch: &Scratch, args: &[&str]) -> Self {
+        let server = scratch
+            .command("run")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Self)
+            .unwrap();
+        // Until it answers, a client would start another one.
+        let socket = scratch.0.join("state/server.sock");
+        for _ in 0..400 {
+            if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+                return server;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the server did not start");
+    }
+
+    /// SIGKILL: it saves and says nothing.
+    fn kill(mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Killable {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A new session in the scratch's folder `name`.
+fn open_in(scratch: &Scratch, client: &Connection, name: &str) -> String {
+    let folder = scratch.0.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    client
+        .send(&relay::open(name, folder.to_str().unwrap()))
+        .unwrap();
+    next(client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// #703: a turn the server's end cut is said to every client that comes
+/// back, until the session runs again; one at rest then has nothing cut.
+fn a_cut_turn_is_told(name: &str, end: impl Fn(&Scratch, Killable)) {
+    let scratch = Scratch::new(name);
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    let cut = open_in(&scratch, &client, "cut");
+    let rest = open_in(&scratch, &client, "rest");
+    for (session, command) in [(&cut, "run"), (&rest, "run"), (&rest, "settle")] {
+        client.send(&relay::attach(session)).unwrap();
+        let request = relay::request(session, "1", json!({"type": command}));
+        client.send(&request).unwrap();
+        next(&client, "response");
+        client.send(&relay::detach(session)).unwrap();
+        next(&client, "detached");
+    }
+    let listed = |client: &Connection, session: &str, state: &str| {
+        client.send(&json!({"type": "list"})).unwrap();
+        entry_where(client, session, |entry| entry["state"] == state)
+    };
+    listed(&client, &cut, "working");
+    listed(&client, &rest, "idle");
+    end(&scratch, server);
+    drop(client);
+
+    // Nobody looked before the second end: it is still told after it.
+    let server = Killable::run(&scratch, &[]);
+    server.kill();
+    let port = free_port();
+    let web = format!("--web={port}");
+    let _server = Killable::run(&scratch, &[&web, "--web-local"]);
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+
+    // The list, which Desktop's sidebar shows, and the tab's snapshot.
+    let snapshot = |session: &str| {
+        client.send(&relay::attach(session)).unwrap();
+        let snapshot = next(&client, "snapshot");
+        client.send(&relay::detach(session)).unwrap();
+        next(&client, "detached");
+        snapshot
+    };
+    let entry = listed(&client, &cut, "idle");
+    assert_eq!(entry["interrupted"], true, "{entry}");
+    assert_eq!(snapshot(&cut)["interrupted"], true);
+    let entry = listed(&client, &rest, "idle");
+    assert_eq!(entry["restored"], true, "{entry}");
+    assert_eq!(entry.get("interrupted"), None, "{entry}");
+    assert_eq!(snapshot(&rest).get("interrupted"), None);
+
+    // The phone's list and conversation.
+    let phone = (port, prefix.as_str());
+    let mut events = Events::open(phone, "/api/events");
+    let machines = events.next_of("machines");
+    let sessions = machines[0]["sessions"].as_array().unwrap();
+    let told = |id: &str| {
+        let entry = sessions.iter().find(|entry| entry["id"] == id).unwrap();
+        entry["interrupted"].clone()
+    };
+    assert_eq!((told(&cut), told(&rest)), (json!(true), Value::Null));
+    let viewed = |session: &str| {
+        let target = format!("/api/session?machine=this&session={session}");
+        Events::open(phone, &target).next_of("snapshot")["interrupted"].clone()
+    };
+    assert_eq!((viewed(&cut), viewed(&rest)), (json!(true), Value::Null));
+
+    // The headless commands: `list`, and `rpc` on stderr, its stdout Pi's.
+    let printed: Value = serde_json::from_slice(&list(&scratch, true).stdout).unwrap();
+    for entry in printed.as_array().unwrap() {
+        let is = entry["id"] == cut.as_str();
+        assert_eq!(entry["interrupted"] == true, is, "{printed}");
+    }
+    let table = String::from_utf8(list(&scratch, false).stdout).unwrap();
+    assert_eq!(table.matches("interrupted").count(), 1, "{table}");
+    for (session, says) in [(&cut, true), (&rest, false)] {
+        let mut bridge = Bridge::start(&scratch, session);
+        bridge.close_input();
+        let (status, said) = bridge.wait();
+        assert!(status.success(), "{status}: {said}");
+        assert_eq!(said.contains("was interrupted"), says, "{said}");
+    }
+
+    // Nothing ran again by itself, and it still works: its next run ends it.
+    client.send(&relay::attach(&cut)).unwrap();
+    client
+        .send(&relay::request(&cut, "2", json!({"type": "run"})))
+        .unwrap();
+    assert_eq!(next(&client, "response")["record"]["success"], true);
+    client.send(&relay::detach(&cut)).unwrap();
+    next(&client, "detached");
+    let entry = listed(&client, &cut, "working");
+    assert_eq!(entry.get("interrupted"), None, "{entry}");
+    assert_eq!(snapshot(&cut).get("interrupted"), None);
+}
+
+#[test]
+fn a_turn_cut_by_a_stop_is_told_to_every_client() {
+    a_cut_turn_is_told("cut-stop", |scratch, _server| {
+        let stopped = scratch.command("stop").output().unwrap();
+        assert!(stopped.status.success(), "{stopped:?}");
+    });
+}
+
+#[test]
+fn a_turn_cut_by_a_killed_server_is_told_to_every_client() {
+    a_cut_turn_is_told("cut-kill", |_, server| server.kill());
+}
+
+/// `/new` starts a conversation without a run: the stop asks which one each
+/// session has, so that one comes back and not the one it left.
+#[test]
+fn a_stop_keeps_the_conversation_each_session_has_then() {
+    let scratch = Scratch::new("stop-file");
+    let client = scratch.client();
+    open_in(&scratch, &client, "project");
+    let saved = scratch.0.join("state/sessions.json");
+    let names = |file: &str| {
+        std::fs::read_to_string(&saved)
+            .unwrap_or_default()
+            .contains(file)
+    };
+    for _ in 0..200 {
+        if names("conversation.jsonl") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::write(scratch.0.join("project/file-name"), "newer").unwrap();
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    assert!(names("newer.jsonl") && !names("conversation.jsonl"));
+}
+
+/// Agents that answer nothing are waited for together, not one after the
+/// other, so `stop` says it stopped and the server is gone.
+#[test]
+fn stop_does_not_give_up_on_agents_that_do_not_answer() {
+    let scratch = Scratch::new("stop-stall");
+    let client = scratch.client();
+    for name in ["a", "b", "c", "d"] {
+        std::fs::create_dir_all(scratch.0.join(name)).unwrap();
+        std::fs::write(scratch.0.join(name).join("stall-state"), "").unwrap();
+        open_in(&scratch, &client, name);
+    }
+    let stopped = scratch.command("stop").output().unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert_eq!(stopped.stdout, b"stopped\n");
+}
+
+/// The phone's stream of a session whose server stops says the session is
+/// out of reach (`lost`), not over: the page follows it again once back.
+#[test]
+fn a_stopped_server_loses_the_phones_session_and_does_not_end_it() {
+    let scratch = Scratch::new("web-lost");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| {});
+    let session = open_in(&scratch, &client, "project");
+    let target = format!("/api/session?machine=this&session={session}");
+    let mut events = Events::open((port, &prefix), &target);
+    events.next_of("snapshot");
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    assert_eq!(
+        events.next_of("ended"),
+        json!({"reason": "the server stopped", "lost": true})
+    );
+}
+
 /// `pi_rpc::remote::ssh::connect` as the app runs it, with a stand-in
 /// `ssh` found first on the search PATH: it logs its arguments and runs the
 /// remote command in `sh`, as sshd would in the login shell, on the PATH
@@ -16189,11 +16406,11 @@ fn a_refused_hibernation_leaves_the_saved_sessions_as_they_were() {
     next(&client, "snapshot");
     waiting_for_its_file(&scratch);
     let saved = state_dir(&scratch).join("sessions.json");
-    let before = std::fs::read(&saved).unwrap();
 
     // Its turn running: refused, and what a restart would bring back is
     // exactly what it was before the hibernate.
     sent(&client, &session, "1", json!({"type": "run"}), "working");
+    let before = std::fs::read(&saved).unwrap();
     let error = refused(&client, &relay::hibernate(&session));
     assert_eq!(error["message"], "that session is running a turn");
     assert_eq!(

@@ -442,6 +442,40 @@ fn seed_jobs(
     });
 }
 
+/// #703: the server says its stop cut the turn: the tab says so under what
+/// the conversation has, once however often it attaches, until it ran again.
+#[gpui::test]
+fn a_turn_a_server_stop_cut_is_said_after_its_conversation(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, ToolStatus};
+    let (view, cx) = tab(cx);
+    let mut snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": [
+            {"role": "user", "content": "deploy it"},
+            {"role": "assistant", "stopReason": "toolUse", "content": [
+                {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {}}]},
+        ], "state": {"sessionId": "s1", "isStreaming": false}, "interrupted": true});
+    let told = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, cx| {
+            let interrupted = crate::shared::language::text(cx, "session.events.interrupted");
+            let items = &view.transcript.items;
+            assert!(matches!(&items[1..], [_, Item::Tool { status, .. }, ..]
+                if *status == ToolStatus::Failed));
+            let said =
+                |item: &&Item| matches!(item, Item::Notice { text, .. } if *text == interrupted);
+            (
+                items.iter().filter(said).count(),
+                items.last().is_some_and(|item| said(&item)),
+            )
+        })
+    };
+    for _ in 0..2 {
+        view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
+        assert_eq!(told(&view, cx), (1, true));
+    }
+    snapshot["interrupted"] = json!(false);
+    view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
+    assert_eq!(told(&view, cx), (0, false));
+}
+
 /// A remote tab that attaches again gets a snapshot of what may be another
 /// agent (its server restarted, or the session woke up), which numbers its
 /// Desktop events from the start again: the tab asks the channel over and

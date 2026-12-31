@@ -1400,6 +1400,10 @@ impl SessionView {
         } else {
             self.transcript.running = false;
         }
+        if snapshot["interrupted"] == true {
+            let told = language::text(cx, "session.events.interrupted");
+            self.transcript.notice(NoticeLevel::Warning, told);
+        }
         if let Some((prompt, said)) = in_flight {
             let items = &self.transcript.items;
             let (times, last) = prompt.said_last(items);

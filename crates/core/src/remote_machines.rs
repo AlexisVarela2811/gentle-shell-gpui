@@ -653,7 +653,8 @@ pub struct SessionStatus {
 
 /// The status of a session its server last listed as `activity` since
 /// `since` (Unix ms), with `error` for a failure, and `restored` when the
-/// server brought it back after a restart and it hasn't run since;
+/// server brought it back after a restart and it hasn't run since,
+/// `interrupted` when it was at work as that server stopped;
 /// `hibernated` while it sleeps with no agent of its own.
 /// `last_seen` (Unix ms) is when the machine became unreachable, if it is:
 /// what it was doing is then only the last known, never shown as going on.
@@ -665,6 +666,7 @@ pub fn session_status(
     since: Option<u64>,
     error: Option<&str>,
     restored: bool,
+    interrupted: bool,
     hibernated: bool,
     last_seen: Option<u64>,
     now: u64,
@@ -722,6 +724,13 @@ pub fn session_status(
             short: "waiting for you".into(),
             detail: format!("waiting for you{since}"),
             tone: Tone::Waiting,
+        },
+        Activity::Idle if interrupted => SessionStatus {
+            short: "interrupted".into(),
+            detail: format!(
+                "interrupted: its server stopped while it was working; the conversation is back{since}, and nothing runs again until you ask"
+            ),
+            tone: Tone::Quiet,
         },
         Activity::Idle if restored => SessionStatus {
             short: "restored".into(),
@@ -1248,6 +1257,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
                 last_seen,
                 now,
                 offset,
@@ -1270,6 +1280,7 @@ mod tests {
             Some(Activity::Error),
             Some(ten_min_ago),
             Some("the agent exited with code 1"),
+            false,
             false,
             false,
             None,
@@ -1299,6 +1310,7 @@ mod tests {
             None,
             true,
             false,
+            false,
             None,
             now,
             offset,
@@ -1313,9 +1325,28 @@ mod tests {
             "restored after a restart since 4:03 p.m.: the conversation is back; what was running then was interrupted"
         );
 
+        // Its server stopped while it worked: that comes first.
+        let cut = session_status(
+            Some(Activity::Idle),
+            Some(ten_min_ago),
+            None,
+            true,
+            true,
+            false,
+            None,
+            now,
+            offset,
+        )
+        .unwrap();
+        assert_eq!((cut.short.as_str(), cut.tone), ("interrupted", Tone::Quiet));
+        assert_eq!(
+            cut.detail,
+            "interrupted: its server stopped while it was working; the conversation is back since 4:03 p.m., and nothing runs again until you ask"
+        );
+
         // A host that doesn't say: nothing.
         assert_eq!(
-            session_status(None, None, None, false, false, None, now, offset),
+            session_status(None, None, None, false, false, false, None, now, offset),
             None
         );
     }
@@ -1333,6 +1364,7 @@ mod tests {
             Some(ten_min_ago),
             None,
             true,
+            false,
             true,
             None,
             now,
@@ -1350,6 +1382,7 @@ mod tests {
             Some(Activity::Idle),
             Some(ten_min_ago),
             None,
+            false,
             false,
             true,
             Some(now - 60_000),
