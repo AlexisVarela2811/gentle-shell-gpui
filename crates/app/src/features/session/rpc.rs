@@ -1964,6 +1964,8 @@ impl SessionView {
             self.note("Wait for the conversation fork to finish.".into(), cx);
             return;
         }
+        // What is asked now counts, not the conversation awaited before it.
+        self.awaited = None;
         if self.link().is_none() {
             return;
         }

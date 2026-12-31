@@ -283,8 +283,9 @@ pub struct SessionsView {
     filter: Entity<InputState>,
     /// Every conversation the window's tabs show, for renames and deletes.
     open_tabs: Vec<OpenTab>,
-    /// The ids of the conversations of `machine` the window's tabs show.
-    shown_there: Vec<String>,
+    /// The ids of the conversations of the machine browsed that the window's
+    /// tabs show, or are about to.
+    shown: Vec<String>,
     renaming: Option<Renaming>,
     _load: Task<()>,
     /// The rename or delete in flight, until a rename through a tab is sent:

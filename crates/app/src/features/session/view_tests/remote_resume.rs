@@ -544,7 +544,7 @@ fn a_tab_opened_for_a_conversation_waits_for_it(cx: &mut TestAppContext) {
         view.update(cx, |view, cx| {
             view.resume_by_id("b".into(), None, cx);
             assert!(!view.is_blank(), "another pick leaves it alone");
-            assert!(view.shows_conversation("b"));
+            assert_eq!(view.conversation_id(), Some("b"));
             view.run_prompt("too soon".into(), cx);
         });
         let answer = |message: &Value| studio_with(sessions, message);
@@ -567,6 +567,53 @@ fn a_tab_opened_for_a_conversation_waits_for_it(cx: &mut TestAppContext) {
             studio_with(sessions, message)
         };
         played.play(&view, cx, &answer, |_| arrived.get());
+    }
+}
+
+/// The tab has the conversation from the Shell's answer on, before its state
+/// is read again: another pick of it meanwhile finds it here.
+#[gpui::test]
+fn a_tab_has_the_conversation_as_soon_as_its_shell_switched(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, |cx| probed(&view, cx));
+    view.update(cx, |view, cx| view.resume_by_id("b".into(), None, cx));
+    let no_state = |message: &Value| match message["command"]["type"].as_str() {
+        Some("get_state") => Vec::new(),
+        _ => studio(message),
+    };
+    played.play(&view, cx, &no_state, |cx| {
+        view.read_with(cx, |view, _| view.awaited.is_none())
+    });
+    view.read_with(cx, |view, _| assert_eq!(view.conversation_id(), Some("b")));
+}
+
+/// A new session asked for while the tab still waits for a conversation is
+/// what the tab keeps, whether its agent was up by then or not.
+#[gpui::test]
+fn a_new_session_ends_the_wait_for_a_conversation(cx: &mut TestAppContext) {
+    for up in [true, false] {
+        let (view, cx) = remote_tab(cx);
+        let mut played = Played::attach(&view, cx);
+        view.update_in(cx, |view, window, cx| {
+            let starting = (!up).then_some(BackendStatus::Starting);
+            let ready = starting.map(|it| std::mem::replace(&mut view.backend.status, it));
+            view.resume_by_id("b".into(), None, cx);
+            view.new_session(window, cx);
+            if let Some(ready) = ready {
+                view.backend.status = ready;
+            }
+        });
+        played.play(&view, cx, &studio, |cx| probed(&view, cx));
+        // The Shell answers in order: a switch asked would come before this.
+        view.update(cx, |view, cx| view.run_prompt("fence".into(), cx));
+        let arrived = std::cell::Cell::new(false);
+        let answer = |message: &Value| {
+            arrived.set(arrived.get() || message["command"]["message"] == "fence");
+            studio(message)
+        };
+        played.play(&view, cx, &answer, |_| arrived.get());
+        assert!(played.asked("switch_session").is_empty(), "up: {up}");
     }
 }
 

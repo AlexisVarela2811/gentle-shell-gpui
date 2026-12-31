@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use gentle_core::backend::Backend;
-use gentle_core::sessions::{SessionSummary, file_session_id, listed_matches, project_name};
+use gentle_core::sessions::{SessionSummary, listed_matches, project_name};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{
@@ -186,10 +186,10 @@ impl SessionsView {
         this
     }
 
-    /// The conversations of the other machine browsed that the window's tabs
-    /// show, by id.
-    pub fn set_shown_there(&mut self, ids: Vec<String>) {
-        self.shown_there = ids;
+    /// The conversations of the machine browsed that the window's tabs show,
+    /// or are about to, by id.
+    pub fn set_shown(&mut self, ids: Vec<String>) {
+        self.shown = ids;
     }
 
     /// The screen with nothing listed or asked yet.
@@ -234,7 +234,7 @@ impl SessionsView {
             loading: false,
             filter,
             open_tabs: Vec::new(),
-            shown_there: Vec::new(),
+            shown: Vec::new(),
             renaming: None,
             _load: Task::ready(()),
             _manage: Task::ready(()),
@@ -550,15 +550,6 @@ impl SessionsView {
         });
     }
 
-    /// Whether a tab of the window shows the listed session `id`.
-    fn in_a_tab(&self, id: &str) -> bool {
-        if self.machine.is_some() {
-            return self.shown_there.iter().any(|shown| shown == id);
-        }
-        let mut files = self.open_tabs.iter().map(|tab| &tab.file);
-        files.any(|file| file_session_id(file) == Some(id))
-    }
-
     /// Open a session Gentle Shell listed: `switch_session` by id in the
     /// agent tab while it is blank, or another tab when it isn't, when one
     /// shows that session already, or when it is another project's.
@@ -577,7 +568,7 @@ impl SessionsView {
         ) else {
             return self.open_from_file(entry.clone(), cx);
         };
-        if !session.read(cx).is_blank() || self.in_a_tab(&entry.id) {
+        if !session.read(cx).is_blank() || self.shown.contains(&entry.id) {
             return self.open_apart(entry, scope, cx);
         }
         let request = ReadRequest::SwitchSession {
@@ -614,7 +605,7 @@ impl SessionsView {
         cx: &mut Context<Self>,
     ) {
         let (id, cwd) = (entry.id.clone(), self.cwd.clone());
-        if self.machine.is_some() || self.in_a_tab(&id) {
+        if self.machine.is_some() || self.shown.contains(&id) {
             cx.emit(SessionsEvent::OpenById { id, scope, cwd });
             return;
         }

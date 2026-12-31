@@ -1078,15 +1078,12 @@ impl Workspace {
             (None, _) => (self.root(), None),
         };
         let open_tabs = self.open_conversations(cx);
-        let shown_there = remote.as_ref().map_or_else(Vec::new, |at| {
-            let agents = self.agents_on(another_machine(at), cx);
-            agents
-                .filter_map(|(_, agent)| agent.pi_id().map(str::to_string))
-                .collect()
-        });
+        let machine = remote.as_ref().and_then(another_machine);
+        let shown = self.shown_on(machine, cx).into_iter();
+        let shown = shown.map(|(id, _)| id).collect();
         let view = cx.new(|cx| {
             let mut view = SessionsView::new(cwd, current, session, open_tabs, window, cx);
-            view.set_shown_there(shown_there);
+            view.set_shown(shown);
             view
         });
         let subscription = cx.subscribe_in(
@@ -1118,7 +1115,8 @@ impl Workspace {
 
     /// Every conversation a tab of this window shows, in every workspace:
     /// built panes with their agent (a canvas keeps its floating agent's
-    /// file), and the saved panes of tabs not built yet.
+    /// file), and the saved panes of tabs not built yet. Not those that follow
+    /// another machine: their files are there, whatever has their path here.
     pub(super) fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
         let open = self.keyed_conversations(None, cx).into_iter();
         open.map(|(_, tab)| tab).collect()
@@ -1207,8 +1205,12 @@ impl Workspace {
     ) {
         use crate::features::remote;
         let machine = at.as_ref().and_then(another_machine);
-        if let Some(key) = self.tab_showing(&id, machine, cx) {
-            self.open_by_key(&key, window, cx);
+        let mut shown = self.shown_on(machine, cx).into_iter();
+        if let Some((_, key)) = shown.find(|(shown, _)| *shown == id) {
+            // With no tab yet, the one on its way will show it.
+            if let Some(key) = key {
+                self.open_by_key(&key, window, cx);
+            }
             return;
         }
         let Some(machine) = machine else {
@@ -1225,9 +1227,12 @@ impl Workspace {
             }
         };
         let machine = machine.to_owned();
+        self.resuming_there.push((machine.clone(), id.clone()));
         cx.spawn_in(window, async move |this, cx| {
             let started = answer.recv().await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.resuming_there
+                    .retain(|(on, coming)| *on != machine || *coming != id);
                 let started = match started {
                     Ok(Ok(session)) => all_sessions::session_ref(&machine, &session, cx)
                         .ok_or_else(|| language::text(cx, "command_center.closed")),
@@ -1265,35 +1270,39 @@ impl Workspace {
         }
     }
 
-    /// The agents of the panes that follow a session of `machine` (this
-    /// computer's own with none).
-    fn agents_on<'a>(
-        &'a self,
-        machine: Option<&'a str>,
-        cx: &'a App,
-    ) -> impl Iterator<Item = (PaneId, &'a SessionView)> {
-        self.panes.iter().filter_map(move |(id, pane)| {
-            let agent = pane.session.as_ref()?.read(cx);
-            let on = agent.remote_session().and_then(another_machine);
-            (on == machine).then_some((*id, agent))
-        })
-    }
-
-    /// The tab that shows the conversation `id` of `machine` (this computer
-    /// with none), or is about to.
-    fn tab_showing(&self, id: &str, machine: Option<&str>, cx: &App) -> Option<SessionKey> {
-        let agents = self.agents_on(machine, cx);
-        let shown = agents.filter(|(_, agent)| agent.shows_conversation(id));
-        if let Some(pane) = shown.map(|(pane, _)| pane).min() {
-            return Some(SessionKey::Pane(pane));
+    /// The conversations of `machine` (this computer with none) the window
+    /// has open, by id, each with its tab: the ones its agents show or are
+    /// about to, those of the tabs not built yet, and, with no tab so far,
+    /// the ones a session is being started for on that machine.
+    fn shown_on(&self, machine: Option<&str>, cx: &App) -> Vec<(String, Option<SessionKey>)> {
+        let mut agents: Vec<_> = self
+            .panes
+            .iter()
+            .filter_map(|(pane, it)| Some((*pane, it.session.as_ref()?.read(cx))))
+            .filter(|(_, agent)| agent.remote_session().and_then(another_machine) == machine)
+            .filter_map(|(pane, agent)| Some((pane, agent.conversation_id()?.to_string())))
+            .collect();
+        agents.sort_unstable();
+        let mut shown: Vec<_> = agents
+            .into_iter()
+            .map(|(pane, id)| (id, Some(SessionKey::Pane(pane))))
+            .collect();
+        match machine {
+            None => {
+                let open = self.keyed_conversations(None, cx).into_iter();
+                let unbuilt = open.filter(|(_, tab)| tab.session.is_none());
+                shown.extend(unbuilt.filter_map(|(key, tab)| {
+                    let id = gentle_core::sessions::file_session_id(&tab.file)?;
+                    Some((id.to_string(), Some(key)))
+                }));
+            }
+            Some(machine) => {
+                let coming = self.resuming_there.iter();
+                let coming = coming.filter(|(on, _)| on == machine);
+                shown.extend(coming.map(|(_, id)| (id.clone(), None)));
+            }
         }
-        // By their files, the ones not built or not up yet.
-        let open = machine
-            .is_none()
-            .then(|| self.keyed_conversations(None, cx))?;
-        let mut open = open.into_iter();
-        open.find(|(_, tab)| gentle_core::sessions::file_session_id(&tab.file) == Some(id))
-            .map(|(key, _)| key)
+        shown
     }
 
     /// [`Self::open_conversations`], each with how its tab opens: pane
@@ -1304,12 +1313,12 @@ impl Workspace {
             .iter()
             .filter_map(|(id, pane)| match &pane.session {
                 Some(session) => {
-                    let file = {
-                        let agent = session.read(cx);
-                        agent
-                            .session_file()
-                            .or_else(|| agent.launching_session().cloned())
-                    };
+                    let agent = session.read(cx);
+                    if agent.remote_session().and_then(another_machine).is_some() {
+                        return None;
+                    }
+                    let file = agent.session_file();
+                    let file = file.or_else(|| agent.launching_session().cloned());
                     file.map(|file| {
                         let session = Some(session.downgrade());
                         (SessionKey::Pane(*id), OpenTab { file, session })

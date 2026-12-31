@@ -37,9 +37,29 @@ struct Server {
     runs: Vec<(String, String)>,
     /// The Desktop switches asked of its agents: the session and the id.
     switches: Vec<(String, String)>,
+    /// What it leaves unanswered for now, and what came of it so far.
+    holds: Option<fn(&Value) -> bool>,
+    held: Vec<Value>,
 }
 
 impl Server {
+    /// Answer `message`, or keep it.
+    fn takes(&mut self, message: Value) {
+        if self.holds.is_some_and(|holds| holds(&message)) {
+            self.held.push(message);
+        } else {
+            self.answer(&message);
+        }
+    }
+
+    /// Answer all it kept, and what comes from now on.
+    fn releases(&mut self) {
+        self.holds = None;
+        for message in std::mem::take(&mut self.held) {
+            self.answer(&message);
+        }
+    }
+
     fn sessions(&self) -> Value {
         let runs = self.runs.iter();
         let list: Vec<_> = runs
@@ -204,6 +224,8 @@ impl Played {
                 folder: folder.into(),
                 runs,
                 switches: Vec::new(),
+                holds: None,
+                held: Vec::new(),
             };
             server.end.send(&server.sessions()).unwrap();
             servers.push(server);
@@ -220,6 +242,16 @@ impl Played {
     /// Answer what the app asks until `done`.
     #[track_caller]
     fn until(&mut self, what: &str, done: impl Fn(&Workspace, &gpui_kit::App) -> bool) {
+        self.until_all(what, |played| {
+            played
+                .workspace
+                .read_with(&played.cx, |ws, cx| done(ws, cx))
+        });
+    }
+
+    /// The same, looking at the servers too.
+    #[track_caller]
+    fn until_all(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + DEADLINE;
         loop {
             self.cx.run_until_parked();
@@ -228,10 +260,10 @@ impl Played {
                 let incoming = server.end.incoming();
                 while let Ok(message) = incoming.try_recv() {
                     moved = true;
-                    server.answer(&message);
+                    server.takes(message);
                 }
             }
-            if !moved && self.workspace.read_with(&self.cx, |ws, cx| done(ws, cx)) {
+            if !moved && done(self) {
                 return;
             }
             assert!(Instant::now() < deadline, "never: {what}");
@@ -313,6 +345,24 @@ impl Played {
             })
             .collect()
         })
+    }
+}
+
+impl Played {
+    /// Follow the session `run` of `box` in a tab of its own, in front.
+    fn follows(&mut self, run: &'static str) {
+        self.servers[1]
+            .end
+            .send(&self.servers[1].sessions())
+            .unwrap();
+        let machine = self.machine.clone();
+        self.until("its session listed", |_, cx| {
+            super::all_sessions::session_ref(&machine, run, cx).is_some()
+        });
+        self.act(|ws, window, cx| {
+            let at = super::all_sessions::session_ref(&machine, run, cx).unwrap();
+            ws.open_relay_session(at, false, window, cx);
+        });
     }
 }
 
@@ -422,14 +472,7 @@ fn a_pick_on_another_machine_opens_there_beside_the_conversation(cx: &mut TestAp
         return;
     }
     let mut played = Played::new(cx);
-    let machine = played.machine.clone();
-    played.until("its session listed", |_, cx| {
-        super::all_sessions::session_ref(&machine, "run0", cx).is_some()
-    });
-    played.act(|ws, window, cx| {
-        let at = super::all_sessions::session_ref(&machine, "run0", cx).unwrap();
-        ws.open_relay_session(at, false, window, cx);
-    });
+    played.follows("run0");
     played.front_shows(Some("one"));
     let first = played.front();
 
@@ -458,4 +501,114 @@ fn a_pick_on_another_machine_opens_there_beside_the_conversation(cx: &mut TestAp
     assert_eq!(played.front(), first);
     there(&played);
     assert_eq!(played.servers[1].runs.len(), 2);
+}
+
+/// A tab still waiting for the conversation picked has it already: picked
+/// again from a blank tab, it comes to the front, and the blank one stays so.
+#[gpui::test]
+fn a_pick_finds_the_tab_that_waits_for_the_conversation(cx: &mut TestAppContext) {
+    if super::isolate_test_homes(
+        "features::workspace::picked_session_tests::a_pick_finds_the_tab_that_waits_for_the_conversation",
+    ) {
+        return;
+    }
+    let mut played = Played::new(cx);
+    let two = save("two", &std::env::temp_dir());
+    played.act(|ws, window, cx| {
+        change_saved(ws, 12, |pane| pane.session = Some(two));
+        ws.go_to_tab(11, window, cx);
+    });
+    played.front_shows(None);
+    played.act(|ws, window, cx| ws.go_to_tab(12, window, cx));
+    played.front_shows(Some("two"));
+
+    // The Shell of the next session doesn't answer yet.
+    assert_eq!(played.servers[0].runs.len(), 2);
+    played.servers[0].holds =
+        Some(|message| message["type"] == "desktop" && message["session"] == "run2");
+    played.pick("lost");
+    played.until_all("its Shell asked", |played| {
+        !played.servers[0].held.is_empty()
+    });
+    let waiting = played.front();
+    assert_eq!(played.tabs(), [11, 12, waiting]);
+    played.act(|ws, window, cx| ws.go_to_tab(11, window, cx));
+    played.pick("lost");
+    assert_eq!(played.front(), waiting);
+    played.servers[0].releases();
+    played.front_shows(Some("lost"));
+    assert_eq!(played.tabs(), [11, 12, waiting]);
+    let only = [("run2".to_owned(), "lost".to_owned())];
+    assert_eq!(played.servers[0].switches, only);
+}
+
+/// Picked again while its session is still starting on the other machine,
+/// from the same tab or a blank one, a conversation gets one session and one
+/// tab.
+#[gpui::test]
+fn a_pick_starts_one_session_on_another_machine(cx: &mut TestAppContext) {
+    if super::isolate_test_homes(
+        "features::workspace::picked_session_tests::a_pick_starts_one_session_on_another_machine",
+    ) {
+        return;
+    }
+    let mut played = Played::new(cx);
+    played.servers[1]
+        .runs
+        .push(("run1".into(), "blank1".into()));
+    played.follows("run1");
+    played.front_shows(None);
+    let blank = played.front();
+    played.follows("run0");
+    played.front_shows(Some("one"));
+    let first = played.front();
+
+    played.servers[1].holds = Some(|message| message["type"] == "open");
+    played.pick("past");
+    played.until_all("a session asked for", |played| {
+        !played.servers[1].held.is_empty()
+    });
+    played.pick("past");
+    played.act(|ws, window, cx| ws.go_to_tab(blank, window, cx));
+    played.pick("past");
+    assert_eq!(played.front(), blank);
+    played.servers[1].releases();
+    played.front_shows(Some("past"));
+    let new = played.front();
+    assert_eq!(played.tabs(), [11, 12, blank, first, new]);
+    assert_eq!(played.servers[1].runs.len(), 3);
+    let only = [("run2".to_owned(), "past".to_owned())];
+    assert_eq!(played.servers[1].switches, only);
+}
+
+/// The same conversation can be saved on two machines: a tab of the other one
+/// isn't the one picked on this computer.
+#[gpui::test]
+fn a_pick_here_ignores_the_tabs_of_another_machine(cx: &mut TestAppContext) {
+    if super::isolate_test_homes(
+        "features::workspace::picked_session_tests::a_pick_here_ignores_the_tabs_of_another_machine",
+    ) {
+        return;
+    }
+    let mut played = Played::new(cx);
+    played.servers[1].runs = vec![("run1".into(), "blank1".into())];
+    played.follows("run1");
+    played.front_shows(None);
+    // Gone to there, its state names the file.
+    played.pick("one");
+    played.front_shows(Some("one"));
+    let there = played.front();
+    played.act(|ws, window, cx| ws.go_to_tab(11, window, cx));
+    played.front_shows(None);
+    played.pick("one");
+    played.front_shows(Some("one"));
+    assert_eq!(played.front(), 11, "in the blank tab, in place");
+    assert_eq!(played.tabs(), [11, 12, there]);
+    assert_eq!(played.servers[1].switches.len(), 1);
+    // Nor is its file one of this computer's.
+    let open = played
+        .workspace
+        .read_with(&played.cx, |ws, cx| ws.open_conversations(cx));
+    let file = std::path::Path::new("/s/t_one.jsonl");
+    assert_eq!(open.iter().filter(|tab| tab.file == file).count(), 1);
 }

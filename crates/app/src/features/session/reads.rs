@@ -5,8 +5,10 @@
 //! agent tab; with a Shell that does not advertise a method they keep their
 //! own path.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
+use gentle_core::sessions::file_session_id;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{DesktopMethod, SessionsScope};
 
@@ -89,12 +91,20 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Whether the tab shows the saved conversation `id`, or is about to.
-    pub(crate) fn shows_conversation(&self, id: &str) -> bool {
-        match &self.awaited {
-            Some(awaited) => awaited.id == id,
-            None => self.pi_id() == Some(id),
+    /// The Pi id of the conversation the tab is about to show, else of the
+    /// one it shows: as its backend named it, or as its file is named until
+    /// then. The one answer to "is this conversation open?" for an agent.
+    pub(crate) fn conversation_id(&self) -> Option<&str> {
+        fn named(file: &Option<PathBuf>) -> Option<&str> {
+            file.as_deref().and_then(file_session_id)
         }
+        self.awaited
+            .as_ref()
+            .map(|awaited| awaited.id.as_str())
+            .or_else(|| named(&self.backend.pending_session))
+            .or_else(|| file_session_id(self.launching_session()?))
+            .or_else(|| self.pi_id())
+            .or_else(|| named(&self.session_file))
     }
 
     /// The tab changed: ask its Shell for the awaited conversation once it
@@ -169,9 +179,10 @@ impl SessionView {
     /// sequence restarted at 1) and everything re-read, `sessionFile`
     /// included, so resume-on-restart follows the new session.
     pub(super) fn apply_reads(&mut self, applied: Applied, cx: &mut Context<Self>) {
-        if applied.switched {
+        if let Some(id) = &applied.switched {
             let switched = self.identity.ask(false);
             self.identity.answered(switched, true);
+            self.identity.identified(id);
             self.reset_conversation();
             self.reset_desktop_channel();
             self.refresh_state(cx);
