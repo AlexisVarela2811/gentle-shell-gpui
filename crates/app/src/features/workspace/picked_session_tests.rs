@@ -126,6 +126,12 @@ impl Server {
                         json!({"sessionId": shown, "sessionFile": format!("/s/t_{shown}.jsonl")}),
                     ),
                     "get_messages" => done(command, json!({"messages": Self::said(&shown)})),
+                    "switch_session" => {
+                        let file = message["command"]["sessionPath"].as_str().unwrap();
+                        let id = gentle_core::sessions::file_session_id(file.as_ref());
+                        *self.conversation(&session) = id.unwrap().into();
+                        done(command, json!({"cancelled": false}))
+                    }
                     _ => done(command, json!({})),
                 }]
             }
@@ -699,4 +705,43 @@ fn a_conversation_that_never_came_opens_when_picked_again(cx: &mut TestAppContex
     assert_eq!(played.tabs().len(), 4);
     let only = [("run2".to_owned(), "past".to_owned())];
     assert_eq!(played.servers[1].switches, only);
+}
+
+/// A file picked again before the agent of the blank tab that takes it
+/// answered is that tab's already, from it or from another one.
+#[gpui::test]
+fn a_file_picked_twice_opens_once(cx: &mut TestAppContext) {
+    if super::isolate_test_homes(
+        "features::workspace::picked_session_tests::a_file_picked_twice_opens_once",
+    ) {
+        return;
+    }
+    let mut played = Played::new(cx);
+    let cwd = std::env::temp_dir();
+    let past = save("past", &cwd);
+    played.act(|ws, window, cx| ws.go_to_tab(11, window, cx));
+    played.front_shows(None);
+    played.act(|ws, window, cx| ws.go_to_tab(12, window, cx));
+    played.front_shows(None);
+
+    played.servers[0].holds = Some(|message| message["command"]["type"] == "switch_session");
+    let pick = |played: &mut Played| {
+        let (past, cwd) = (past.clone(), cwd.clone());
+        played.act(|ws, window, cx| ws.open_conversation(past, cwd, window, cx));
+    };
+    pick(&mut played);
+    played.until_all("the agent asked", |played| {
+        !played.servers[0].held.is_empty()
+    });
+    pick(&mut played);
+    played.until("the second pick settled", |_, _| true);
+    assert_eq!((played.tabs(), played.front()), (vec![11, 12], 12));
+    played.act(|ws, window, cx| ws.go_to_tab(11, window, cx));
+    pick(&mut played);
+    played.until("the third pick settled", |_, _| true);
+    assert_eq!((played.tabs(), played.front()), (vec![11, 12], 12));
+    assert_eq!(played.servers[0].held.len(), 1, "asked once");
+    played.servers[0].releases();
+    played.front_shows(Some("past"));
+    assert_eq!(played.tabs(), [11, 12]);
 }

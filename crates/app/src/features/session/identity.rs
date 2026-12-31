@@ -45,6 +45,11 @@ impl Identity {
         asked
     }
 
+    /// Whether the switch `asked` still waits for its answer.
+    pub fn awaits(&self, asked: u64) -> bool {
+        self.pending.iter().any(|(id, _)| *id == asked)
+    }
+
     /// The answer to the switch `asked`: whether it happened. One that is no
     /// longer pending ([`Self::identified`] came first) changes nothing.
     pub fn answered(&mut self, asked: u64, happened: bool) {

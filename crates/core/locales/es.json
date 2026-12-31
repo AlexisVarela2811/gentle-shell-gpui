@@ -4526,6 +4526,7 @@
   "sessions.error.switch_cancelled": "Una extensión canceló el cambio; esta pestaña conserva su sesión.",
   "sessions.error.file_not_found": "Esa sesión es de otro proyecto y no se encontró su archivo para abrirla en una pestaña nueva.",
   "sessions.error.missing": "No se encontró el archivo de la sesión. Puede que se haya movido o eliminado.",
+  "sessions.error.not_opened": "No se pudo abrir la conversación: este Gentle Shell no indicó qué ofrece. Vuelve a elegirla en Sesiones.",
   "sessions.error.remote_down": "La conexión con la sesión de {machine} está caída, así que no se pueden listar sus conversaciones anteriores. Recarga cuando la pestaña vuelva.",
   "sessions.error.remote_not_reported": "El Gentle Shell de {machine} todavía no informó si lista sus conversaciones anteriores. Recarga cuando la pestaña termine de conectarse.",
   "sessions.error.remote_unserved": "El Gentle Shell de {machine} no lista ni reanuda sus conversaciones anteriores para esta aplicación, así que no se pueden mostrar aquí; nunca se muestran las de esta computadora en su lugar. Actualiza gentle-pi en {machine} o ejecuta /resume en una terminal allí.",

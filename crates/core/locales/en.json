@@ -4526,6 +4526,7 @@
   "sessions.error.switch_cancelled": "An extension cancelled the switch; this tab keeps its session.",
   "sessions.error.file_not_found": "That session belongs to another project, and its file was not found to open it in a new tab.",
   "sessions.error.missing": "The session's file was not found. It may have been moved or deleted.",
+  "sessions.error.not_opened": "The conversation couldn't be opened: this Gentle Shell didn't say what it offers. Pick it again in Sessions.",
   "sessions.error.remote_down": "The connection to {machine}'s session is down, so its past conversations can't be listed. Reload once the tab is back.",
   "sessions.error.remote_not_reported": "{machine}'s Gentle Shell has not reported yet whether it lists its past conversations. Reload once the tab has finished connecting.",
   "sessions.error.remote_unserved": "{machine}'s Gentle Shell doesn't list or resume its past conversations for this app, so they can't be shown here; this computer's are never shown for it. Update gentle-pi on {machine}, or run /resume in a terminal there.",

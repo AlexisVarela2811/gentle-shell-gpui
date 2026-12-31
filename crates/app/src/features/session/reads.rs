@@ -5,7 +5,6 @@
 //! agent tab; with a Shell that does not advertise a method they keep their
 //! own path.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use gentle_core::sessions::file_session_id;
@@ -27,6 +26,11 @@ const RETRY_DELAY: Duration = Duration::from_millis(300);
 /// its own path: a starting backend must not keep a screen empty.
 pub(crate) const READ_DECIDE_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a tab waits for its Shell to say what it offers, once it is up,
+/// before it gives up the conversation it was opened for: a cold start takes
+/// a while.
+const OFFER_WAIT: Duration = Duration::from_secs(60);
+
 /// The saved conversation a tab was opened for, when only its id is known:
 /// its Shell goes to it once it is up.
 pub(super) struct Awaited {
@@ -35,6 +39,8 @@ pub(super) struct Awaited {
     scope: Option<SessionsScope>,
     /// The switch asked of the Shell.
     ticket: Option<ReadTicket>,
+    /// Ends the wait for a Shell that never says what it offers.
+    limit: Option<Task<()>>,
     _changes: Subscription,
 }
 
@@ -85,6 +91,7 @@ impl SessionView {
             id,
             scope,
             ticket: None,
+            limit: None,
             _changes: cx.observe_self(Self::sync_awaited),
         });
         self.sync_awaited(cx);
@@ -102,14 +109,11 @@ impl SessionView {
     /// one it shows: as its backend named it, or as its file is named until
     /// then. The one answer to "is this conversation open?" for an agent.
     pub(crate) fn conversation_id(&self) -> Option<&str> {
-        fn named(file: &Option<PathBuf>) -> Option<&str> {
-            file.as_deref().and_then(file_session_id)
-        }
         self.going_to()
-            .or_else(|| named(&self.backend.pending_session))
+            .or_else(|| file_session_id(self.file_ahead()?))
             .or_else(|| file_session_id(self.launching_session()?))
             .or_else(|| self.pi_id())
-            .or_else(|| named(&self.session_file))
+            .or_else(|| file_session_id(self.session_file.as_ref()?))
     }
 
     /// The tab changed: ask its Shell for the awaited conversation once it
@@ -131,7 +135,14 @@ impl SessionView {
                     scope: awaited.scope,
                 };
                 let asked = match self.read_support(DesktopMethod::SwitchSession) {
-                    ReadSupport::NotReady => return,
+                    ReadSupport::NotReady if self.desktop.gave_up() => {
+                        self.stop_awaiting(cx);
+                        return;
+                    }
+                    ReadSupport::NotReady => {
+                        self.limit_wait(cx);
+                        return;
+                    }
                     ReadSupport::Rpc => self.read(request, cx),
                     ReadSupport::Legacy => Err(ReadFailure::NotOffered),
                 };
@@ -139,6 +150,7 @@ impl SessionView {
                     Ok(ticket) => {
                         if let Some(awaited) = &mut self.awaited {
                             awaited.ticket = Some(ticket);
+                            awaited.limit = None;
                         }
                         continue;
                     }
@@ -165,6 +177,30 @@ impl SessionView {
             }
             cx.notify();
         }
+    }
+
+    /// Bound the wait for what the Shell offers while it is up; one out of
+    /// reach says so by itself, and is waited for anew once it is back.
+    fn limit_wait(&mut self, cx: &mut Context<Self>) {
+        let up = self.link().is_some() && !self.reconnecting;
+        let Some(awaited) = &mut self.awaited else {
+            return;
+        };
+        if !up {
+            awaited.limit = None;
+        } else if awaited.limit.is_none() {
+            awaited.limit = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(OFFER_WAIT).await;
+                let _ = this.update(cx, |this, cx| this.stop_awaiting(cx));
+            }));
+        }
+    }
+
+    /// The Shell never said whether it can go to the awaited conversation:
+    /// the tab says so and is one like any other.
+    fn stop_awaiting(&mut self, cx: &mut Context<Self>) {
+        self.awaited = None;
+        self.note(language::text(cx, "sessions.error.not_opened"), cx);
     }
 
     /// Send the next queued read once the shared slot is free.
