@@ -4700,6 +4700,30 @@ test('a reader scroll while restoration is clamped sets a new position', async (
   assert.equal(tx.scrollTop, 215, 'the reader is now 85 px above the end');
 });
 
+test('a touch and then a resize in the same millisecond: the scroll that follows is not the reader', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  size.box = 950;
+  resize();
+  await tx.fire('scroll');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the restoration did not replace the saved position');
+});
+
+test('a resize and then a wheel in the same millisecond: the scroll that follows is the reader', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  size.box = 910;
+  resize();
+  await tx.fire('wheel');
+  tx.scrollTop = 5;
+  await tx.fire('scroll');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 215, 'the reader is now 85 px above the end');
+});
+
 test('lines arriving as the box grows are all counted', async (t) => {
   const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
   Object.assign(size, { content: 1500, box: 1100 });
