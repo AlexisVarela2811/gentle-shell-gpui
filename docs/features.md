@@ -301,7 +301,7 @@ They have Gentle Shell's own tools for working with you, and you see and answer 
 - **Roles.** The agent gives tasks to your profile's roles (see Agents of other providers). One that ends after the turn shows its result as a card and the agent goes on with it. If you stopped the turn, it hears of it with your next message.
 - **Memory.** Both use your Engram. If this computer has none, Gentle AI installs it by itself when a session first needs it, and your first messages wait until it's done. If it can't, the tab says why. On a Mac this needs Homebrew.
 
-These tools don't ask for permission: they only show you something, ask you or write in the project's `design` folder, and a role asks for whatever it does. Reading, saving and updating memories doesn't ask either. Deleting, joining or judging them does. Where Antigravity loads settings from the project's folders, it asks for all of them, because those settings could have put another program under Engram's name.
+These tools don't ask for permission: they only show you something, ask you or write in the project's `design` folder, and a role asks for whatever it does. If `design` is a link to another folder, they follow it and write there, also outside the project; a design inside it that links out of that folder is refused. Reading, saving and updating memories doesn't ask either. Deleting, joining or judging them does. Where Antigravity loads settings from the project's folders, it asks for all of them, because those settings could have put another program under Engram's name.
 
 Take your time with a review or a question: after two and a half minutes the agent is told to go on waiting. Your answer also reaches it when its turn ended meanwhile, and it goes on with it by itself. If you answered and stopped the turn before the agent went on, it usually hears it with your next message. A review stays open when you stop the turn: what you decide after that starts a new one. In the app, a surface says **Sent** once your answer was taken. If it wasn't, it says why and you can retry. The phone shows an answer as sent also when the agent had changed that surface meanwhile. The surfaces, designs and questions come from the Gentle Shell on your computer. On a busy computer, an Antigravity tab may have them only from your second message after it opens. If they can't start, the tab says why, the rest works, and your next messages try again, up to three times. A phone you open while the agent already waits for a review shows it once those two and a half minutes pass; one that was open shows it at once.
 
@@ -653,6 +653,13 @@ A profile Gentle Shell binds to a Claude account in `claude-profile-accounts.jso
 ### Permissions — Normal, Auto, YOLO or Super YOLO
 
 Normal / Auto / YOLO / Super YOLO picker. With Gentle Shell 4.8+ the live mode and the default come from Shell (`get_permission_mode`), and the choice applies to the live session through `set_permission_mode` (and is saved as the default), with no restart; an older Shell gets the previous behavior: the app reads and saves `permission-mode.json` and starts a new session.
+
+A mode keeps its name when you change models, but **Normal** doesn't ask for the same in each agent. The picker says so too:
+
+| The tab runs on | In Normal it asks before |
+| --- | --- |
+| **Anthropic · subscription**, **Gemini · subscription** | Editing files and most commands. Claude runs a few that only read, such as `cat`, without asking, and Antigravity writes without asking in a project inside the system's temporary folder. |
+| Any Gentle Shell model | Guarded commands (`git push`, `git rebase`, forced branch deletion, `npm publish` and others that can lose data) and edits outside the project or the system's temporary folder. Other commands, and edits in the project, run without asking. |
 
 <details>
 <summary><kbd>More</kbd> <strong>Live modes and older Shells</strong></summary>

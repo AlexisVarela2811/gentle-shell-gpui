@@ -783,3 +783,32 @@ fn the_picker_says_that_more_models_are_on_their_way(cx: &mut TestAppContext) {
         assert_eq!(drawn(cx, "models-loading-more"), is_said, "{data}");
     }
 }
+
+/// S3: the permission picker says what Normal asks in each agent, whole at
+/// every size and in the longest language.
+#[gpui::test]
+fn the_permission_picker_says_what_normal_is_in_each_agent(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|window, cx| {
+        crate::shared::language::use_for_test("es", cx);
+        view.update(cx, |view, cx| view.open_permission_picker(window, cx));
+    });
+    for (width, scale) in [(480., 0.8), (900., 1.), (900., 1.5)] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(900.)));
+        cx.update(|window, _| window.set_rem_size(px(16. * scale)));
+        assert!(drawn(cx, "permissions-normal-by-agent"));
+        let note = cx.debug_bounds("permissions-normal-by-agent").unwrap();
+        assert!(
+            note.left() >= px(0.) && note.right() <= px(width),
+            "{note:?}"
+        );
+        assert!(
+            note.size.height > px(2. * 11. * scale),
+            "it wraps: {note:?}"
+        );
+        assert!(
+            note.top() >= px(0.) && note.bottom() <= px(900.),
+            "{note:?}"
+        );
+    }
+}

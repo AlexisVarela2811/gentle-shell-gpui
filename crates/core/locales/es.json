@@ -1233,6 +1233,7 @@
   "session.permissions.mode_super_yolo_description": "Sin pedidos de permiso; las rutas privadas siguen bloqueadas",
   "session.permissions.mode_yolo": "YOLO",
   "session.permissions.mode_yolo_description": "El trabajo común corre libre; las confirmaciones destructivas se mantienen",
+  "session.permissions.normal_by_agent": "En Normal, Claude y Gemini preguntan antes de editar archivos y antes de la mayoría de los comandos; Gentle Shell solo pregunta antes de los comandos protegidos, como git push, y antes de editar archivos fuera del proyecto.",
   "session.permissions.switch_soon": "pasa a",
   "session.permissions.switch_soon_start": "Pasa a",
   "session.permissions.switch_when": "cuando termina el turno actual",

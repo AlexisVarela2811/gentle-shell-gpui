@@ -209,6 +209,20 @@ impl SessionView {
                         )
                     })
                     .children(rows)
+                    // The mode keeps its name when the model changes, and what
+                    // it asks for doesn't stay the same.
+                    .child(
+                        div()
+                            .debug_selector(|| "permissions-normal-by-agent".into())
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .px_2()
+                            .pt_1p5()
+                            .text_size(rems(11. / 16.))
+                            .text_color(ui::muted())
+                            .child(language::text(cx, "session.permissions.normal_by_agent")),
+                    )
                     .child(
                         div()
                             .px_2()
