@@ -1702,6 +1702,28 @@ impl SettingsView {
                     .text_color(ui::muted())
                     .child(language::text(cx, "settings.remote.machines.hint")),
             )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .whitespace_normal()
+                            .child(language::text(cx, "settings.remote.machines.accounts")),
+                    )
+                    .child(
+                        ActionButton::new("machine-privacy")
+                            .ghost()
+                            .xsmall()
+                            .label(language::text(cx, "settings.about.use"))
+                            .debug_selector(|| "machine-privacy".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate_to(super::navigation::SettingsPage::AboutApp, cx);
+                            })),
+                    ),
+            )
             .children(list_error.map(error_notice))
             .children(agents::still_allowed(cx))
             .children(rows)
@@ -1769,6 +1791,18 @@ impl SettingsView {
         let label = language::text(cx, label);
         let connected = matches!(connection, remote::MachineState::Connected);
         let (make_host, windows) = host.row_elements(ix, &fingerprint, connected, cx);
+        // This machine's own server comes with the app: its version is said,
+        // and that it is behind when an update couldn't replace it.
+        let server = remote::get(cx)
+            .and_then(|state| state.machines().get(ix)?.server())
+            .filter(|_| saved.is_this_machine())
+            .unwrap_or_default()
+            .to_string();
+        let behind = pi_rpc::remote::local::older(&server, env!("CARGO_PKG_VERSION")).then(|| {
+            language::text(cx, "settings.remote.machines.server_older")
+                .replace("{server}", &server)
+                .replace("{app}", env!("CARGO_PKG_VERSION"))
+        });
         let name: AnyElement = if renaming {
             v_flex()
                 .gap_1()
@@ -1818,7 +1852,10 @@ impl SettingsView {
                     .child(name)
                     .child(div().truncate().text_xs().text_color(ui::faint()).child(
                         if saved.is_this_machine() {
-                            language::text(cx, "settings.remote.machines.this_machine_server")
+                            format!(
+                                "{} {server}",
+                                language::text(cx, "settings.remote.machines.this_machine_server")
+                            )
                         } else {
                             saved.address()
                         },
@@ -1830,6 +1867,10 @@ impl SettingsView {
                             remote_notice(IconName::TriangleAlert, ui::warning(), why.clone())
                         }
                     }))
+                    .children(
+                        behind
+                            .map(|why| remote_notice(IconName::TriangleAlert, ui::warning(), why)),
+                    )
                     .children(windows),
             )
             .child(

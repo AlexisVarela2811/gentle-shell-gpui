@@ -1976,6 +1976,17 @@ pub fn prose_style() -> gpui_kit::component::text::TextViewStyle {
             ..Default::default()
         })
         .code_block(prose_code_block())
+        .table_cell(prose_table_cell())
+}
+
+/// A table cell in Markdown: the reader's own side padding at 100 %, set
+/// in pixels. The reader sizes a column for 12 px a side whatever the
+/// interface size but pads its cells in rems, so past 100 % the padding
+/// takes room from the text and the widest cell of each column wraps.
+/// 12 px is also whole device pixels at every quarter step of display
+/// scale, so rounding takes none either.
+pub fn prose_table_cell() -> gpui_kit::StyleRefinement {
+    gpui_kit::StyleRefinement::default().px(px(12.))
 }
 
 /// The solid backing of the agent's code spans (see [`prose_style`]),
@@ -2417,6 +2428,54 @@ mod tests {
         let unset = RwLock::new(None);
         assert_eq!(chosen_or_default(&unset), default_mono());
         assert!(DEFAULT_MONO_CANDIDATES.contains(&default_mono().as_ref()));
+    }
+
+    /// A table with room to spare keeps every cell on one line, at every
+    /// interface size and on displays of any usual scale.
+    #[gpui_kit::test]
+    fn a_table_cell_that_fits_stays_on_one_line(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::text::TextView;
+        use gpui_kit::{Context, IntoElement, Render, Window};
+
+        struct Tables;
+        impl Render for Tables {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let table = |name: &'static str, text: &'static str| {
+                    div()
+                        .debug_selector(move || name.into())
+                        .w(px(900.))
+                        .text_size(rems(14. / 16.))
+                        .child(TextView::markdown(name, text).style(prose_style()))
+                };
+                div()
+                    .child(table("short", "|a|b|c|\n|-|-|-|\n|a|b|c|\n|a|b|c|"))
+                    .child(table(
+                        "words",
+                        "|Origen|Prendidos|POST|\n|-|-|-|\n|WWWWWWWWW|angostas|2.3260|\n|123456789|anchas|12|",
+                    ))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|_, _| Tables);
+        for percent in (gentle_core::interface_size::MIN..=gentle_core::interface_size::MAX)
+            .step_by(gentle_core::interface_size::STEP.into())
+        {
+            for scale in [1., 1.25, 1.5, 1.75, 2., 2.25] {
+                cx.simulate_scale_factor_change(scale);
+                cx.update(|window, _| {
+                    window.set_rem_size(px(REM_AT_100 * f32::from(percent) / 100.));
+                    window.refresh();
+                });
+                cx.run_until_parked();
+                let mut height = |name| cx.debug_bounds(name).expect(name).size.height;
+                assert_eq!(
+                    height("words"),
+                    height("short"),
+                    "a cell wrapped at {percent} % on a display at {scale}"
+                );
+            }
+        }
     }
 
     /// A hand-made popover's keys, in a window: a list starting on row 1, a

@@ -33,7 +33,6 @@ pub(crate) fn answered(id: &str, data: Value) -> pi_rpc::UiRequest {
 }
 
 /// Gentle Shell refuses the request `id`.
-#[cfg(unix)]
 pub(crate) fn refused(id: &str, code: &str) -> pi_rpc::UiRequest {
     widget(json!({
         "schema": SCHEMA, "kind": "response", "requestId": id, "ok": false,
@@ -81,6 +80,95 @@ impl SessionView {
             seed.request.request_id(),
             status(installed, false, false),
         ));
+    }
+
+    /// A tab without a backend whose channel offers the dictation settings.
+    pub(crate) fn offering_dictation(
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> Self {
+        let mut view = Self::new(std::env::temp_dir(), None, window, cx, false);
+        view.backend.started = true;
+        view.offer_dictation_settings();
+        view
+    }
+
+    /// Its channel answers the probe, and its shared slot is taken: what is
+    /// asked waits for [`Self::answer_dictation_settings`].
+    pub(crate) fn offer_dictation_settings(&mut self) {
+        let probe = self.desktop.ready(true).sends.remove(0);
+        let snapshot = self
+            .desktop
+            .ui(&response(
+                probe.request.request_id(),
+                json!({
+                    "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                    "methods": ["capabilities", "get_snapshot", "voice_settings",
+                                "voice_set_settings", "voice_test_start", "voice_test_stop"],
+                    "events": [],
+                }),
+            ))
+            .sends
+            .remove(0);
+        self.desktop.ui(&response(
+            snapshot.request.request_id(),
+            json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
+        ));
+        self.take_slot();
+    }
+
+    /// Gentle Shell answers the oldest dictation request: `words` are saved.
+    pub(crate) fn answer_dictation_settings(&mut self, words: &[&str]) {
+        self.desktop.session().abandon();
+        let send = self.desktop.reads_pump().sends.remove(0);
+        let _ = self.desktop.reads_apply(&response(
+            send.request.request_id(),
+            json!({
+                "installed": true, "microphone": null, "microphones": null,
+                "vocabulary": words, "vocabulary_limit": 100,
+            }),
+        ));
+        self.take_slot();
+    }
+
+    /// Gentle Shell takes the oldest dictation request.
+    pub(crate) fn accept_dictation_request(&mut self) {
+        self.desktop.session().abandon();
+        let send = self.desktop.reads_pump().sends.remove(0);
+        let _ = self
+            .desktop
+            .reads_apply(&response(send.request.request_id(), json!({"ok": true})));
+        self.take_slot();
+    }
+
+    /// Gentle Shell tells of its microphone test.
+    pub(crate) fn hear_microphone(&mut self, seq: u64, testing: bool, level: u8) {
+        self.desktop.ui(&widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": seq, "event": "voice_microphone",
+            "data": {"microphones": null, "testing": testing, "level": level, "error": null},
+        })));
+    }
+
+    /// Gentle Shell refuses the oldest dictation request.
+    pub(crate) fn refuse_dictation_request(&mut self) {
+        self.desktop.session().abandon();
+        let send = self.desktop.reads_pump().sends.remove(0);
+        let _ = self
+            .desktop
+            .reads_apply(&refused(send.request.request_id(), "voice_failed"));
+        self.take_slot();
+    }
+
+    /// The backend was replaced: the channel is to be probed again.
+    pub(crate) fn restart_desktop(&mut self) {
+        self.desktop.reset();
+    }
+
+    fn take_slot(&mut self) {
+        self.desktop
+            .session()
+            .issue(DesktopMethod::GetSnapshot)
+            .unwrap();
     }
 
     /// The request of its channel that waits for an answer: id and method.
@@ -314,6 +402,74 @@ fn holding_the_keys_records_until_they_are_released(cx: &mut TestAppContext) {
     let (_, method) = pump(&view, cx);
     assert_eq!(method, "voice_stop");
     assert_eq!(composer_text(&view, cx), "");
+}
+
+/// A person's own shortcut adds to the default one: while one is held, the
+/// other's key is only a letter.
+#[gpui::test]
+fn holding_one_shortcut_ignores_the_key_of_another(cx: &mut TestAppContext) {
+    let (view, cx) = keyed_tab(cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "ctrl-alt-v",
+            super::super::ToggleVoice,
+            Some(super::super::CONTEXT),
+        )]);
+    });
+    voice_keys(cx);
+    let (id, _) = pump(&view, cx);
+    answer(&view, cx, &id, json!({"ok": true}));
+    feed(&view, cx, &event(2, status(true, true, false)));
+    occupy(&view, cx);
+    let v = gpui_kit::Keystroke::parse("v").unwrap();
+    cx.simulate_keystrokes("v");
+    let typed = cx.update(|window, cx| {
+        let repeat = gpui_kit::KeyDownEvent {
+            keystroke: v.clone(),
+            is_held: true,
+            prefer_character_input: false,
+        };
+        window
+            .dispatch_event(gpui_kit::InputEvent::to_platform_input(repeat), cx)
+            .propagate
+    });
+    assert!(typed, "a held letter repeats");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(900));
+    cx.simulate_event(gpui_kit::KeyUpEvent { keystroke: v });
+    cx.run_until_parked();
+    view.update(cx, |view, _| {
+        view.desktop.session().abandon();
+        assert!(view.desktop.voice_pump().sends.is_empty());
+    });
+    occupy(&view, cx);
+    release_voice_keys(cx, 0);
+    let (_, method) = pump(&view, cx);
+    assert_eq!(method, "voice_stop");
+}
+
+/// With a longer shortcut that starts the same, the press waits for the next
+/// key: that one isn't what holds the dictation.
+#[gpui::test]
+fn a_shortcut_that_waited_ends_with_its_own_key(cx: &mut TestAppContext) {
+    let (view, cx) = keyed_tab(cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "ctrl-shift-space x",
+            super::super::ToggleVoice,
+            Some(super::super::CONTEXT),
+        )]);
+    });
+    voice_keys(cx);
+    cx.simulate_keystrokes("v");
+    let (id, method) = pump(&view, cx);
+    assert_eq!(method, "voice_start");
+    answer(&view, cx, &id, json!({"ok": true}));
+    feed(&view, cx, &event(2, status(true, true, false)));
+    occupy(&view, cx);
+    release_voice_keys(cx, 900);
+    let (_, method) = pump(&view, cx);
+    assert_eq!(method, "voice_stop");
 }
 
 #[gpui::test]

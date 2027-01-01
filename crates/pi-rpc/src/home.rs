@@ -49,9 +49,16 @@ fn config_path_in(over: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
     }
 }
 
-/// The last resolution and the config file stamp it read; everything else
-/// it depends on is this process's environment.
-static HOMES: Mutex<Option<(Option<Stamp>, Homes)>> = Mutex::new(None);
+/// The last resolution, with the stamp of the agent dir's settings it read;
+/// everything else it depends on is this process's environment.
+static HOMES: Mutex<Option<(HomesKey, Resolved)>> = Mutex::new(None);
+type Resolved = (Option<Stamp>, Homes);
+
+/// What the homes change with while the app runs: the launcher config file
+/// (another one once gentle-ai's managed install is chosen), its stamp, and
+/// the install in its own folder, which can appear or go with no config file
+/// before or after.
+type HomesKey = (PathBuf, Option<Stamp>, Option<PathBuf>);
 
 /// The homes of the backend agents run on (a WSL distro's, as this computer
 /// reaches them), when the app runs them there: see [`use_backend_homes`].
@@ -94,7 +101,7 @@ pub fn backend_homes(agent: PathBuf) -> Homes {
 /// gentle-ai's managed install (its own homes, whatever the app
 /// inherited), then `--link`, `--isolated`, `--home <dir>` (from
 /// `GENTLE_SHELL_ARGS`), then `~/.gentle-shell/config.json`, then the
-/// isolated default. Cached until that config file changes.
+/// isolated default. Cached until that config file or the install changes.
 pub fn resolve_homes() -> Homes {
     if let Some(homes) = BACKEND_HOMES
         .lock()
@@ -110,24 +117,35 @@ pub fn resolve_homes() -> Homes {
 /// agent started here keeps its credentials here. Cached like
 /// [`resolve_homes`].
 pub fn this_computer_homes() -> Homes {
-    memo_by_stamp(&HOMES, &launcher_config_path(), resolve_homes_uncached)
+    let resolve = || {
+        let homes = resolve_homes_uncached();
+        (Stamp::of(&homes.agent.join("settings.json")), homes)
+    };
+    let config = launcher_config_path();
+    let stamp = Stamp::of(&config);
+    let key: HomesKey = (config, stamp, crate::launch::bundled_launcher());
+    let (read, homes) = memo(&HOMES, key.clone(), resolve);
+    if Stamp::of(&homes.agent.join("settings.json")) == read {
+        return homes;
+    }
+    *HOMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    memo(&HOMES, key, resolve).1
 }
 
-/// `slot`'s value while `path` keeps the stamp it had when `compute` last ran.
-fn memo_by_stamp<T: Clone>(
-    slot: &Mutex<Option<(Option<Stamp>, T)>>,
-    path: &Path,
+/// `slot`'s value while `key` is the one it had when `compute` last ran.
+fn memo<K: PartialEq, T: Clone>(
+    slot: &Mutex<Option<(K, T)>>,
+    key: K,
     compute: impl FnOnce() -> T,
 ) -> T {
-    let stamp = Stamp::of(path);
     let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, value)) = cached.as_ref()
-        && *at == stamp
+        && *at == key
     {
         return value.clone();
     }
     let value = compute();
-    *cached = Some((stamp, value.clone()));
+    *cached = Some((key, value.clone()));
     value
 }
 
@@ -164,21 +182,22 @@ fn resolve_homes_uncached() -> Homes {
 }
 
 /// gentle-pi `resolveGentlePiConfigHome` / `standaloneConfigHome`:
-/// `GENTLE_PI_CONFIG_HOME` wins; a self-contained install (the launcher the
-/// app runs, [`crate::launch::bundled_launcher`]) keeps it in
-/// `<prefix>/config/gentle-ai` (`bundledPiConfigDir`); an isolated
+/// `GENTLE_PI_CONFIG_HOME` wins; a self-contained install keeps it in its own
+/// folder ([`bundled_home`]), unless the agent dir's settings load another
+/// gentle-pi, whose config is in `~/.pi/gentle-ai`; an isolated
 /// `~/.gentle-shell/agent` keeps its config beside it; `--link` and custom
 /// homes share `~/.pi/gentle-ai`.
 fn config_home(agent: &Path, isolated: bool) -> PathBuf {
     if let Some(dir) = std::env::var_os("GENTLE_PI_CONFIG_HOME").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    let bundled = std::env::var_os("GENTLE_SHELL_BIN")
-        .is_none_or(|bin| bin.is_empty())
-        .then(crate::launch::bundled_launcher)
-        .flatten();
-    if let Some(dir) = bundled.as_deref().and_then(bundled_config_home) {
-        return dir;
+    config_home_in(agent, isolated, bundled_home(), &home_dir())
+}
+
+fn config_home_in(agent: &Path, isolated: bool, bundled: Option<PathBuf>, home: &Path) -> PathBuf {
+    let shared = home.join(".pi").join("gentle-ai");
+    if let Some(dir) = bundled {
+        return if loads_npm_copy(agent) { shared } else { dir };
     }
     let parent = agent.parent();
     let beside = agent.file_name().is_some_and(|n| n == "agent")
@@ -187,8 +206,44 @@ fn config_home(agent: &Path, isolated: bool) -> PathBuf {
             .is_some_and(|n| n == ".gentle-shell");
     match parent {
         Some(parent) if isolated && beside => parent.join("gentle-ai"),
-        _ => home_dir().join(".pi").join("gentle-ai"),
+        _ => shared,
     }
+}
+
+/// The config folder of the self-contained install whose launcher the app
+/// runs ([`crate::launch::bundled_launcher`]): `bundledPiConfigDir`.
+fn bundled_home() -> Option<PathBuf> {
+    let bundled = std::env::var_os("GENTLE_SHELL_BIN")
+        .is_none_or(|bin| bin.is_empty())
+        .then(crate::launch::bundled_launcher)
+        .flatten();
+    bundled.as_deref().and_then(bundled_config_home)
+}
+
+/// Whether the settings of `agent` load gentle-pi from npm, so the launcher
+/// doesn't load its own: its `findGentlePiDeclaration` and `decideTakeOver`.
+/// The first package that is gentle-pi says; for one in a folder the launcher
+/// loads its own instead. The same in every home mode.
+fn loads_npm_copy(agent: &Path) -> bool {
+    let settings = std::fs::read_to_string(agent.join("settings.json")).unwrap_or_default();
+    let settings: serde_json::Value = serde_json::from_str(&settings).unwrap_or_default();
+    let packages = settings["packages"].as_array().into_iter().flatten();
+    let sources = packages.filter_map(|package| package.as_str().or(package["source"].as_str()));
+    for source in sources {
+        if let Some(npm) = source.strip_prefix("npm:") {
+            if npm == "gentle-pi" || npm.starts_with("gentle-pi@") {
+                return true;
+            }
+        } else if !source.starts_with("git:") && !source.contains("://") {
+            let manifest = agent.join(source).join("package.json");
+            let manifest = std::fs::read_to_string(manifest).unwrap_or_default();
+            let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap_or_default();
+            if manifest["name"] == "gentle-pi" {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 /// `<prefix>/config/gentle-ai` for a self-contained install's launcher at
@@ -211,6 +266,11 @@ const PROFILES_KIND: &str = "gentle-pi.agent_model_profiles";
 /// and the old folder is left as it was. Returns what was copied.
 pub fn adopt_standalone_config() -> std::io::Result<Vec<PathBuf>> {
     let homes = resolve_homes();
+    let shared = home_dir().join(".pi").join("gentle-ai");
+    if homes.config == shared && bundled_home().is_some() {
+        // Its gentle-pi is another, and that folder is everybody's.
+        return Ok(Vec::new());
+    }
     let legacy = homes.agent.parent().map(|parent| parent.join("gentle-ai"));
     match legacy {
         Some(legacy) if legacy != homes.config && legacy.is_dir() => {
@@ -909,6 +969,45 @@ mod tests {
         );
     }
 
+    /// The launcher of a self-contained install loads its own gentle-pi, but
+    /// not when the settings name the one of npm: that one keeps its config in
+    /// `~/.pi/gentle-ai`, whatever the home mode.
+    #[test]
+    fn a_bundled_install_that_loads_the_npm_copy_shares_its_config() {
+        let root = std::env::temp_dir().join(format!("gs-npm-copy-{}", std::process::id()));
+        let agent = root.join(".gentle-shell").join("agent");
+        std::fs::create_dir_all(root.join("checkout")).unwrap();
+        std::fs::create_dir_all(&agent).unwrap();
+        let manifest = root.join("checkout").join("package.json");
+        std::fs::write(manifest, r#"{"name": "gentle-pi"}"#).unwrap();
+        let own = root.join("prefix");
+        let shared = root.join(".pi").join("gentle-ai");
+        let local = "../../checkout";
+        for (packages, npm) in [
+            (r#"["npm:gentle-pi"]"#.to_string(), true),
+            (r#"["npm:other", "npm:gentle-pi@5.5.0"]"#.into(), true),
+            (r#"[{"source": "npm:gentle-pi@5.5.0"}]"#.into(), true),
+            (r#"["npm:gentle-pi-x", "npm:other"]"#.into(), false),
+            (r#"["git:github.com/x/gentle-pi"]"#.into(), false),
+            (r#"["https://github.com/x/gentle-pi"]"#.into(), false),
+            (format!(r#"["{local}", "npm:gentle-pi"]"#), false),
+            (format!(r#"["npm:gentle-pi", "{local}"]"#), true),
+            ("[]".into(), false),
+            ("not json".into(), false),
+        ] {
+            let settings = format!(r#"{{"packages": {packages}}}"#);
+            std::fs::write(agent.join("settings.json"), settings).unwrap();
+            for isolated in [true, false] {
+                let config = config_home_in(&agent, isolated, Some(own.clone()), &root);
+                assert_eq!(&config, if npm { &shared } else { &own }, "{packages}");
+            }
+        }
+        // Without settings it is its own.
+        std::fs::remove_file(agent.join("settings.json")).unwrap();
+        assert_eq!(config_home_in(&agent, false, Some(own.clone()), &root), own);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_backend_install_keeps_its_config_where_its_gentle_shell_reads_it() {
         let root = std::env::temp_dir().join(format!("gs-backend-homes-{}", std::process::id()));
@@ -949,23 +1048,23 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pi-rpc-homes-{}.json", std::process::id()));
         let slot = Mutex::new(None);
         let read = || std::fs::read_to_string(&path).ok();
-        assert_eq!(memo_by_stamp(&slot, &path, read), None);
+        assert_eq!(memo(&slot, Stamp::of(&path), read), None);
 
         std::fs::write(&path, "link").unwrap();
         set_mtime(&path, 2_000_000);
-        assert_eq!(memo_by_stamp(&slot, &path, read).as_deref(), Some("link"));
+        assert_eq!(memo(&slot, Stamp::of(&path), read).as_deref(), Some("link"));
 
         // Same mtime and length: the cached resolution stands.
         std::fs::write(&path, "path").unwrap();
         set_mtime(&path, 2_000_000);
-        assert_eq!(memo_by_stamp(&slot, &path, read).as_deref(), Some("link"));
+        assert_eq!(memo(&slot, Stamp::of(&path), read).as_deref(), Some("link"));
 
         // `gentle-shell home` rewrote it.
         set_mtime(&path, 2_000_001);
-        assert_eq!(memo_by_stamp(&slot, &path, read).as_deref(), Some("path"));
+        assert_eq!(memo(&slot, Stamp::of(&path), read).as_deref(), Some("path"));
 
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(memo_by_stamp(&slot, &path, read), None);
+        assert_eq!(memo(&slot, Stamp::of(&path), read), None);
     }
 
     /// `config.json` as `gentle-shell home` writes it: a `home` key, beside

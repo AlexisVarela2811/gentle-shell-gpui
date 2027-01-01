@@ -35,7 +35,7 @@ impl SidebarMotion {
         width * fraction
     }
 
-    fn fraction(&self, open: bool, now: Instant) -> f32 {
+    pub(super) fn fraction(&self, open: bool, now: Instant) -> f32 {
         self.slide
             .map_or(if open { 1. } else { 0. }, |(at, slide)| {
                 slide.fraction(now.duration_since(at).as_secs_f32())
@@ -73,9 +73,9 @@ impl Workspace {
         now: Instant,
         cx: &App,
     ) -> responsive::Coexistence {
-        let profile = self.layout_profiles.current();
-        let rails = usize::from(profile.has(ToolPlacement::Left))
-            + usize::from(profile.has(ToolPlacement::Right));
+        // One that goes keeps its room here until it is gone.
+        let rails = usize::from(self.rail(ToolPlacement::Left, now) > 0.)
+            + usize::from(self.rail(ToolPlacement::Right, now) > 0.);
         let devices = self.devices.read(cx);
         // What the Command center hides takes no room from it.
         let device_request = if !self.home_hides_devices(cx)

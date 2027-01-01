@@ -7,6 +7,48 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// Convert page CSS pixels to the native view's screen units, including zoom.
+pub fn cursor_point(
+    captured: [f64; 4],
+    current: [f64; 4],
+    [x, y, width, height]: [f64; 4],
+) -> Option<(f64, f64)> {
+    if captured != current {
+        return None;
+    }
+    let [left, top, w, h] = captured;
+    if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) || w <= 0. || h <= 0. {
+        return None;
+    }
+    Some((left + (x / width) * w, top + (y / height) * h))
+}
+
+#[test]
+fn browser_cursor_skips_a_view_resized_while_waiting_for_the_action() {
+    let captured = [0., 0., 800., 600.];
+    let resized = [0., 0., 1200., 600.];
+    let point = [100., 100., 800., 600.];
+    assert_eq!(cursor_point(captured, captured, point), Some((100., 100.)));
+    assert_eq!(cursor_point(captured, resized, point), None);
+}
+
+#[test]
+fn cursor_maps_zoomed_viewports_but_never_points_outside_the_page() {
+    let screen = [-820., 120., 800., 600.];
+    assert_eq!(
+        cursor_point(screen, screen, [100., 150., 400., 300.]),
+        Some((-620., 420.))
+    );
+    for input in [
+        [400., 0., 400., 300.],
+        [-1., 2., 400., 300.],
+        [0., 0., 0., 1.],
+        [f64::NAN, 1., 400., 300.],
+    ] {
+        assert_eq!(cursor_point(screen, screen, input), None);
+    }
+}
+
 /// What one `gentle-browser` call asks the app's browser to do. `tab` names
 /// a page by the name it was opened with (or its number).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

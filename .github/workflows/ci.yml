@@ -78,6 +78,35 @@ jobs:
       # feature: check it too, so a Kit bump can't break it unnoticed.
       - run: cargo clippy -p gentle-shell-gpui --all-targets --locked --features driver -- -D warnings
       - run: cargo test --workspace --locked
+      # What the app adds to the agents runs in Node, inside the real Gentle
+      # Shell: without one these tests skip themselves. Only gentle-pi's own
+      # install script runs (it brings gentle-ai), none of its dependencies'.
+      - name: Tests in the real Gentle Shell
+        shell: bash
+        timeout-minutes: 20 # its tests took 6 on macOS
+        run: |
+          set -euo pipefail
+          # The version, and every dependency by its hash: .github/gentle-shell.
+          cp -R .github/gentle-shell "$RUNNER_TEMP/shell"
+          npm ci --prefix "$RUNNER_TEMP/shell" --ignore-scripts --no-audit --no-fund
+          export GENTLE_PI_DIR="$RUNNER_TEMP/shell/node_modules/gentle-pi"
+          (cd "$GENTLE_PI_DIR" && node scripts/install-gentle-ai.mjs)
+          export GENTLE_SHELL_TEST_ENGINE="$PWD/target/debug/gentle-shell-server"
+          if [ "$RUNNER_OS" = Windows ]; then GENTLE_SHELL_TEST_ENGINE+=.exe; fi
+          test -f "$GENTLE_PI_DIR/package.json" && test -f "$GENTLE_SHELL_TEST_ENGINE"
+          node --test crates/pi-rpc/src/extensions/run-agent.test.mjs \
+            crates/pi-rpc/tests/agents/asks.test.mjs crates/pi-rpc/tools-host/tests/host.test.mjs
+          # The harness of Claude and Antigravity, made by that gentle-ai with our
+          # overlay: a new version it no longer fits fails here. gentle-ai only
+          # asks Engram for its version. Windows can't run this stand-in.
+          if [ "$RUNNER_OS" != Windows ]; then
+            mkdir -p "$RUNNER_TEMP/engram" "$RUNNER_TEMP/harness"
+            printf '#!/bin/sh\necho engram 1.0.0\n' > "$RUNNER_TEMP/engram/engram"
+            chmod +x "$RUNNER_TEMP/engram/engram"
+            PATH="$RUNNER_TEMP/engram:$PATH" GENTLE_TEST_HARNESS_ROOT="$RUNNER_TEMP/harness" \
+              GENTLE_SHELL_BIN="$RUNNER_TEMP/shell/node_modules/.bin/gentle-shell" \
+              cargo test --locked -p pi-rpc --lib harness::ready::tests::live_ready -- --ignored --exact
+          fi
 
   # Each Cargo.lock change on main saves a new ~1 GB Rust cache per OS while the
   # previous ones stay, which pushed the repository past the 10 GB cache quota;

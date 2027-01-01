@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gentle_core::browser::{Action, Op, Target, error, eval_script, ok, run_script, take_script};
+use gentle_core::cursor::Action as CursorAction;
 use gpui_kit::*;
 use serde_json::{Value, json};
 
@@ -24,7 +25,12 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// Run `op` (not `open`, `tabs`, `close` or `release`: the window does those)
 /// in `surface`'s page; the JSON answer.
-pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContext) -> Value {
+pub async fn run(
+    op: Op,
+    surface: Entity<WebSurface>,
+    agent: String,
+    cx: &mut AsyncWindowContext,
+) -> Value {
     if let Err(answer) = running(&surface, cx).await {
         return answer;
     }
@@ -67,8 +73,23 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
                 return error("bad_op", format!("{action:?} needs a target"));
             }
             let target = target.map(|t| Target::parse(&t).to_json());
-            let action = serde_json::to_value(action).unwrap_or(Value::Null);
-            act(&surface, json!([action, target, text, dy]), deadline, cx).await
+            let args = json!([action, target, text, dy]);
+            let captured = surface.read_with(cx, |s, _| s.cursor_rect());
+            let answer = act(&surface, args, deadline, cx).await;
+            if let Ok((_, Some(point))) = &answer
+                && let Some(rect) = captured
+            {
+                let action = match action {
+                    Action::Click | Action::Select | Action::Check | Action::Uncheck => {
+                        CursorAction::Click
+                    }
+                    Action::Hover | Action::Focus => CursorAction::Move,
+                    Action::Fill | Action::Press | Action::Type => CursorAction::Typing,
+                    Action::Scroll => CursorAction::Scroll,
+                };
+                crate::features::cursors::browser_event(&surface, agent, action, rect, *point, cx);
+            }
+            answer.map(|(done, _)| done)
         }
         Op::Wait {
             target,
@@ -87,6 +108,17 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
         }
     };
     result.unwrap_or_else(|answer| answer)
+}
+
+// Page results are untrusted. Never pass geometry through to the tool.
+fn action_hotspot(raw: &str, id: &str) -> Result<Option<[f64; 4]>, Value> {
+    let mut start: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    if start["started"] != id {
+        return Err(error("failed", "the page didn't start the operation"));
+    }
+    let point = serde_json::from_value::<[f64; 4]>(start["hotspot"].take()).ok();
+    Ok(point
+        .filter(|&[x, y, width, height]| (0.0..width).contains(&x) && (0.0..height).contains(&y)))
 }
 
 fn next_id() -> String {
@@ -161,13 +193,21 @@ fn as_text(raw: &str) -> String {
 }
 
 /// Load the page script (once per page) and run `script` after it.
+async fn launch(
+    surface: &Entity<WebSurface>,
+    script: &str,
+    cx: &mut AsyncWindowContext,
+) -> Result<String, Value> {
+    let raw = evaluate(surface, &format!("{SCRIPT};\n{script}"), cx).await?;
+    Ok(as_text(&raw))
+}
+
 async fn start(
     surface: &Entity<WebSurface>,
     script: &str,
     cx: &mut AsyncWindowContext,
 ) -> Result<(), Value> {
-    let raw = evaluate(surface, &format!("{SCRIPT};\n{script}"), cx).await?;
-    if as_text(&raw) == "started" {
+    if launch(surface, script, cx).await? == "started" {
         Ok(())
     } else {
         Err(error("failed", "the page didn't start the operation"))
@@ -236,15 +276,25 @@ async fn act(
     args: Value,
     deadline: Instant,
     cx: &mut AsyncWindowContext,
-) -> Result<Value, Value> {
+) -> Result<(Value, Option<[f64; 4]>), Value> {
     let id = next_id();
-    start(surface, &run_script(&id, "act", &args), cx).await?;
-    match answer(surface, &id, deadline, cx).await? {
-        Some(done) => Ok(done),
-        None => settle(surface, deadline, cx).await.map(|state| {
-            ok(json!({ "done": true, "navigated": true, "url": state["url"], "title": state["title"] }))
-        }),
-    }
+    let raw = launch(surface, &run_script(&id, "act", &args), cx).await?;
+    let point = action_hotspot(&raw, &id)?;
+    let done = match answer(surface, &id, deadline, cx).await? {
+        Some(mut done) => {
+            if let Some(fields) = done["ok"].as_object_mut() {
+                fields.remove("hotspot");
+            }
+            done
+        }
+        None => {
+            let state = settle(surface, deadline, cx).await?;
+            ok(
+                json!({ "done": true, "navigated": true, "url": state["url"], "title": state["title"] }),
+            )
+        }
+    };
+    Ok((done, point))
 }
 
 /// Wait until the page has loaded: the page script answers and the
@@ -361,4 +411,24 @@ async fn screenshot(
     Ok(ok(
         json!({ "path": path, "width": width, "height": height }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::action_hotspot;
+    use serde_json::json;
+    #[test]
+    fn action_coordinates_are_private_and_confined_to_the_viewport() {
+        for (point, expected) in [
+            (json!([2.5, 0, 10, 20]), Some([2.5, 0., 10., 20.])),
+            (json!([-1, 1, 10, 20]), None),
+            (json!([1, 20, 10, 20]), None),
+            (json!([1, 1, 0, 0]), None),
+            (json!("invalid"), None),
+        ] {
+            let start = json!({"started":"g2", "hotspot":point}).to_string();
+            assert!(action_hotspot(&start, "g1").is_err());
+            assert_eq!(action_hotspot(&start, "g2"), Ok(expected));
+        }
+    }
 }

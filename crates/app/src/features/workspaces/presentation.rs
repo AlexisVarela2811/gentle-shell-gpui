@@ -130,6 +130,17 @@ impl LayoutPreset {
     }
 }
 
+/// Whether the sidebar of vertical tabs shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabsSidebar {
+    /// Always, but while the Command center welcomes.
+    #[default]
+    Automatic,
+    Shown,
+    Hidden,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolShortcut {
     pub tool: LayoutTool,
@@ -151,6 +162,9 @@ pub struct LayoutProfile {
     /// Legacy field retained for older snapshots; normalized to false.
     #[serde(default)]
     pub tabs_sidebar_hidden: bool,
+    /// The user's choice; the legacy field above is no choice of theirs.
+    #[serde(default)]
+    pub tabs_sidebar: TabsSidebar,
     pub sidebar_visible: bool,
     pub dock: LayoutTool,
     pub tabs_width: f32,
@@ -183,6 +197,7 @@ impl LayoutProfile {
             },
             workspace_visible: expanded,
             tabs_sidebar_hidden: false,
+            tabs_sidebar: TabsSidebar::Automatic,
             sidebar_visible: true,
             dock: LayoutTool::Files,
             tabs_width: width,
@@ -397,6 +412,31 @@ mod tests {
         assert!(restored.expanded.navigation_visible());
         assert_eq!(restored.expanded.tabs_width, 345.);
         assert!(!restored.expanded.tabs_sidebar_hidden);
+    }
+
+    /// What was chosen about the sidebar is kept, in its own preset; a file
+    /// from before the choice, also one with the legacy field, has none.
+    #[test]
+    fn the_sidebar_choice_is_kept_and_starts_automatic() {
+        let restored = |profiles: serde_json::Value| {
+            let saved = SavedState {
+                presentation: Some(serde_json::from_value(profiles).unwrap()),
+                ..SavedState::default()
+            };
+            LayoutProfiles::from_saved(&saved)
+        };
+        for choice in [TabsSidebar::Shown, TabsSidebar::Hidden] {
+            let mut profiles = LayoutProfiles::default();
+            profiles.expanded.tabs_sidebar = choice;
+            let back = restored(serde_json::to_value(&profiles).unwrap());
+            assert_eq!(back.expanded.tabs_sidebar, choice);
+            assert_eq!(back.minimal.tabs_sidebar, TabsSidebar::Automatic);
+        }
+        let mut old = serde_json::to_value(LayoutProfiles::default()).unwrap();
+        let expanded = old["expanded"].as_object_mut().unwrap();
+        expanded.remove("tabs_sidebar");
+        expanded["tabs_sidebar_hidden"] = true.into();
+        assert_eq!(restored(old).expanded.tabs_sidebar, TabsSidebar::Automatic);
     }
 
     #[test]

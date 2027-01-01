@@ -3,8 +3,8 @@
 //! same X window. GTK must be initialized once and its loop pumped while a
 //! web view exists (one task shared by every view calls `pump`). Under a
 //! Wayland session the window runs on XWayland (`platform::display`), and GTK
-//! is kept on X11 too; Wayland has no child windows, so a window left on
-//! Wayland keeps the canvas in the browser Gentle Shell opened.
+//! is kept on X11 too; Wayland has no child windows, so with a window left on
+//! Wayland pages open outside the app (`external::window_on_wayland`).
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_ulong;
@@ -145,15 +145,7 @@ pub(super) fn host(window: &Window) -> Result<Host, String> {
     let id = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
         Ok(RawWindowHandle::Xcb(handle)) => handle.window.get() as c_ulong,
         Ok(RawWindowHandle::Xlib(handle)) => handle.window,
-        _ => {
-            return Err(format!(
-                "The in-app browser needs X11, and this window is on Wayland \
-             ({0} is set, it runs under WSLg, or the session has no \
-             XWayland; {0}=0 keeps it on XWayland); the canvas opens in your \
-             browser.",
-                gentle_core::display_server::NATIVE_WAYLAND_ENV
-            ));
-        }
+        _ => return Err("The browser could not find the app's X11 window.".into()),
     };
     // X ids are 29 bits, whatever the handle's integer.
     remember_host(id as XWindow);
@@ -184,6 +176,28 @@ pub(super) struct NativeView {
 }
 
 impl NativeView {
+    pub(super) fn screen_rect(&self) -> Option<[f64; 4]> {
+        if !self.placed?.2 {
+            return None;
+        }
+        let child = x_window(&self.webview)?;
+        X.with(|x| {
+            let conn = x.get_or_init(connect).as_ref()?;
+            let geometry = conn.get_geometry(child).ok()?.reply().ok()?;
+            let pos = conn
+                .translate_coordinates(child, geometry.root, 0, 0)
+                .ok()?
+                .reply()
+                .ok()?;
+            Some([
+                pos.dst_x.into(),
+                pos.dst_y.into(),
+                geometry.width.into(),
+                geometry.height.into(),
+            ])
+        })
+    }
+
     pub(super) fn new(
         host: Host,
         url: &str,

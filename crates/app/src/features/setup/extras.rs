@@ -9,7 +9,6 @@ use gentle_core::backend::Backend;
 
 use serde_json::Value;
 
-use super::gentle::bridge_version;
 use super::probe::{
     Answer, FIRST_RUN, ask, go_version, os_release_value, output_of, parse_version, run_logged,
     show_version,
@@ -543,20 +542,32 @@ pub fn upgrade_engram(log: &Log, words: &Words) -> Result<String, String> {
 
 // ── Provider and Claude Code ───────────────────────────────────────────────
 
-fn json_keys(path: &Path, field: Option<&str>) -> Vec<String> {
-    let Some(value) = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-    else {
-        return Vec::new();
+/// Missing files are normal on first run. An unreadable or malformed
+/// file is not evidence that the user has no provider.
+fn json_keys(path: &Path, field: Option<&str>) -> Option<Vec<String>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
     };
-    let value = field.map_or(&value, |f| &value[f]);
-    value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default()
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let mut keys = value.as_object()?;
+    if let Some(field) = field {
+        let Some(nested) = keys.get(field) else {
+            return Some(Vec::new());
+        };
+        keys = nested.as_object()?;
+    }
+    // A provider name without a record is not a confirmed connection.
+    let providers: Vec<_> = keys
+        .iter()
+        .filter(|(_, entry)| entry.as_object().is_some_and(|record| !record.is_empty()))
+        .map(|(name, _)| name.clone())
+        .collect();
+    (keys.is_empty() || !providers.is_empty()).then_some(providers)
 }
 
+/// The variables Pi reads a provider's key from (`env-api-keys.js`).
 const ENV_KEYS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
@@ -565,36 +576,249 @@ const ENV_KEYS: &[&str] = &[
     "GROQ_API_KEY",
     "XAI_API_KEY",
     "MISTRAL_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "COPILOT_GITHUB_TOKEN",
+    "AZURE_OPENAI_API_KEY",
+    "GOOGLE_CLOUD_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "NVIDIA_API_KEY",
+    "CEREBRAS_API_KEY",
+    "TYPESAFE_API_KEY",
+    "RADIUS_API_KEY",
+    "AI_GATEWAY_API_KEY",
+    "ZAI_API_KEY",
+    "ZAI_CODING_CN_API_KEY",
+    "MINIMAX_API_KEY",
+    "MINIMAX_CN_API_KEY",
+    "MOONSHOT_API_KEY",
+    "HF_TOKEN",
+    "FIREWORKS_API_KEY",
+    "TOGETHER_API_KEY",
+    "BASETEN_API_KEY",
+    "OPENCODE_API_KEY",
+    "KIMI_API_KEY",
+    "META_API_KEY",
+    "ANT_LING_API_KEY",
+    "QWEN_TOKEN_PLAN_API_KEY",
+    "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+    "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+    "QWEN_TOKEN_PLAN_CN_API_KEY",
+    "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+    "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+    "XIAOMI_API_KEY",
+    "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+    "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+    "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
 ];
 
-/// `claude_login`: Claude Code's sign-in, when the bridge can use it.
-pub fn check_provider(agent: &Path, claude_login: Option<bool>, words: &Words) -> (Status, Fix) {
-    let mut found = json_keys(&agent.join("auth.json"), None);
-    found.extend(json_keys(&agent.join("models.json"), Some("providers")));
+/// Part of a cloud account Pi may use; alone they prove nothing.
+const ENV_HINTS: &[&str] = &[
+    "CLOUDFLARE_API_KEY",
+    "AWS_PROFILE",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+];
+
+fn environment_has(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+fn environment_key(has: impl Fn(&str) -> bool) -> Option<&'static str> {
+    ENV_KEYS.iter().copied().find(|name| has(name))
+}
+
+/// Whether the environment signs a provider in; `None` when it may.
+fn environment_connected(has: impl Fn(&str) -> bool) -> Option<bool> {
+    if environment_key(&has).is_some() {
+        return Some(true);
+    }
+    (!ENV_HINTS.iter().any(|name| has(name))).then_some(false)
+}
+
+/// The welcome never starts an agent to discover its models. Antigravity
+/// has no lightweight status command, so its presence alone is inconclusive.
+pub(crate) fn welcome_connected() -> Option<bool> {
+    let agent = pi_rpc::this_computer_homes().agent;
+    let has_any = |file: &str, field| Some(!json_keys(&agent.join(file), field)?.is_empty());
+    connected(
+        has_any("auth.json", None),
+        environment_connected(environment_has),
+        || match pi_rpc::find_program("claude") {
+            Some(program) => super::gentle::claude_signed_in(&program),
+            None => Some(false),
+        },
+        || pi_rpc::find_program("agy").is_some(),
+        || has_any("models.json", Some("providers")),
+    )
+}
+
+/// Whether any provider is connected, from what each place says; `None` when
+/// that is unclear. The last three are only asked when the ones before don't
+/// settle it: they look for programs, run one or read another file.
+fn connected(
+    auth: Option<bool>,
+    environment: Option<bool>,
+    claude: impl FnOnce() -> Option<bool>,
+    agy_installed: impl FnOnce() -> bool,
+    custom_models: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    if environment == Some(true) || auth == Some(true) {
+        return Some(true);
+    }
+    if standalone_status(claude(), agy_installed())? {
+        return Some(true);
+    }
+    auth?;
+    environment?;
+    // A custom provider definition need not include credentials.
+    (!custom_models()?).then_some(false)
+}
+
+fn standalone_status(claude: Option<bool>, agy_installed: bool) -> Option<bool> {
+    match claude {
+        Some(true) => Some(true),
+        Some(false) if !agy_installed => Some(false),
+        _ => None,
+    }
+}
+
+/// Claude Code runs directly, independently of the Shell's providers.
+/// `unchecked` is what to say when nothing else is found.
+pub fn check_provider(
+    agent: &Path,
+    claude_login: Option<bool>,
+    unchecked: Option<&str>,
+    words: &Words,
+) -> (Status, Fix) {
+    if claude_login == Some(true) {
+        return (Status::Ok(words.subscription.clone()), Fix::None);
+    }
+    let mut found = json_keys(&agent.join("auth.json"), None).unwrap_or_default();
+    found.extend(json_keys(&agent.join("models.json"), Some("providers")).unwrap_or_default());
     if !found.is_empty() {
         return (
             Status::Ok(format!("{} {}", words.provider_signed_in, found.join(", "))),
             Fix::None,
         );
     }
-    if let Some(key) = ENV_KEYS
-        .iter()
-        .find(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
-    {
+    if let Some(key) = environment_key(environment_has) {
         return (
             Status::Ok(format!("{key} {}", words.provider_key_set)),
             Fix::None,
         );
     }
-    if bridge_version(agent).is_some_and(|v| v.is_some()) && claude_login == Some(true) {
-        return (Status::Ok(words.provider_claude_sign_in.clone()), Fix::None);
-    }
-    (Status::Missing(words.provider_none.clone()), Fix::SignIn)
+    let missing = unchecked.unwrap_or(&words.provider_none);
+    (Status::Missing(missing.into()), Fix::SignIn)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_run_unverified_subscription_is_not_a_sign_out() {
+        assert_eq!(standalone_status(None, false), None);
+        assert_eq!(standalone_status(Some(false), true), None);
+        assert_eq!(standalone_status(Some(false), false), Some(false));
+        assert_eq!(standalone_status(Some(true), true), Some(true));
+    }
+
+    #[test]
+    fn first_run_says_what_all_the_places_together_say() {
+        let (yes, no, unclear) = (Some(true), Some(false), None);
+        for (auth, environment, claude, agy, models, says) in [
+            // Any one that is sure of a provider is enough.
+            (yes, no, no, false, no, yes),
+            (yes, unclear, unclear, true, unclear, yes),
+            (no, yes, no, false, no, yes),
+            (unclear, yes, unclear, true, unclear, yes),
+            (no, no, yes, false, no, yes),
+            (unclear, unclear, yes, true, unclear, yes),
+            // There is none only when every one is sure.
+            (no, no, no, false, no, no),
+            (unclear, no, no, false, no, unclear),
+            (no, unclear, no, false, no, unclear),
+            (no, no, unclear, false, no, unclear),
+            (no, no, no, true, no, unclear),
+            (no, no, no, false, unclear, unclear),
+            // A provider of the user's own may have no credentials.
+            (no, no, no, false, yes, unclear),
+        ] {
+            assert_eq!(
+                connected(auth, environment, || claude, || agy, || models),
+                says,
+                "{auth:?} {environment:?} {claude:?} {agy} {models:?}"
+            );
+        }
+        // No program is looked for, nor run, once it is known.
+        let never = || unreachable!();
+        assert_eq!(connected(yes, no, never, || unreachable!(), never), yes);
+    }
+
+    #[test]
+    fn first_run_environment_sign_ins_are_not_a_sign_out() {
+        let only = |set: &'static str| environment_connected(move |name| name == set);
+        for key in ["DEEPSEEK_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "HF_TOKEN"] {
+            assert_eq!(only(key), Some(true), "{key}");
+        }
+        // Cloud accounts need more than one value, so one is inconclusive.
+        for hint in ["AWS_PROFILE", "GOOGLE_CLOUD_PROJECT", "CLOUDFLARE_API_KEY"] {
+            assert_eq!(only(hint), None, "{hint}");
+        }
+        assert_eq!(only("PATH"), Some(false));
+    }
+
+    #[test]
+    fn first_run_null_provider_is_not_a_sign_in() {
+        let path = std::env::temp_dir().join(format!("gs-null-provider-{}", std::process::id()));
+        std::fs::write(&path, r#"{"anthropic":null}"#).unwrap();
+        let providers = json_keys(&path, None);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(providers, None);
+    }
+
+    #[test]
+    fn first_run_claude_subscription_needs_no_bridge() {
+        let words = Words::english();
+        let agent = std::env::temp_dir().join("no-agent-home");
+        assert_eq!(
+            check_provider(&agent, Some(true), None, &words),
+            (Status::Ok("Anthropic · subscription".into()), Fix::None)
+        );
+    }
+
+    /// S1: Antigravity's program alone says neither that somebody is signed in
+    /// nor that nobody is.
+    #[test]
+    fn an_unchecked_subscription_is_not_a_missing_provider() {
+        if environment_key(environment_has).is_some() {
+            return;
+        }
+        let words = Words::english();
+        let agent = std::env::temp_dir().join("no-agent-home");
+        let unchecked = "Gemini · subscription: installed, but its sign-in couldn't be checked";
+        assert_eq!(words.provider_unchecked, unchecked);
+        let check = |claude, unchecked| check_provider(&agent, claude, unchecked, &words);
+        assert_eq!(
+            check(Some(false), Some(unchecked)),
+            (Status::Missing(unchecked.into()), Fix::SignIn)
+        );
+        assert_eq!(
+            check(Some(true), Some(unchecked)),
+            (Status::Ok("Anthropic · subscription".into()), Fix::None)
+        );
+        assert_eq!(
+            check(Some(false), None),
+            (Status::Missing("No provider signed in".into()), Fix::SignIn)
+        );
+    }
 
     #[test]
     fn engram_version_cache_keeps_versions_and_misses_briefly() {

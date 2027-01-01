@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
+use pi_rpc::remote::relay::Agent;
 use serde::{Deserialize, Serialize};
 
 use crate::shared::language;
@@ -16,7 +17,9 @@ use crate::shared::pane::{PaneKind, PaneTree};
 mod presentation;
 mod store;
 
-pub use presentation::{LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, ToolPlacement};
+pub use presentation::{
+    LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, TabsSidebar, ToolPlacement,
+};
 #[cfg(test)]
 mod tests;
 
@@ -42,6 +45,30 @@ pub struct SavedPane {
     /// pane follows it again when it still runs there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served: Option<String>,
+    /// The agent the pane ran, by its name on the wire; absent is Gentle
+    /// Shell. A pane with one this app doesn't know doesn't read, rather than
+    /// come back as Gentle Shell on another agent's conversation.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "write_agent",
+        deserialize_with = "read_agent"
+    )]
+    pub agent: Option<Agent>,
+}
+
+fn write_agent<S: serde::Serializer>(agent: &Option<Agent>, to: S) -> Result<S::Ok, S::Error> {
+    agent.map(Agent::as_str).serialize(to)
+}
+
+fn read_agent<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Agent>, D::Error> {
+    let Some(name) = Option::<String>::deserialize(from)? else {
+        return Ok(None);
+    };
+    let agent = Agent::parse(&name);
+    agent
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom(format!("unknown agent {name}")))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -619,6 +646,24 @@ pub fn find_root<'a>(
     roots
         .map(|root| root_key(root.clone()))
         .position(|root| root == folder)
+}
+
+/// The `remembered` folders that still exist, in order. Blocking: a sleeping
+/// disk, a stopped WSL distro or a network share takes seconds to answer.
+pub fn existing_folders(mut remembered: Vec<PathBuf>) -> Vec<PathBuf> {
+    remembered.retain(|folder| folder.is_dir());
+    remembered
+}
+
+/// `folders` (each a [`root_key`]) without those a workspace is open at,
+/// `roots` compared as [`find_root`] does. Blocking, like
+/// [`existing_folders`].
+pub fn without_workspace(mut folders: Vec<PathBuf>, roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    if !folders.is_empty() {
+        let open: Vec<PathBuf> = roots.into_iter().map(root_key).collect();
+        folders.retain(|folder| !open.contains(folder));
+    }
+    folders
 }
 
 /// `state` without the folders older builds saved inside gentle-ai's managed

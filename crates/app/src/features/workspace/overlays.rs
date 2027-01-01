@@ -2,8 +2,22 @@
 //! usage, memory, profiles, onboarding; and the surge. Floating web and
 //! device cards live in `stages.rs`.
 
+use pi_rpc::desktop_rpc::SessionsScope;
+
 use super::*;
 use crate::shared::language;
+
+/// The machine session `at` runs on, unless it is this computer, by whichever
+/// of its addresses: a tab can follow one of its own server's too.
+fn another_machine<'a>(at: &'a crate::features::remote::SessionRef, cx: &App) -> Option<&'a str> {
+    let machine = at.machine.as_str();
+    let mut machines = crate::features::remote::get(cx)
+        .into_iter()
+        .flat_map(|remote| remote.machines());
+    let here = machine == gentle_core::remote_machines::THIS_MACHINE
+        || machines.any(|m| m.saved.fingerprint == machine && m.is_this_computer());
+    (!here).then_some(machine)
+}
 
 /// The keymap pop-up: a new one replaces the previous one.
 struct KeymapToast;
@@ -21,6 +35,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.recheck_welcome(cx);
         self.no_folder_chosen(cx);
         match &overlay {
             // Their query took the keyboard as they were built.
@@ -66,7 +81,7 @@ impl Workspace {
             tabs: self.palette_tabs(cx),
             commands,
             workspaces,
-            recent: self.recent_folders_without_workspace(),
+            recent: self.recent_folders_without_workspace(cx),
             root: self.root(),
             category,
             tab_layout: self.tab_layout,
@@ -76,11 +91,16 @@ impl Workspace {
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &PaletteEvent, window, cx| match event {
+            |this, view, event: &PaletteEvent, window, cx| match event {
                 PaletteEvent::Close => this.close_overlay(window, cx),
-                PaletteEvent::Run(PaletteAction::RenameWorkspace { index, name }) => {
-                    // Renaming happens in place; the switcher stays open.
-                    this.rename_workspace(*index, name.clone(), cx);
+                PaletteEvent::RenameClosed => {
+                    let rows = this.workspace_rows(cx);
+                    view.update(cx, |view, cx| view.set_workspaces(rows, window, cx));
+                }
+                PaletteEvent::Run(PaletteAction::RenameWorkspace { id, name }) => {
+                    // Renaming happens in place; the switcher stays open, and
+                    // lists the new name on `RenameClosed`.
+                    this.rename_workspace_by_id(*id, name.clone(), cx);
                 }
                 PaletteEvent::Run(PaletteAction::ForgetFolder(folder)) => {
                     // Removed in place too; the switcher stays open.
@@ -297,6 +317,7 @@ impl Workspace {
             PaletteAction::BrowseTabs => self.on_browse_tabs(&BrowseTabs, window, cx),
             PaletteAction::CommandCenter => self.show_command_center(window, cx),
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),
+            PaletteAction::ToggleTabsSidebar => self.toggle_tabs_sidebar(window, cx),
             PaletteAction::OpenFiles => self.select_right_tool(LayoutTool::Files, window, cx),
             PaletteAction::OpenGit => self.select_right_tool(LayoutTool::Git, window, cx),
             PaletteAction::SetLayoutPreset(preset) => {
@@ -360,8 +381,8 @@ impl Workspace {
             PaletteAction::Screen(screen) => self.open_screen(screen, tab, window, cx),
             PaletteAction::GoToTab(id) => self.go_to_tab(id, window, cx),
             PaletteAction::SwitchWorkspace(index) => self.switch_workspace(index, window, cx),
-            PaletteAction::RenameWorkspace { index, name } => {
-                self.rename_workspace(index, name, cx)
+            PaletteAction::RenameWorkspace { id, name } => {
+                self.rename_workspace_by_id(id, name, cx)
             }
             PaletteAction::DeleteWorkspace(index) => {
                 self.confirm_delete_workspace(index, window, cx)
@@ -372,10 +393,7 @@ impl Workspace {
             }
             PaletteAction::OpenFolder(folder) => self.show_folder(folder, window, cx),
             PaletteAction::ForgetFolder(folder) => self.forget_folder(&folder, cx),
-            PaletteAction::SelectMachine(fingerprint) => {
-                self.selected_machine = Some(fingerprint);
-                cx.notify();
-            }
+            PaletteAction::SelectMachine(fingerprint) => self.select_machine(fingerprint, cx),
             PaletteAction::OpenRemoteSession(at) => {
                 self.on_open_remote_session(&crate::features::remote::OpenSession(at), window, cx)
             }
@@ -424,7 +442,7 @@ impl Workspace {
             return;
         }
         let dir = self.active_cwd(cx);
-        let recent = self.recent_folders();
+        let recent = self.recent_folders(cx);
         let backend = crate::features::backend::saved();
         let view = cx.new(|cx| ExplorerView::new(dir, recent, backend, window, cx));
         let subscription = cx.subscribe_in(
@@ -443,10 +461,16 @@ impl Workspace {
                     }
                     _ => None,
                 };
+                let choose_model =
+                    matches!(event, ExplorerEvent::OpenAgent(_)) && this.takes_model_choice(cx);
                 this.close_overlay(window, cx);
                 match event {
                     ExplorerEvent::OpenAgent(folder) => {
                         this.show_folder(folder.clone(), window, cx);
+                        if choose_model {
+                            this.choose_model_in_new(window, cx);
+                            return;
+                        }
                         if let Some(message) = message {
                             this.show_command_center(window, cx);
                             this.start_with(&message, this.current, window, cx);
@@ -501,10 +525,9 @@ impl Workspace {
 
     /// The folder explorer on the machine whose key is `fingerprint`: its
     /// folders, read through its connection; opening one starts a session
-    /// there, which opens as a tab once it has started. With `for_tab`, a
-    /// tab's id and the folder there it shows: from that folder, and the
-    /// folder picked to show in the tab is shown there instead. Why not,
-    /// when the machine can't.
+    /// there, which opens as a tab once it has started. With `for_tab`, a tab's id and the folder there it
+    /// shows: from that folder, and the folder picked to show in the tab is
+    /// shown there instead. Why not, when the machine can't.
     pub(super) fn open_remote_explorer(
         &mut self,
         fingerprint: String,
@@ -588,6 +611,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_relay_terminal(fingerprint, start, beside, true, window, cx);
+    }
+
+    /// [`Self::open_relay_terminal`]; one attached again to the pane that
+    /// has it shows that pane only with `reveal`.
+    pub(super) fn start_relay_terminal(
+        &mut self,
+        fingerprint: &str,
+        start: crate::features::remote::StartTerminal,
+        beside: Option<PaneId>,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::features::remote::{self, StartTerminal};
         let existing = match &start {
             StartTerminal::Attach(id) => self.relay_terminal_pane(fingerprint, id, cx),
@@ -650,6 +687,14 @@ impl Workspace {
                         remote::refresh_terminals(&machine, cx);
                     }
                     this.show_relay_terminal(machine, title, connection, beside, window, cx);
+                    match reconnecting {
+                        Some(pane) if reveal => this.reveal_pane(pane, window, cx),
+                        // The keyboard was in what it replaced.
+                        Some(pane) if this.home.is_none() && this.focused_pane() == Some(pane) => {
+                            this.focus_active(window, cx)
+                        }
+                        _ => {}
+                    }
                 }
                 Err(why) => window.push_notification(Notification::warning(format!("{why:#}")), cx),
             });
@@ -866,8 +911,9 @@ impl Workspace {
                         // in there, on that machine's credentials.
                         if let Some(machine) = self.active_machine(cx) {
                             let logout = Some(screen == Screen::Logout);
-                            let view = cx
-                                .new(|cx| ProvidersView::for_machine(machine, logout, window, cx));
+                            let view = cx.new(|cx| {
+                                ProvidersView::for_machine(machine, logout, None, window, cx)
+                            });
                             self.attach_providers(view, window, cx);
                         } else if let Some(session) = self.active_session() {
                             let agent = session.read(cx);
@@ -1040,20 +1086,28 @@ impl Workspace {
         let remote = session
             .as_ref()
             .and_then(|t| t.read(cx).remote_session().cloned());
-        let (cwd, current) = match (&session, remote) {
+        let (cwd, current) = match (&session, &remote) {
             (Some(_), Some(at)) => (
-                crate::features::remote::session_cwd(&at, cx).unwrap_or_default(),
+                crate::features::remote::session_cwd(at, cx).unwrap_or_default(),
                 None,
             ),
             (Some(t), None) => (t.read(cx).cwd().clone(), t.read(cx).session_file()),
             (None, _) => (self.root(), None),
         };
+        let runs = session.as_ref().and_then(|tab| tab.read(cx).agent());
         let open_tabs = self.open_conversations(cx);
-        let view = cx.new(|cx| SessionsView::new(cwd, current, session, open_tabs, window, cx));
+        let machine = remote.as_ref().and_then(|at| another_machine(at, cx));
+        let shown = self.shown_on(machine, cx).into_iter();
+        let shown = shown.map(|(id, _)| id).collect();
+        let view = cx.new(|cx| {
+            let mut view = SessionsView::new(cwd, current, session, open_tabs, window, cx);
+            view.set_shown(shown);
+            view
+        });
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &SessionsEvent, window, cx| match event {
+            move |this, _, event: &SessionsEvent, window, cx| match event {
                 SessionsEvent::Close => this.close_overlay(window, cx),
                 // With no agent in front (the Command center) it is a new tab.
                 SessionsEvent::NewSession => {
@@ -1067,6 +1121,11 @@ impl Workspace {
                     this.close_overlay(window, cx);
                     this.open_conversation(path.clone(), cwd.clone(), window, cx);
                 }
+                SessionsEvent::OpenById { id, scope, cwd } => {
+                    this.close_overlay(window, cx);
+                    let at = remote.clone().map(|at| (at, runs));
+                    this.open_by_id(at, id.clone(), *scope, cwd.clone(), window, cx);
+                }
                 SessionsEvent::Renamed { files, name } => this.show_renamed(files, name, cx),
             },
         );
@@ -1075,7 +1134,8 @@ impl Workspace {
 
     /// Every conversation a tab of this window shows, in every workspace:
     /// built panes with their agent (a canvas keeps its floating agent's
-    /// file), and the saved panes of tabs not built yet.
+    /// file), and the saved panes of tabs not built yet. Not those that follow
+    /// another machine: their files are there, whatever has their path here.
     pub(super) fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
         let open = self.keyed_conversations(None, cx).into_iter();
         open.map(|(_, tab)| tab).collect()
@@ -1083,8 +1143,9 @@ impl Workspace {
 
     /// Open the conversation saved in `path`, worked on in `cwd`. The tab
     /// that has it shows, also when it spells the file differently. Else the
-    /// agent in that folder switches to it; with none there (another
-    /// project's, or the only agent was closed) it opens in a new agent tab.
+    /// agent in that folder goes to it while it is blank; it never leaves a
+    /// conversation for another, so otherwise, or with no agent there (another
+    /// project's, or the only one was closed), it opens in a new agent tab.
     /// Of several tabs that have it, the one in front shows, else the first.
     pub(super) fn open_conversation(
         &mut self,
@@ -1117,10 +1178,13 @@ impl Workspace {
             .active_session()
             .filter(|tab| *tab.read(cx).cwd() == cwd);
         cx.spawn_in(window, async move |this, cx| {
-            let resolved = cx
+            let file = path.clone();
+            let (resolved, runs) = cx
                 .background_executor()
                 .spawn(async move {
-                    resolved_open_paths(&files, &crate::features::backend::for_tab(&folder))
+                    let backend = crate::features::backend::for_tab(&folder);
+                    let resolved = resolved_open_paths(&files, &backend);
+                    (resolved, crate::features::sessions::file_agent(&file))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1135,15 +1199,140 @@ impl Workspace {
                 }
                 // Closed meanwhile, it has no tab to show it in.
                 let mut panes = this.panes.values();
-                let agent =
-                    agent.filter(|agent| panes.any(|pane| pane.session.as_ref() == Some(agent)));
+                // Only the agent that had a conversation goes on with it.
+                let agent = agent.filter(|agent| {
+                    panes.any(|pane| pane.session.as_ref() == Some(agent))
+                        && agent.read(cx).agent() == runs
+                        && agent.read(cx).is_blank()
+                });
                 match agent {
-                    Some(tab) => tab.update(cx, |s, cx| s.open_session(path, cx)),
-                    None => this.open_tab(PaneKind::Agent, cwd, None, Some(path), window, cx),
+                    Some(tab) => tab.update(cx, |s, cx| s.resume_when_ready(path, cx)),
+                    None => this.open_conversation_tab(runs, cwd, path, window, cx),
                 }
             });
         })
         .detach();
+    }
+
+    /// Open the conversation `id` that the Shell of an agent tab listed for
+    /// its folder `cwd` and finds in `scope`: the tab that shows it, else a
+    /// new one on the same machine (`at`: the session that tab follows on
+    /// another one, and what runs it), whose agent goes to it by its id.
+    fn open_by_id(
+        &mut self,
+        at: Option<(crate::features::remote::SessionRef, Option<Agent>)>,
+        id: String,
+        scope: Option<SessionsScope>,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote;
+        let runs = at.as_ref().and_then(|(_, runs)| *runs);
+        let machine = at.as_ref().and_then(|(at, _)| another_machine(at, cx));
+        let mut shown = self.shown_on(machine, cx).into_iter();
+        if let Some((_, key)) = shown.find(|(shown, _)| *shown == id) {
+            // With no tab yet, the one on its way will show it.
+            if let Some(key) = key {
+                self.open_by_key(&key, window, cx);
+            }
+            return;
+        }
+        let Some(machine) = machine else {
+            let pane = self.new_agent_pane(cwd, None, None, true, window, cx);
+            self.push_pane_tab(pane, window, cx);
+            self.resume_in(pane, id, scope, cx);
+            return;
+        };
+        let answer = match remote::start_there(machine, &cwd.to_string_lossy(), runs, cx) {
+            Ok(answer) => answer,
+            Err(why) => {
+                window.push_notification(Notification::warning(why), cx);
+                return;
+            }
+        };
+        let machine = machine.to_owned();
+        self.resuming_there.push((machine.clone(), id.clone()));
+        cx.spawn_in(window, async move |this, cx| {
+            let started = answer.recv().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.resuming_there
+                    .retain(|(on, coming)| *on != machine || *coming != id);
+                let started = match started {
+                    Ok(Ok(session)) => all_sessions::session_ref(&machine, &session, cx)
+                        .ok_or_else(|| language::text(cx, "command_center.closed")),
+                    Ok(Err(why)) => Err(why),
+                    // The connection ended first.
+                    Err(_) => Err(command_center::not_connected(&machine, cx)
+                        .unwrap_or_else(|| language::text(cx, "command_center.closed"))),
+                };
+                let at = match started {
+                    Ok(at) => at,
+                    Err(why) => {
+                        window.push_notification(Notification::warning(why), cx);
+                        return;
+                    }
+                };
+                this.open_relay_session(at.clone(), false, window, cx);
+                if let Some(pane) = this.remote_session_pane(&at.machine, &at.session, cx) {
+                    this.resume_in(pane, id, scope, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The agent of `pane` goes to the conversation `id` once it can.
+    fn resume_in(
+        &mut self,
+        pane: PaneId,
+        id: String,
+        scope: Option<SessionsScope>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(agent) = self.panes.get(&pane).and_then(|pane| pane.session.clone()) {
+            agent.update(cx, |agent, cx| agent.resume_by_id(id, scope, cx));
+        }
+    }
+
+    /// The conversations of `machine` (this computer with none) the window
+    /// has open, by id, each with its tab: the ones its agents show or are
+    /// about to, those of the tabs not built yet, and, with no tab so far,
+    /// the ones a session is being started for on that machine.
+    fn shown_on(&self, machine: Option<&str>, cx: &App) -> Vec<(String, Option<SessionKey>)> {
+        let mut agents: Vec<_> = self
+            .panes
+            .iter()
+            .filter_map(|(pane, it)| Some((*pane, it.session.as_ref()?.read(cx))))
+            .filter(|(_, agent)| {
+                agent
+                    .remote_session()
+                    .and_then(|at| another_machine(at, cx))
+                    == machine
+            })
+            .filter_map(|(pane, agent)| Some((pane, agent.conversation_id()?.to_string())))
+            .collect();
+        agents.sort_unstable();
+        let mut shown: Vec<_> = agents
+            .into_iter()
+            .map(|(pane, id)| (id, Some(SessionKey::Pane(pane))))
+            .collect();
+        match machine {
+            None => {
+                let open = self.keyed_conversations(None, cx).into_iter();
+                let unbuilt = open.filter(|(_, tab)| tab.session.is_none());
+                shown.extend(unbuilt.filter_map(|(key, tab)| {
+                    let id = gentle_core::sessions::file_session_id(&tab.file)?;
+                    Some((id.to_string(), Some(key)))
+                }));
+            }
+            Some(machine) => {
+                let coming = self.resuming_there.iter();
+                let coming = coming.filter(|(on, _)| on == machine);
+                shown.extend(coming.map(|(_, id)| (id.clone(), None)));
+            }
+        }
+        shown
     }
 
     /// [`Self::open_conversations`], each with how its tab opens: pane
@@ -1154,14 +1343,18 @@ impl Workspace {
             .iter()
             .filter_map(|(id, pane)| match &pane.session {
                 Some(session) => {
-                    let file = {
-                        let agent = session.read(cx);
-                        agent
-                            .session_file()
-                            .or_else(|| agent.launching_session().cloned())
-                    };
+                    let agent = session.read(cx);
+                    if agent
+                        .remote_session()
+                        .and_then(|at| another_machine(at, cx))
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    let file = agent.session_file();
+                    let file = file.or_else(|| agent.launching_session().cloned());
                     file.map(|file| {
-                        let session = Some(session.clone());
+                        let session = Some(session.downgrade());
                         (SessionKey::Pane(*id), OpenTab { file, session })
                     })
                 }
@@ -1251,6 +1444,12 @@ impl Workspace {
         self.open_profile(None, window, cx);
     }
 
+    /// The profiles library for where the Command center's new session goes.
+    pub(super) fn open_profiles_of_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self.new_session_cwd(cx);
+        self.open_profile_in(cwd, None, window, cx);
+    }
+
     /// Open the profiles library, on `profile` when one is given.
     pub(super) fn open_profile(
         &mut self,
@@ -1260,16 +1459,53 @@ impl Workspace {
     ) {
         self.start_active_session(window, cx);
         let cwd = self.active_cwd(cx);
-        let models = self
-            .active_session()
-            .map(|t| session_models(t.read(cx)))
-            .unwrap_or_default();
+        self.open_profile_in(cwd, profile, window, cx);
+    }
+
+    fn open_profile_in(
+        &mut self,
+        cwd: PathBuf,
+        profile: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let session = self.active_session();
+        let models = self.profile_models(session.as_ref(), cx);
+        // Its list comes while the screen is open.
+        if session.is_none() && models.is_empty() {
+            self.follow_one_here(window, cx);
+        }
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
         if let Some(profile) = profile {
             view.update(cx, |view, cx| view.show_profile(profile, cx));
         }
         self.show_profiles(view, window, cx);
+    }
+
+    /// The models Profiles lists on `session`: its agent's. On none, those an
+    /// agent of this computer offers, where its profiles are: any has them all.
+    fn profile_models(&self, session: Option<&Entity<SessionView>>, cx: &App) -> Vec<ModelChoice> {
+        if let Some(session) = session {
+            return session_models(session.read(cx));
+        }
+        let agents = self.panes.keys().filter_map(|id| {
+            let agent = self.pane_agent(*id, cx)?;
+            let agent = agent.read(cx);
+            let models = session_models(agent);
+            (!models.is_empty() && agent.runs_here()).then_some((id, models))
+        });
+        // The same one each time, so that their order stays.
+        let first = agents.min_by_key(|(id, _)| **id);
+        first.map(|(_, models)| models).unwrap_or_default()
+    }
+
+    /// Give the open Profiles the models there are now.
+    pub(super) fn sync_profile_models(&self, cx: &mut Context<Self>) {
+        let Some((Overlay::Profiles(view), _)) = &self.overlay else {
+            return;
+        };
+        let models = self.profile_models(view.read(cx).session(), cx);
+        view.update(cx, |view, cx| view.set_models(models, cx));
     }
 
     /// Show the profiles library `view`, which reads and edits the active
@@ -1281,41 +1517,47 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         view.update(cx, |view, cx| view.keep_keyboard(window, cx));
-        let subscription = cx.subscribe_in(&view, window, |this, _, event: &ProfilesEvent, window, cx| {
-            let tab = this.active_session();
-            match event {
-                ProfilesEvent::Close => this.close_overlay(window, cx),
-                ProfilesEvent::Changed => {}
-                // The tab's machine's Sign in, or this computer's.
-                ProfilesEvent::SignIn => this.open_providers(window, cx),
-                ProfilesEvent::RunCommand(text) => {
-                    if let Some(tab) = tab {
-                        let text = text.clone();
-                        tab.update(cx, |s, cx| s.run_prompt(text, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &ProfilesEvent, window, cx| {
+                let tab = this.active_session();
+                match event {
+                    ProfilesEvent::Close => this.close_overlay(window, cx),
+                    ProfilesEvent::Changed => {}
+                    // The tab's machine's Sign in, or this computer's.
+                    ProfilesEvent::SignIn => this.open_providers(window, cx),
+                    ProfilesEvent::RunCommand(text) => {
+                        if let Some(tab) = tab {
+                            let text = text.clone();
+                            tab.update(cx, |s, cx| s.run_prompt(text, cx));
+                        }
+                    }
+                    // Read from this computer's files by Make default: never for
+                    // another machine's session.
+                    ProfilesEvent::SwitchOrchestrator { model, thinking } => {
+                        if let Some(tab) = tab.filter(|tab| !tab.read(cx).is_remote()) {
+                            let (model, thinking) = (model.clone(), thinking.clone());
+                            tab.update(cx, |s, cx| s.go_on_with(model, thinking, cx));
+                        }
+                    }
+                    ProfilesEvent::UseInSession {
+                        profile,
+                        model,
+                        thinking,
+                    } => {
+                        if let Some(tab) = tab {
+                            let (profile, model, thinking) =
+                                (profile.clone(), model.clone(), thinking.clone());
+                            tab.update(cx, |s, cx| s.use_profile(profile, model, thinking, cx));
+                        }
                     }
                 }
-                // Read from this computer's files by Make default: never for
-                // another machine's session.
-                ProfilesEvent::SwitchOrchestrator { model, thinking } => {
-                    if let Some(tab) = tab.filter(|tab| !tab.read(cx).is_remote()) {
-                        let ((provider, id), thinking) = (model.clone(), thinking.clone());
-                        tab.update(cx, |s, cx| {
-                            s.send_command(serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}), cx);
-                            if let Some(level) = thinking {
-                                s.send_command(serde_json::json!({"type": "set_thinking_level", "level": level}), cx);
-                            }
-                        });
-                    }
-                }
-                ProfilesEvent::UseInSession { profile, model, thinking } => {
-                    if let Some(tab) = tab {
-                        let (profile, model, thinking) = (profile.clone(), model.clone(), thinking.clone());
-                        tab.update(cx, |s, cx| s.use_profile(profile, model, thinking, cx));
-                    }
-                }
-            }
-        });
+            },
+        );
         self.show_overlay(Overlay::Profiles(view), subscription, window, cx);
+        // The composer's switch read them before.
+        self.sync_profile_models(cx);
     }
 
     /// Configuration on its Updates page, for the title-bar update pill.
@@ -1544,33 +1786,41 @@ impl Workspace {
     /// The Sign in screen for the active agent, else this computer's.
     pub(super) fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active_session() {
-            Some(session) => self.open_providers_for(&session, window, cx),
+            Some(session) => self.open_providers_for(&session, None, window, cx),
             None => self.open_providers_here(window, cx),
         }
     }
 
     /// The Sign in screen where `session`'s agent runs: another machine,
-    /// when it follows one of its sessions, else its own backend.
+    /// when it follows one of its sessions, else its own backend. With
+    /// `start`, it goes straight to sign in to that agent, or to install it.
     pub(super) fn open_providers_for(
         &mut self,
         session: &Entity<SessionView>,
+        start: Option<Agent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let view = match Self::machine_of(session, cx) {
-            Some(machine) => cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx)),
+            Some(machine) => {
+                cx.new(|cx| ProvidersView::for_machine(machine, None, start, window, cx))
+            }
             None => {
                 let agent = session.read(cx);
                 let (cwd, backend) = (agent.cwd().clone(), agent.credential_backend());
-                cx.new(|cx| ProvidersView::for_agent(cwd, backend, window, cx))
+                cx.new(|cx| ProvidersView::for_agent(cwd, backend, window, cx).starting(start))
             }
         };
         self.attach_providers(view, window, cx);
     }
 
     /// This computer's Sign in screen.
-    fn open_providers_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self.active_cwd(cx);
+    pub(super) fn open_providers_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = if self.welcomed == super::welcomes::Welcomes::Yes {
+            self.new_session_cwd(cx)
+        } else {
+            self.active_cwd(cx)
+        };
         let view = cx.new(|cx| ProvidersView::new(cwd, window, cx));
         self.attach_providers(view, window, cx);
     }
@@ -1605,7 +1855,7 @@ impl Workspace {
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &ProvidersEvent, window, cx| match event {
+            |this, providers, event: &ProvidersEvent, window, cx| match event {
                 ProvidersEvent::Close => {
                     this.close_overlay(window, cx);
                     // Signed in from the welcome screen: back to its sequence.
@@ -1617,6 +1867,11 @@ impl Workspace {
                 // another machine only the tabs following its sessions,
                 // which ask their agent there (`reload_credentials`).
                 ProvidersEvent::Changed(machine) => {
+                    if machine.is_none()
+                        && let Some(view) = &this.resume_welcome
+                    {
+                        view.update(cx, |view, cx| view.check_again(cx));
+                    }
                     // A canvas' floating agent signs in from its own buttons.
                     let agents: Vec<_> = this
                         .panes
@@ -1627,6 +1882,33 @@ impl Workspace {
                         let on = tab.read(cx).remote_session().map(|at| at.machine.clone());
                         if machine.is_none() || on == *machine {
                             tab.update(cx, |session, cx| session.reload_credentials(window, cx));
+                        }
+                    }
+                }
+                ProvidersEvent::AgentChanged(machine) => {
+                    if machine.is_none()
+                        && let Some(view) = &this.resume_welcome
+                    {
+                        let agy = pi_rpc::remote::relay::Agent::Antigravity;
+                        let signed_in = providers.read(cx).signed_in_here(agy);
+                        view.update(cx, |view, cx| {
+                            if signed_in {
+                                view.antigravity_signed_in(cx);
+                            }
+                            view.check_again(cx)
+                        });
+                    }
+                    let here = gentle_core::remote_machines::THIS_MACHINE;
+                    let changed = machine.as_deref().unwrap_or(here);
+                    let agents: Vec<_> = this
+                        .panes
+                        .keys()
+                        .filter_map(|id| this.pane_agent(*id, cx))
+                        .collect();
+                    for tab in agents {
+                        let on = tab.read(cx).remote_session().map(|at| at.machine.clone());
+                        if on.as_deref().unwrap_or(here) == changed {
+                            tab.update(cx, |session, cx| session.agent_changed(window, cx));
                         }
                     }
                 }
@@ -1686,11 +1968,7 @@ impl Workspace {
             &view,
             window,
             |this, view, event: &WelcomeEvent, window, cx| match event {
-                // First run has no workspace yet: the explorer follows.
-                WelcomeEvent::Close => {
-                    this.close_overlay(window, cx);
-                    this.ask_for_workspace(window, cx);
-                }
+                WelcomeEvent::Close => this.close_overlay(window, cx),
                 // Providers takes the window; closing it returns to the welcome.
                 WelcomeEvent::Setup(OnboardingEvent::SignIn) => {
                     this.resume_welcome = Some(view.clone());
@@ -2272,6 +2550,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            agent: None,
         };
         let space = Space::new("A".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |ws, window, cx| {
@@ -2439,6 +2718,258 @@ mod tests {
                 // Closing the screen stops the helper there.
                 cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
                 assert_eq!(next_record(&mut cx, &relay), wire::login_close("login"));
+            }
+        }
+
+        /// S21: a tab's Sign in goes straight to the page of its agent, on
+        /// its machine, once it is known to be there; a page that isn't its
+        /// maker's is never opened, whatever that machine says, and what
+        /// isn't there is installed first.
+        #[gpui_kit::test]
+        fn a_tabs_sign_in_goes_straight_to_its_agent(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            use pi_rpc::LoginRequest;
+            use pi_rpc::remote::relay::Agent;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, _dir, _) = studio(cx, "straight", hello.clone());
+            let tab = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            let page = "https://claude.ai/oauth?x=1";
+            for (install, already, url) in [
+                (false, false, "http://claude.ai/oauth"),
+                (false, false, "https://claude.ai.elsewhere.test/"),
+                (false, false, page),
+                (true, false, page),
+                (true, true, page),
+            ] {
+                let (desktop, relay) = relay_pair();
+                cx.update(|_, cx| {
+                    let queue = &mut cx.global_mut::<TestLoginConnections>().0;
+                    queue.push_back((desktop, hello.clone()));
+                });
+                tab.update(&mut cx, |_, cx| {
+                    cx.emit(SessionEvent::SignIn(Agent::Claude))
+                });
+                assert_eq!(next_record(&mut cx, &relay), wire::login_open("login"));
+                relay.send(&wire::login_opened("login")).unwrap();
+                let asked = |request: &LoginRequest| wire::login_input("login", request);
+                assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::List));
+                let says = |message: Value| {
+                    relay.send(&wire::login_message("login", &message)).unwrap();
+                };
+                let row = |checking: bool| {
+                    let oauth = json!({"label": "Claude", "subscription": true});
+                    json!({"type": "providers", "providers": [{"id": "claude-code",
+                        "name": "Claude", "configured": false, "checking": checking,
+                        "install": install && !checking,
+                        "oauth": if install { Value::Null } else { oauth }}]})
+                };
+                says(row(true));
+                says(row(false));
+                let provider = "claude-code".to_string();
+                let login = LoginRequest::Login {
+                    provider: provider.clone(),
+                    oauth: true,
+                };
+                if install {
+                    let installs = LoginRequest::Install { provider };
+                    assert_eq!(next_record(&mut cx, &relay), asked(&installs));
+                    says(json!({"type": "done", "provider": "claude-code"}));
+                    assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::List));
+                    cx.run_until_parked();
+                    // Whether somebody is signed in from before isn't known.
+                    assert!(cx.debug_bounds("sign-in-installed").is_none());
+                    says(row(true));
+                    let oauth = json!({"label": "Claude", "subscription": true});
+                    says(
+                        json!({"type": "providers", "providers": [{"id": "claude-code",
+                        "name": "Claude", "configured": already, "oauth": oauth}]}),
+                    );
+                    let next = if already {
+                        "installed-signed-in"
+                    } else {
+                        "sign-in-installed"
+                    };
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while cx.debug_bounds(next).is_none() {
+                        assert!(Instant::now() < deadline, "{next} isn't shown");
+                        std::thread::sleep(Duration::from_millis(10));
+                        cx.run_until_parked();
+                    }
+                    if already {
+                        assert!(cx.debug_bounds("sign-in-installed").is_none());
+                        let ends = cx.debug_bounds("flow-back").expect("its Done");
+                        cx.simulate_click(ends.center(), Default::default());
+                        cx.run_until_parked();
+                        workspace.read_with(&cx, |ws, _| assert!(ws.overlay.is_none()));
+                        continue;
+                    }
+                    let next = cx.debug_bounds(next).unwrap();
+                    cx.simulate_click(next.center(), Default::default());
+                }
+                assert_eq!(next_record(&mut cx, &relay), asked(&login));
+                // What the other machine opened there is opened here all the same.
+                says(
+                    json!({"type": "event", "event": {"type": "auth_url", "url": url, "opened": true}}),
+                );
+                if url == page {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while cx.opened_url().as_deref() != Some(page) {
+                        assert!(Instant::now() < deadline, "the page wasn't opened");
+                        std::thread::sleep(Duration::from_millis(10));
+                        cx.run_until_parked();
+                    }
+                    // No browser may have opened: its address can be copied.
+                    let copy = loop {
+                        if let Some(copy) = cx.debug_bounds("copy-url") {
+                            break copy;
+                        }
+                        assert!(Instant::now() < deadline, "its address isn't shown");
+                        std::thread::sleep(Duration::from_millis(10));
+                        cx.run_until_parked();
+                    };
+                    cx.simulate_click(copy.center(), Default::default());
+                    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+                    assert_eq!(copied.as_deref(), Some(page));
+                    // Continue with no code yet asks nothing and keeps the field.
+                    let prompt = json!({"type": "manual_code", "message": "Code"});
+                    says(json!({"type": "prompt", "id": 1, "prompt": prompt}));
+                    let mut submit = None;
+                    while submit.is_none() {
+                        assert!(Instant::now() < deadline, "the code isn't asked for");
+                        std::thread::sleep(Duration::from_millis(10));
+                        cx.run_until_parked();
+                        submit = cx.debug_bounds("auth-submit");
+                    }
+                    cx.simulate_click(submit.unwrap().center(), Default::default());
+                    cx.run_until_parked();
+                    assert!(cx.debug_bounds("auth-submit").is_some());
+                    // Done, one click goes back to the conversation.
+                    says(json!({"type": "done", "provider": "claude-code"}));
+                    assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::List));
+                    cx.run_until_parked();
+                    let ends = cx.debug_bounds("flow-back").expect("its Done");
+                    cx.simulate_click(ends.center(), Default::default());
+                    cx.run_until_parked();
+                    workspace.read_with(&cx, |ws, _| assert!(ws.overlay.is_none()));
+                } else {
+                    assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::Cancel));
+                    assert_eq!(cx.opened_url(), None, "{url}");
+                }
+                cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            }
+        }
+
+        /// A machine that lies opens nothing here and copies nothing: an
+        /// agent's sign-in has only the page of its maker.
+        #[gpui_kit::test]
+        fn a_lying_machine_opens_nothing(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            use pi_rpc::LoginRequest;
+            use pi_rpc::remote::relay::Agent;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, _dir, _) = studio(cx, "lying", hello.clone());
+            let tab = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            for event in [
+                json!({"type": "device_code", "userCode": "AB",
+                    "verificationUri": "http://evil.test/x"}),
+                json!({"type": "auth_url", "url": "https://claude.ai\\@evil.test/x"}),
+            ] {
+                let (desktop, relay) = relay_pair();
+                cx.update(|_, cx| {
+                    let queue = &mut cx.global_mut::<TestLoginConnections>().0;
+                    queue.push_back((desktop, hello.clone()));
+                });
+                tab.update(&mut cx, |_, cx| {
+                    cx.emit(SessionEvent::SignIn(Agent::Claude))
+                });
+                assert_eq!(next_record(&mut cx, &relay), wire::login_open("login"));
+                relay.send(&wire::login_opened("login")).unwrap();
+                let list = wire::login_input("login", &LoginRequest::List);
+                assert_eq!(next_record(&mut cx, &relay), list);
+                let says =
+                    |message: Value| relay.send(&wire::login_message("login", &message)).unwrap();
+                says(
+                    json!({"type": "providers", "providers": [{"id": "claude-code",
+                    "name": "Claude", "configured": false,
+                    "oauth": {"label": "Claude", "subscription": true}}]}),
+                );
+                next_record(&mut cx, &relay);
+                says(json!({"type": "event", "event": event}));
+                // It asks for the list again once this is read.
+                says(json!({"type": "done", "provider": "claude-code"}));
+                while next_record(&mut cx, &relay) != list {}
+                assert_eq!(cx.opened_url(), None, "{event}");
+                let copied = cx.update(|_, cx| cx.read_from_clipboard());
+                assert!(copied.is_none(), "{event}");
+                cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            }
+        }
+
+        /// From the list of providers, one that ended goes back to it.
+        #[gpui_kit::test]
+        fn a_sign_in_from_the_list_goes_back_to_it(cx: &mut TestAppContext) {
+            use pi_rpc::LoginRequest;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, _dir, _) = studio(cx, "from-list", hello.clone());
+            let (desktop, relay) = relay_pair();
+            cx.update(|window, cx| {
+                let queue = &mut cx.global_mut::<TestLoginConnections>().0;
+                queue.push_back((desktop, hello));
+                workspace.update(cx, |ws, cx| ws.open_providers(window, cx));
+            });
+            next_record(&mut cx, &relay);
+            relay.send(&wire::login_opened("login")).unwrap();
+            next_record(&mut cx, &relay);
+            let row = json!({"type": "providers", "providers": [{"id": "claude-code",
+                "name": "Claude", "configured": false, "install": true}]});
+            relay.send(&wire::login_message("login", &row)).unwrap();
+            let view = sign_in(&workspace, &mut cx);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while cx.debug_bounds("install-claude-code").is_none() {
+                assert!(Instant::now() < deadline, "its row isn't shown");
+                std::thread::sleep(Duration::from_millis(10));
+                cx.run_until_parked();
+            }
+            let row = cx.debug_bounds("install-claude-code").unwrap();
+            cx.simulate_click(row.center(), Default::default());
+            next_record(&mut cx, &relay);
+            let done = json!({"type": "done", "provider": "claude-code"});
+            relay.send(&wire::login_message("login", &done)).unwrap();
+            let list = wire::login_input("login", &LoginRequest::List);
+            assert_eq!(next_record(&mut cx, &relay), list);
+            cx.run_until_parked();
+            let back = cx.debug_bounds("flow-back").expect("its Back");
+            cx.simulate_click(back.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(sign_in(&workspace, &mut cx), view);
+            assert!(cx.debug_bounds("install-claude-code").is_some());
+        }
+
+        /// Where it can't sign in to an agent it says so, and nothing of Gentle
+        /// Shell's sign-in, which is no use to it.
+        #[gpui_kit::test]
+        fn an_agent_that_cant_be_signed_in_to_there_says_so(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            use pi_rpc::remote::relay::Agent;
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, _dir, fingerprint) = studio(cx, "no-agent", hello);
+            let tab = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            for expected in [
+                "The server on studio is too old to sign in from here. Update it and try again.",
+                "studio isn't connected. Connect to it and try again.",
+            ] {
+                tab.update(&mut cx, |_, cx| {
+                    cx.emit(SessionEvent::SignIn(Agent::Claude))
+                });
+                cx.run_until_parked();
+                sign_in(&workspace, &mut cx).read_with(&cx, |view, _| {
+                    assert_eq!(view.machine_refusal(), Some(expected));
+                });
+                assert!(cx.debug_bounds("providers-machine-terminal").is_none());
+                cx.update(|window, cx| {
+                    workspace.update(cx, |ws, cx| ws.close_overlay(window, cx));
+                    remote::remove_machine(&fingerprint, cx);
+                });
             }
         }
 
@@ -2635,6 +3166,7 @@ mod tests {
                         session: None,
                         title: None,
                         served: None,
+                        agent: None,
                     };
                     let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
                     // Set as its start would, before showing it starts it.
@@ -2705,6 +3237,7 @@ mod tests {
                         session: None,
                         title: None,
                         served: None,
+                        agent: None,
                     };
                     let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
                     ws.push_pane_tab(pane, window, cx);

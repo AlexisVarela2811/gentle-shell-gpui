@@ -103,6 +103,16 @@ impl Stage {
     }
 }
 
+/// What `gentle-browser` answers where no page can run inside the app
+/// ([`external::window_on_wayland`]).
+const CANT_RUN_PAGES: &str = "the in-app browser can't run here: it needs X11 and the app's \
+     window is on Wayland, so gentle-browser can't open or drive pages";
+
+/// The same, for a page that went to the user's browser instead.
+const OPENED_OUTSIDE: &str = "the in-app browser can't run here: it needs X11 and the app's \
+     window is on Wayland. The page was sent to the user's own browser instead, where \
+     gentle-browser can't read or drive it; don't open it again";
+
 /// A URL without its scheme, for status lines.
 fn address(url: &str) -> String {
     url.trim_start_matches("http://")
@@ -135,7 +145,8 @@ impl Workspace {
     /// Show a page in its own card. `reveal` is false for pages an agent
     /// opened (a dev server's URL, `gentle-open`): those wait in the tray. A
     /// page that is already open (the design canvas too) reuses its card;
-    /// a web page reloads.
+    /// a web page reloads. Where no card can show a page
+    /// ([`external::window_on_wayland`]), `reveal` opens it outside the app.
     pub(super) fn open_web(
         &mut self,
         url: String,
@@ -156,6 +167,10 @@ impl Workspace {
             if reveal {
                 self.set_stage_shown(id, true, window, cx);
             }
+            return;
+        }
+        if reveal && external::window_on_wayland(cx) {
+            self.open_outside(url, false, cx);
             return;
         }
         let panel = cx.new(|cx| BrowserPanel::new(url, None, cx));
@@ -312,6 +327,18 @@ impl Workspace {
                                     }
                                 }
                                 this.set_stage_shown(existing, true, window, cx);
+                                // It opened outside: the blank card had the
+                                // keyboard and no other card takes it.
+                                if external::window_on_wayland(cx) {
+                                    this.focus_active(window, cx);
+                                }
+                            }
+                            // Only a blank card shows on Wayland: it gives
+                            // way to the browser its page opens in.
+                            _ if external::window_on_wayland(cx) => {
+                                this.remove_stage(id, window, cx);
+                                this.open_outside(url.clone(), false, cx);
+                                this.focus_active(window, cx);
                             }
                             _ => {
                                 panel.update(cx, |panel, cx| panel.navigate(url.clone(), None, cx))
@@ -434,6 +461,13 @@ impl Workspace {
             return;
         };
         let panel = self.stages[index].panel.clone();
+        // Its card can't show the page: it opens outside, and the card stays
+        // in the tray. A blank card has only its address field to show.
+        if shown && external::window_on_wayland(cx) && !panel.read(cx).url().is_empty() {
+            let url = panel.read(cx).url().to_string();
+            self.open_outside(url, false, cx);
+            return;
+        }
         if !shown && panel.read(cx).is_maximized() {
             self.focus_active(window, cx);
         }
@@ -547,9 +581,21 @@ impl Workspace {
 
     /// Answer a `gentle-browser` operation; the answer goes to `reply`, now
     /// or once the page did it.
+    #[cfg(test)]
     pub fn browser_request(
         &mut self,
         op: serde_json::Value,
+        reply: std::sync::mpsc::Sender<serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.browser_request_from(op, "default".into(), reply, window, cx);
+    }
+
+    pub fn browser_request_from(
+        &mut self,
+        op: serde_json::Value,
+        agent: String,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -592,6 +638,17 @@ impl Workspace {
             } => {
                 if let Some(answer) = url.as_deref().and_then(refused) {
                     let _ = reply.send(answer);
+                    return;
+                }
+                if external::window_on_wayland(cx) {
+                    let answer = match url.filter(|_| show) {
+                        Some(url) => {
+                            self.open_outside(url, false, cx);
+                            OPENED_OUTSIDE
+                        }
+                        None => CANT_RUN_PAGES,
+                    };
+                    let _ = reply.send(error("unsupported", answer));
                     return;
                 }
                 let profile = profile.as_deref().map(Profile::parse);
@@ -689,6 +746,9 @@ impl Workspace {
                         panel.update(cx, |panel, cx| panel.set_driven(false, cx));
                         let _ = reply.send(ok(json!({ "released": tab })));
                     }
+                    _ if external::window_on_wayland(cx) => {
+                        let _ = reply.send(error("unsupported", CANT_RUN_PAGES));
+                    }
                     op => {
                         if op.drives() {
                             panel.update(cx, |panel, cx| panel.set_driven(true, cx));
@@ -708,7 +768,8 @@ impl Workspace {
                         let weak = panel.downgrade();
                         cx.spawn_in(window, async move |_, cx| {
                             let answer =
-                                crate::features::browser::automation::run(op, surface, cx).await;
+                                crate::features::browser::automation::run(op, surface, agent, cx)
+                                    .await;
                             // The header follows where the agent took the page.
                             if let Some(url) = answer["ok"]["url"].as_str() {
                                 let url = url.to_string();
@@ -1734,6 +1795,10 @@ mod tests {
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
                     home: None,
+                    welcomed: Default::default(),
+                    default_model_read: None,
+                    checking_setup: false,
+                    rails_motion: Default::default(),
                     command_center: None,
                     overlay: None,
                     floating_terminal: None,
@@ -1790,6 +1855,7 @@ mod tests {
                     selected_machine: None,
                     tab_remote_roots: HashMap::new(),
                     remote_closed: Default::default(),
+                    resuming_there: Vec::new(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: Vec::new(),
@@ -3502,6 +3568,121 @@ mod tests {
                 click(&mut cx, "browser-dock-toggle");
             }
         }
+    }
+
+    /// A `gentle-browser` operation answered at once.
+    fn ask(
+        ws: &Entity<Workspace>,
+        op: serde_json::Value,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> serde_json::Value {
+        let (reply, answer) = std::sync::mpsc::channel();
+        ws.update_in(cx, |w, window, cx| w.browser_request(op, reply, window, cx));
+        cx.run_until_parked();
+        answer.try_recv().expect("an answer")
+    }
+
+    /// Issue #632: on native Wayland no card can show a page, so what the
+    /// user opens (a link, `/web`) goes to their browser and no card stays.
+    #[gpui::test]
+    fn on_wayland_a_page_the_user_opens_goes_to_their_browser(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web("https://example.com/docs".into(), None, true, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/docs"));
+        ws.read_with(&cx, |w, _| assert!(w.stages.is_empty()));
+    }
+
+    /// New page still asks for the address; the page opens outside and its
+    /// blank card goes.
+    #[gpui::test]
+    fn on_wayland_a_typed_address_opens_outside_and_closes_the_blank_card(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        open_blank(&mut cx);
+        ws.read_with(&cx, |w, _| assert!(w.stages[0].shown));
+        cx.simulate_input("localhost:5173/app");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("http://localhost:5173/app")
+        );
+        ws.read_with(&cx, |w, _| assert!(w.stages.is_empty()));
+    }
+
+    /// Typing the address of a page waiting in the tray opens it outside
+    /// too, and the app gets the keyboard the blank card had.
+    #[gpui::test]
+    fn on_wayland_a_typed_address_of_a_tray_page_gives_the_keyboard_back(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        cx.update(|window, cx| gentle_open(&ws, CANVAS, window, cx));
+        open_blank(&mut cx);
+        cx.simulate_input(CANVAS);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(CANVAS));
+        cx.update(|window, cx| {
+            let ws = ws.read(cx);
+            assert_eq!(ws.stages.len(), 1);
+            assert!(!ws.stages[0].shown);
+            assert!(ws.focus.is_focused(window));
+        });
+    }
+
+    /// `gentle-browser open` leaves no card, and says the page is where the
+    /// agent can't drive it; one asked for out of sight opens nowhere.
+    #[gpui::test]
+    fn on_wayland_an_agents_open_goes_outside_and_says_so(cx: &mut TestAppContext) {
+        use serde_json::json;
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        let url = "https://example.com/";
+        let hidden = ask(
+            &ws,
+            json!({"op": "open", "url": url, "show": false}),
+            &mut cx,
+        );
+        assert_eq!(hidden["error"]["kind"], "unsupported");
+        assert_eq!(hidden["error"]["message"], super::CANT_RUN_PAGES);
+        assert_eq!(cx.opened_url(), None);
+        let shown = ask(
+            &ws,
+            json!({"op": "open", "url": url, "name": "docs"}),
+            &mut cx,
+        );
+        assert_eq!(shown["error"]["kind"], "unsupported");
+        assert_eq!(shown["error"]["message"], super::OPENED_OUTSIDE);
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
+        ws.read_with(&cx, |w, _| assert!(w.stages.is_empty()));
+    }
+
+    /// A page an agent left in the tray waits there as anywhere; showing it
+    /// opens the browser, never its card, and no agent can drive it.
+    #[gpui::test]
+    fn on_wayland_a_page_in_the_tray_opens_outside_when_shown(cx: &mut TestAppContext) {
+        use serde_json::json;
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        let url = "http://localhost:3000/";
+        cx.update(|window, cx| gentle_open(&ws, url, window, cx));
+        for op in ["snapshot", "pick"] {
+            let answer = ask(&ws, json!({"op": op, "tab": "1"}), &mut cx);
+            assert_eq!(answer["error"]["kind"], "unsupported", "{op}");
+        }
+        assert_eq!(cx.opened_url(), None);
+        click(&mut cx, "pages-tray");
+        click(&mut cx, "page-row-1");
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 1);
+            assert!(!w.stages[0].shown);
+            assert!(!w.stages[0].panel.read(cx).is_driven());
+        });
     }
 
     fn canvas_opened(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {

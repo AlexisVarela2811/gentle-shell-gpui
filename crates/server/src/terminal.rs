@@ -4,12 +4,12 @@
 //! terminal waits, at most [`GRACE`], for what runs in it to exit.
 
 use std::collections::VecDeque;
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
-use std::os::unix::{ffi::OsStrExt as _, process::CommandExt as _};
-use std::path::{Path, PathBuf};
+use std::os::unix::process::CommandExt as _;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -592,37 +592,11 @@ fn resize(master: &File, rows: u16, cols: u16) -> io::Result<()> {
 }
 
 fn shell() -> PathBuf {
-    if let Some(shell) = std::env::var_os("SHELL")
+    std::env::var_os("SHELL")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-    {
-        return shell;
-    }
-    // SAFETY: the reentrant lookup writes into this buffer; pw_shell, on a
-    // successful lookup, is a NUL-terminated pointer valid within the buffer.
-    unsafe {
-        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut buf = [0u8; 16 * 1024];
-        let mut found = std::ptr::null_mut();
-        if libc::getpwuid_r(
-            libc::geteuid(),
-            entry.as_mut_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            &mut found,
-        ) == 0
-            && !found.is_null()
-            && !(*found).pw_shell.is_null()
-        {
-            let path = Path::new(OsStr::from_bytes(
-                CStr::from_ptr((*found).pw_shell).to_bytes(),
-            ));
-            if path.is_absolute() {
-                return path.to_owned();
-            }
-        }
-    }
-    PathBuf::from("/bin/sh")
+        .or_else(pi_rpc::account_shell)
+        .unwrap_or_else(|| "/bin/sh".into())
 }
 
 #[cfg(test)]

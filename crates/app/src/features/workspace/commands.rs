@@ -146,7 +146,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Reply {
-        if matches!(command, Command::OpenTab { .. }) && self.floating_terminal_visible() {
+        let covers = matches!(command, Command::OpenTab { .. }) && !self.stays_home(&command);
+        if covers && self.floating_terminal_visible() {
             // Uncover the destination before it takes focus. Keep the entire
             // float until the save succeeds so an error can return to it.
             let float = self.floating_terminal.take().unwrap();
@@ -163,14 +164,34 @@ impl Workspace {
         self.apply_workspace_command(command, window, cx)
     }
 
+    /// Whether `command` leaves the Command center on screen: an agent opens
+    /// a session, which shows there.
+    fn stays_home(&self, command: &Command) -> bool {
+        let session = matches!(
+            command,
+            Command::OpenTab {
+                kind: protocol::TabKind::Agent,
+                by_agent: true,
+                ..
+            }
+        );
+        session && self.home.is_some()
+    }
+
     fn apply_workspace_command(
         &mut self,
         command: Command,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Reply {
+        let stays = self.stays_home(&command);
         let message = match command {
-            Command::OpenTab { kind, root } => {
+            Command::OpenTab { root, .. } if stays => {
+                let space = self.workspace_at(command_root(root)?, cx);
+                self.open_session_behind(space, None, window, cx);
+                format!("Opened tab in '{}'", self.spaces[space].name)
+            }
+            Command::OpenTab { kind, root, .. } => {
                 let root = command_root(root)?;
                 if self.overlay.is_some() {
                     self.on_close_overlay(&CloseOverlay, window, cx);
@@ -301,10 +322,11 @@ fn command_root(root: PathBuf) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, Create, CreateOutcome, Output, PaneKind, PaneTree, Rename, RenameOutcome,
-        SessionView, Space, protocol, workspaces,
+        Category, Command, Create, CreateOutcome, Output, Overlay, PaneKind, PaneTree, Rename,
+        RenameOutcome, SessionView, Space, Workspace, protocol, workspaces,
     };
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use crate::features::workspace::menu::WorkspaceMenuSource;
+    use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
     use pi_rpc::workspace_ipc::SelectedWorkspace;
     use std::path::Path;
 
@@ -786,6 +808,7 @@ mod tests {
             let request = |root| Command::OpenTab {
                 kind: protocol::TabKind::Terminal,
                 root,
+                by_agent: false,
             };
             let root = std::env::current_dir().unwrap();
             let missing = root.join("missing");
@@ -899,6 +922,7 @@ mod tests {
                     Command::OpenTab {
                         root: folder.clone(),
                         kind,
+                        by_agent: false,
                     },
                     window,
                     cx,
@@ -915,6 +939,199 @@ mod tests {
                 assert_eq!(ws.panes[&ws.focused_pane().unwrap()].item.kind, expected);
                 assert_eq!(&ws.active_cwd(cx), folder);
                 assert!(ws.overlay.is_none());
+            }
+        });
+    }
+
+    /// The switcher's rows of B and C, and their pencils.
+    const B: (&str, &str) = ("palette-row-1", "palette-rename-1");
+    const C: (&str, &str) = ("palette-row-2", "palette-rename-2");
+
+    /// Workspaces A (shown), B, C and D with the switcher open and the rename
+    /// field of `row` in it. `behind` runs with the field open or, when
+    /// `early`, before its pencil is clicked.
+    fn switcher_renaming(
+        cx: &mut TestAppContext,
+        row: (&'static str, &'static str),
+        early: bool,
+        behind: Command,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let spaces = ["A", "B", "C", "D"]
+            .map(|name| Space::new(name.into(), std::env::temp_dir()))
+            .into();
+        let (ws, mut cx) = super::super::render::tests::drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|window, cx| {
+            window.activate_window();
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        draw(&mut cx);
+        let mut behind = Some(behind);
+        let mut run = |cx: &mut VisualTestContext| {
+            let command = behind.take().unwrap();
+            cx.update(|window, cx| {
+                ws.update(cx, |ws, cx| ws.workspace_command(command, window, cx))
+            })
+            .unwrap();
+            draw(cx);
+        };
+        if early {
+            run(&mut cx);
+        }
+        // The pencil shows while the pointer is over its row.
+        let (row, pencil) = row;
+        let at = cx.debug_bounds(row).expect("the row").center();
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        draw(&mut cx);
+        let pencil = cx.debug_bounds(pencil).expect("the row's pencil").center();
+        cx.simulate_click(pencil, Modifiers::none());
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("palette-rename-enter").is_some(),
+            "the field is open"
+        );
+        if !early {
+            run(&mut cx);
+        }
+        (ws, cx)
+    }
+
+    /// The workspaces' names after typing `typed` in [`switcher_renaming`]'s
+    /// field and Enter.
+    fn names_after_switcher_rename(
+        cx: &mut TestAppContext,
+        row: (&'static str, &'static str),
+        typed: &str,
+        early: bool,
+        behind: Command,
+    ) -> Vec<String> {
+        let (ws, mut cx) = switcher_renaming(cx, row, early, behind);
+        if !typed.is_empty() {
+            cx.simulate_input(typed);
+        }
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            ws.spaces.iter().map(|space| space.name.clone()).collect()
+        })
+    }
+
+    fn remove(name: &str) -> Command {
+        Command::Remove {
+            name: name.into(),
+            force: true,
+        }
+    }
+
+    /// Issue #1235: `gsd workspace remove` behind the open switcher shifts
+    /// the workspaces after it; a rename there still names the row's own.
+    #[gpui::test]
+    fn a_switcher_rename_names_its_own_workspace_after_a_removal(cx: &mut TestAppContext) {
+        for early in [false, true] {
+            assert_eq!(
+                names_after_switcher_rename(cx, C, "New", early, remove("B")),
+                ["A", "New", "D"],
+                "removed before the pencil: {early}"
+            );
+        }
+    }
+
+    /// Issue #1235: a rename of a workspace that is gone names no other.
+    #[gpui::test]
+    fn a_switcher_rename_of_a_removed_workspace_names_no_other(cx: &mut TestAppContext) {
+        for early in [false, true] {
+            assert_eq!(
+                names_after_switcher_rename(cx, B, "New", early, remove("B")),
+                ["A", "C", "D"],
+                "removed before the pencil: {early}"
+            );
+        }
+    }
+
+    /// Issue #1235: Enter in a field nobody typed in keeps the name
+    /// `gsd workspace rename` gave the workspace meanwhile.
+    #[gpui::test]
+    fn an_untouched_switcher_rename_keeps_an_outside_name(cx: &mut TestAppContext) {
+        for early in [false, true] {
+            let rename = Command::Rename {
+                name: "C".into(),
+                new_name: "Outside".into(),
+            };
+            assert_eq!(
+                names_after_switcher_rename(cx, C, "", early, rename),
+                ["A", "B", "Outside", "D"],
+                "renamed before the pencil: {early}"
+            );
+        }
+    }
+
+    /// Issue #1235: however the switcher's field closes without a rename, the
+    /// switcher lists the name given outside meanwhile, and saves nothing.
+    #[gpui::test]
+    fn a_switcher_rename_that_changes_nothing_lists_the_outside_name(cx: &mut TestAppContext) {
+        for close in ["enter", "escape", "another category"] {
+            let rename = Command::Rename {
+                name: "C".into(),
+                new_name: "Outside".into(),
+            };
+            let (ws, mut cx) = switcher_renaming(cx, C, false, rename);
+            let switcher = ws.update(&mut cx, |ws, _| {
+                // The rename outside scheduled its own save.
+                ws.save_task = None;
+                let Some((Overlay::Palette(view), _)) = &ws.overlay else {
+                    panic!("the switcher is open");
+                };
+                view.clone()
+            });
+            if close == "another category" {
+                switcher.update_in(&mut cx, |view, window, cx| {
+                    view.set_category(Category::Workspaces, window, cx)
+                });
+            } else {
+                cx.simulate_keystrokes(close);
+            }
+            cx.run_until_parked();
+            assert_eq!(
+                switcher.read_with(&cx, |view, _| view.listed_workspaces()),
+                ["A", "B", "Outside", "D"],
+                "closed by {close}"
+            );
+            ws.read_with(&cx, |ws, _| {
+                assert!(ws.overlay.is_some(), "{close} closed the switcher");
+                assert!(ws.save_task.is_none(), "{close} saved");
+            });
+        }
+    }
+
+    /// Issue #1235: the sidebar's field, left as it opened, keeps the name
+    /// `gsd workspace rename` gave meanwhile; one typed in still renames.
+    #[gpui::test]
+    fn an_untouched_sidebar_rename_keeps_an_outside_name(cx: &mut TestAppContext) {
+        let spaces = ["A", "B"]
+            .map(|name| Space::new(name.into(), std::env::temp_dir()))
+            .into();
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, |ws, window, cx| {
+            for (typed, name, kept) in [(None, "B", "Outside"), (Some("Typed"), "Outside", "Typed")]
+            {
+                ws.start_workspace_rename(1, WorkspaceMenuSource::SidebarRow, window, cx);
+                let command = Command::Rename {
+                    name: name.into(),
+                    new_name: format!("Outside{}", if typed.is_some() { " 2" } else { "" }),
+                };
+                ws.workspace_command(command, window, cx).unwrap();
+                if let Some(typed) = typed {
+                    let input = ws.workspace_rename.as_ref().unwrap().input.clone();
+                    input.update(cx, |input, cx| input.set_value(typed, window, cx));
+                }
+                ws.finish_workspace_rename(true, window, cx);
+                assert_eq!(ws.spaces[1].name, kept);
             }
         });
     }

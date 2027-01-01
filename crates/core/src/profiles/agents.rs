@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
-use super::routing::{PROVIDER_REVIEW_ROLES, RouteEntry, Routing, is_review_role, normalize_entry};
+use super::routing::{
+    PROVIDER_REVIEW_ROLES, RouteEntry, Routing, is_review_role, is_safe_agent_name, normalize_entry,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentSource {
@@ -88,14 +90,16 @@ pub fn assignment_names(agents: &[AgentEntry]) -> Vec<String> {
     assignment_names_of(agents.iter().map(|agent| agent.name.as_str()))
 }
 
-/// `modelAssignmentNames` over agent names already in discovery order.
+/// `modelAssignmentNames` over agent names already in discovery order, minus
+/// the ones no profile can hold: a store drops their route on the next read,
+/// and Gentle Shell refuses a whole `profiles` write that carries one.
 pub fn assignment_names_of<'a>(agents: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut names: Vec<String> = PROVIDER_REVIEW_ROLES
         .iter()
         .map(|s| s.to_string())
         .collect();
     for agent in agents {
-        if !names.iter().any(|name| name == agent) {
+        if is_safe_agent_name(agent) && !names.iter().any(|name| name == agent) {
             names.push(agent.to_string());
         }
     }

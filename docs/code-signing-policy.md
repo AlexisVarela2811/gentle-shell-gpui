@@ -13,6 +13,8 @@ Only the Windows `x86_64` files that this project builds from this repository on
 - `gentle-shell-server.exe`, the server its agents run in
 - `gentle-shell-gpui-<version>-windows-x86_64-setup.exe`, the installer
 
+The app also ships `conpty.dll` and `OpenConsole.exe`, Microsoft's redistributable pseudoconsole, exactly as Microsoft signed them.
+
 Third-party binaries are never signed as Gentle Shell, and neither are files you build yourself.
 
 The certificate is issued to SignPath Foundation, so Windows will show **SignPath Foundation** as the publisher.

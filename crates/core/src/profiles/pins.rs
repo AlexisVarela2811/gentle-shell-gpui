@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use super::pretty;
-use super::store::{ProfilesFile, is_valid_profile_name};
+use super::store::{Drops, ProfilesFile, is_valid_profile_name};
 
 const PIN_KIND: &str = "gentle-pi.agent_model_profile_pin";
 
@@ -72,6 +72,42 @@ pub fn evaluate_pin(status: Option<&PinStatus>, file: &ProfilesFile) -> PinEval 
     eval
 }
 
+/// The profile of a session that chose none itself, and the layer that says so
+/// (`local`, `repo` or `global`): the pins, then the store's active one
+/// (`resolveInheritedProfile`). Where Gentle Shell goes on to the next layer
+/// when a file is damaged, this is an error that says which.
+pub fn inherited_profile(
+    pin: Option<&PinStatus>,
+    file: &ProfilesFile,
+    drops: &Drops,
+) -> Result<Option<(&'static str, String)>, String> {
+    let eval = evaluate_pin(pin, file);
+    let winner = eval.winner.map(|(layer, profile, _)| (layer, profile));
+    let decided = |layer: &str| winner.as_ref().is_some_and(|(won, _)| *won == layer);
+    // Below the clone's pin nothing else is looked at.
+    if let Some((_, path)) = eval.invalid.first().filter(|_| !decided("local")) {
+        return Err(format!(
+            "{} can't be read: it is damaged, or of a newer version",
+            path.display()
+        ));
+    }
+    let dropped = |name: &String| drops.profiles.contains(name);
+    let mut stale = eval.stale.iter().filter(|_| !decided("local"));
+    if let Some((_, name, path)) = stale.find(|(_, name, _)| dropped(name)) {
+        return Err(format!(
+            "{} names {name:?}, which can't be read",
+            path.display()
+        ));
+    }
+    if winner.is_some() {
+        return Ok(winner);
+    }
+    if let Some(name) = &drops.active {
+        return Err(format!("the active one is {name:?}, which isn't there"));
+    }
+    Ok(file.active.clone().map(|name| ("global", name)))
+}
+
 /// What the screen must not hide about the repository pins
 /// (`routingScreenNotices`, `profilePinScopeNote`).
 pub fn pin_notes(pin: Option<&PinStatus>, file: &ProfilesFile) -> Vec<String> {
@@ -96,4 +132,60 @@ pub fn pin_notes(pin: Option<&PinStatus>, file: &ProfilesFile) -> Vec<String> {
         ));
     }
     notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profiles::parse_profiles;
+
+    #[test]
+    fn a_session_without_its_own_profile_takes_the_closest() {
+        let store = |active: &str| {
+            let text = json!({"kind": "gentle-pi.agent_model_profiles", "version": 1,
+                "active": active, "profiles": {"mine": {}, "team": {}, "global": {}}});
+            parse_profiles(&text.to_string()).unwrap()
+        };
+        let named = |name: &str| PinRead::Valid(name.into());
+        let is = |local: PinRead, repo: PinRead, active: &str| {
+            let (file, drops) = store(active);
+            let (local_path, repo_path) = ("clone.json".into(), "repo.json".into());
+            let status = PinStatus {
+                local_path,
+                repo_path,
+                local,
+                repo,
+            };
+            let found = inherited_profile(Some(&status), &file, &drops);
+            found.map(|found| found.map(|(layer, name)| format!("{layer} {name}")))
+        };
+        let ok = |found: &str| Ok(Some(found.to_string()));
+        use PinRead::{Invalid, Missing};
+        assert_eq!(is(named("mine"), named("team"), "global"), ok("local mine"));
+        assert_eq!(is(named("mine"), Invalid, "gone"), ok("local mine"));
+        assert_eq!(is(Missing, named("team"), "gone"), ok("repo team"));
+        assert_eq!(is(named("gone"), named("team"), "global"), ok("repo team"));
+        assert_eq!(is(Missing, named("gone"), "global"), ok("global global"));
+        let error = is(Invalid, named("team"), "global").unwrap_err();
+        assert!(error.starts_with("clone.json can't be read"), "{error}");
+        let error = is(named("gone"), Invalid, "global").unwrap_err();
+        assert!(error.starts_with("repo.json can't be read"), "{error}");
+        let error = is(Missing, Missing, "gone").unwrap_err();
+        assert!(error.contains("\"gone\""), "{error}");
+        // One that is there and can't be read isn't one that is missing.
+        let (file, mut drops) = store("global");
+        drops.profiles.push("broken".into());
+        let mut status = PinStatus {
+            local_path: "clone.json".into(),
+            repo_path: "repo.json".into(),
+            local: named("broken"),
+            repo: named("team"),
+        };
+        let error = inherited_profile(Some(&status), &file, &drops).unwrap_err();
+        assert!(error.contains("clone.json") && error.contains("\"broken\""));
+        (status.local, status.repo) = (named("mine"), named("broken"));
+        assert!(inherited_profile(Some(&status), &file, &drops).is_ok());
+        let empty = inherited_profile(None, &ProfilesFile::default(), &Drops::default());
+        assert_eq!(empty, Ok(None));
+    }
 }

@@ -5,16 +5,17 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use gentle_core::cursor::Action;
 use gentle_core::screen::elements::{Listed, Numbering, is_bare, list, list_all, outline, shows};
 use gentle_core::screen::{
     Mode, Op, Step, Still, Until, Wait, Window, app_pid, error, handed_off, matches, may_drive, ok,
-    on_top, parse_args, parse_keys, pick, picture_size, run_steps,
+    on_top, other_launch, parse_args, parse_keys, pick, picture_size, run_steps,
 };
 use image::RgbImage;
 use serde_json::{Value, json};
 
 use super::elements::{self, Place};
-use super::{NO_ELEMENTS, native, numbers};
+use super::{NO_ELEMENTS, native, numbers, waiting};
 
 /// `gentle-shell-gpui --screen <args>`: the exit code (1 for an error, 2
 /// for bad arguments, 124 for a timeout).
@@ -145,7 +146,7 @@ fn describe(w: &Window, launched: &Launched) -> Value {
 fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     let id = op.input_window().unwrap_or_default();
     let screenshot = op.wants_screenshot();
-    let answer = json!({ "done": true, "mode": input(launched, op)? });
+    let answer = json!({ "done": true, "mode": input(launched, op, &mut None)? });
     if !screenshot {
         return Ok(ok(answer));
     }
@@ -313,9 +314,10 @@ fn with_picture(mut answer: Value, id: u64) -> Value {
 fn plan(launched: &Launched, window: u64, steps: &[Value]) -> Result<Value, Value> {
     drivable(launched, window)?;
     let mut seen: Vec<u64> = windows()?.iter().map(|w| w.id).collect();
+    let mut last_target = None;
     let ran = run_steps(window, steps, |step| match step {
         Step::Input(op) => {
-            let mode = input(launched, op)?;
+            let mode = input(launched, op, &mut last_target)?;
             // Between separate commands the next process's start gives the
             // app this time.
             std::thread::sleep(SETTLE);
@@ -414,7 +416,11 @@ fn drivable(launched: &Launched, id: u64) -> Result<Window, Value> {
 /// Click, type, key or scroll in a window of an app `launch` started: in
 /// the background when the OS can (macOS), else through the front. Answers
 /// which.
-fn input(launched: &Launched, op: Op) -> Result<Mode, Value> {
+fn input(
+    launched: &Launched,
+    op: Op,
+    last_target: &mut Option<(u64, (f64, f64))>,
+) -> Result<Mode, Value> {
     let w = &drivable(launched, op.input_window().unwrap_or_default())?;
     native::input_ready().map_err(|e| error("permission", e))?;
     let on = op.element().map(|n| place(w, n)).transpose()?;
@@ -440,24 +446,54 @@ fn input(launched: &Launched, op: Op) -> Result<Mode, Value> {
         },
     };
     let on = on.as_ref();
-    let mode = if !op.foreground_only() && background(w, &op, on).map_err(|e| error("failed", e))? {
-        Mode::Background
-    } else {
-        // The window as it is once in front: bringing it there can move it.
-        let point = op.point(w.width, w.height);
-        let w = &native::focus(w, point).map_err(|e| error("failed", e))?;
-        // The element is this window's: a click on another one there isn't it.
-        if let (Some(_), Some(point)) = (on, point)
-            && !on_top(&windows()?, w.id, point)
-        {
-            return Err(error(
-                "failed",
-                "another window of the app covers the element; nothing was sent",
-            ));
-        }
-        foreground(w, op).map_err(|e| error("failed", e))?;
-        Mode::Foreground
+    let point = op.point(w.width, w.height);
+    let action = match op {
+        Op::Click { .. } => Action::Click,
+        Op::Scroll { .. } => Action::Scroll,
+        _ => Action::Typing,
     };
+    // A key (e.g. Tab) can change focus; scrolling can move the field.
+    let retain_target = matches!(op, Op::Click { .. } | Op::Type { .. });
+    // Only reuse a known keyboard target within this plan and window.
+    let target = point
+        .or_else(|| on.map(Place::point))
+        .or_else(|| last_target.filter(|(id, _)| *id == w.id).map(|(_, p)| p));
+    let focused;
+    let (mode, window) =
+        if !op.foreground_only() && background(w, &op, on).map_err(|e| error("failed", e))? {
+            (Mode::Background, w)
+        } else {
+            // The window as it is once in front: bringing it there can move it.
+            focused = native::focus(w, point).map_err(|e| error("failed", e))?;
+            let w = &focused;
+            // The element is this window's: a click on another one there isn't it.
+            if let (Some(_), Some(point)) = (on, point)
+                && !on_top(&windows()?, w.id, point)
+            {
+                return Err(error(
+                    "failed",
+                    "another window of the app covers the element; nothing was sent",
+                ));
+            }
+            foreground(w, op).map_err(|e| error("failed", e))?;
+            (Mode::Foreground, w)
+        };
+    *last_target = target
+        .filter(|_| retain_target)
+        .map(|point| (window.id, point));
+    if let Some((x, y)) = target {
+        // Background input can succeed through a covering window. Check both
+        // other apps and siblings, using the existing layer-zero window list.
+        let visible = !matches!(mode, Mode::Background)
+            || windows().is_ok_and(|list| {
+                gentle_core::screen::in_front(&list, window.id, (x, y)).is_some_and(|current| {
+                    current.pid == window.pid && (current.x, current.y) == (window.x, window.y)
+                }) && on_top(&list, window.id, (x, y))
+            });
+        if visible && inside(window, x, y).is_ok() {
+            crate::platform::instance::cursor(window.x + x, window.y + y, action);
+        }
+    }
     Ok(mode)
 }
 
@@ -549,6 +585,18 @@ fn launch(
     app: Option<&str>,
     wait: f64,
 ) -> Result<Value, Value> {
+    let dir = numbers::dir();
+    let mut others = Vec::new();
+    let note = |others: &mut Vec<u32>| {
+        if let Some(dir) = &dir {
+            waiting::note(dir, others);
+        }
+    };
+    // First: the window of one that no longer waits is in `before`.
+    note(&mut others);
+    if let Some(dir) = &dir {
+        waiting::forget(dir);
+    }
     let before: Vec<u64> = windows().unwrap_or_default().iter().map(|w| w.id).collect();
     let running = app.map(|_| running()).unwrap_or_default();
     let mut theirs = false;
@@ -562,9 +610,14 @@ fn launch(
         process.current_dir(cwd);
     }
     detach(&mut process);
-    let child = process
+    let mut child = process
         .spawn()
         .map_err(|e| error("failed", format!("couldn't start {}: {e}", command[0])))?;
+    // Before it is on the list, where another launch would take it for an
+    // app launched earlier.
+    let mut waiting = dir
+        .as_deref()
+        .and_then(|dir| waiting::Waiting::start(dir, child.id()).ok());
     let pid = child.id();
     launched.pids.push(pid);
     launched.save();
@@ -573,6 +626,10 @@ fn launch(
         // Checked every 50 ms: a new window shows up within a frame or two
         // of the check that first can see it.
         std::thread::sleep(Duration::from_millis(50));
+        // Later launches aren't on this one's list, but can match `app`.
+        if app.is_some() {
+            note(&mut others);
+        }
         let Ok(list) = native::windows() else {
             continue;
         };
@@ -580,11 +637,26 @@ fn launch(
         // of it, or (when the command hands off, `open -a`) from `app`.
         let mut new = list.into_iter().filter(|w| !before.contains(&w.id));
         let found = new.find(|w| {
+            // Another launch's app opened it: this one's only when its
+            // command ended, handing off to that app, and the other launch
+            // has its own.
+            if let Some(other) = other_launch(w.pid, pid, &others, native::parent)
+                && !(matches(w, app, None)
+                    && matches!(child.try_wait(), Ok(Some(_)))
+                    && dir
+                        .as_deref()
+                        .is_some_and(|dir| waiting::leaves(dir, other, w.id)))
+            {
+                return false;
+            }
             let ours = launched.allows(w.pid) || handed_off(w, app, &running);
             theirs |= !ours && app.is_some() && matches(w, app, None);
             ours
         });
         if let Some(w) = found {
+            if let Some(waiting) = &mut waiting {
+                let _ = waiting.answer(w.id);
+            }
             // Even a child of the process started, which may end before it.
             if !launched.pids.contains(&w.pid) {
                 launched.pids.push(w.pid);

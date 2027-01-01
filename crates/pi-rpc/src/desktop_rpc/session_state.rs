@@ -258,6 +258,8 @@ pub struct SessionTodo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SessionTodoItem {
+    /// 0 in a list that Claude or Antigravity left before the app 0.2.1.
+    #[serde(default)]
     pub id: u64,
     pub title: String,
     pub state: String,

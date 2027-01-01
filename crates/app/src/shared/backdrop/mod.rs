@@ -18,6 +18,7 @@ pub mod model;
 pub mod preview;
 mod runner;
 mod scene;
+mod still;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,6 +32,7 @@ use gpui_kit::*;
 use crate::platform::power::{self, Power};
 use crate::platform::underlay::Underlay;
 use crate::platform::video::{PlayOptions, VideoError, VideoFrame, VideoPlayer};
+use crate::shared::rose::Rose;
 use crate::shared::themes::Themes;
 use crate::shared::ui;
 pub use model::{Backdrop, SHARE_EXTENSION};
@@ -220,20 +222,142 @@ struct Slot {
     layers: Option<Arc<RenderImage>>,
     blurred: Option<Blurred>,
     video: Option<Playing>,
+    held: Option<Held>,
+    /// A held frame is being drawn: one at a time, however many come (a
+    /// window being resized gets one per size).
+    drawing: bool,
 }
 
 impl Slot {
-    /// Free the stage's picture when the backdrop leaves the window: each
-    /// is as large as the window.
+    /// Free the pictures as large as the window when the backdrop leaves it.
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.on_release_in(window, |slot, window, _| {
-            if let Some(image) = slot.layers.take() {
+            let held = slot.held.take().and_then(|held| held.image());
+            for image in slot.layers.take().into_iter().chain(held) {
                 let _ = window.drop_image(image);
             }
         })
         .detach();
         Self::default()
     }
+}
+
+/// The frame a scene holds still on, with what the window paints around it.
+struct Held {
+    frame: Arc<scene::Frame>,
+    around: Around,
+    /// Both in one picture, once drawn; the inner `None`: they can't be.
+    drawn: Option<Option<Arc<Drawn>>>,
+}
+
+impl Held {
+    fn image(self) -> Option<Arc<RenderImage>> {
+        Some(self.drawn??.picture.clone())
+    }
+}
+
+/// A held frame's picture, and the commands that go over it.
+struct Drawn {
+    picture: Arc<RenderImage>,
+    rest: Vec<f64>,
+}
+
+/// What the window paints right under and over a scene's frame, and the
+/// pixels a logical one spans.
+#[derive(Clone, PartialEq)]
+struct Around {
+    /// Empty when something else is between the sky and the scene.
+    sky: Vec<u32>,
+    bg: u32,
+    fade: f32,
+    veil: f32,
+    scale: f32,
+}
+
+impl Around {
+    /// The fade and the veil over a scene in a window of `size`, as commands.
+    fn over(&self, size: (f32, f32)) -> Vec<f64> {
+        let mut commands = Vec::new();
+        if self.fade > 0. {
+            let (w, h) = (f64::from(size.0), f64::from(size.1));
+            let (bg, fade) = (f64::from(self.bg), f64::from(self.fade));
+            commands.extend([1., 0., 0., w, h, 0., bg, fade, 0., 0.]);
+        }
+        if self.veil > 0. {
+            commands.extend(veil_commands(self.bg, self.veil, size));
+        }
+        commands
+    }
+
+    /// `frame` with these around it, in one picture.
+    fn draw(&self, frame: &scene::Frame) -> Option<Drawn> {
+        let mut commands = sky_commands(&self.sky, frame.size);
+        commands.extend_from_slice(&frame.commands);
+        commands.extend(self.over(frame.size));
+        let still = still::draw(&commands, &frame.points, frame.size, self.scale)?;
+        Some(Drawn {
+            picture: Arc::new(still.picture),
+            rest: still.rest,
+        })
+    }
+}
+
+/// The picture of `frame`, which a scene holds still on (`None`: it moves,
+/// or there is none), once it is ready; until then the window paints the
+/// frame itself. It is drawn when the window paints the same frame a second
+/// time, on a background thread, and waits for a redraw to be shown: a
+/// window at rest isn't redrawn for it. A picture no longer shown leaves
+/// GPUI's atlas.
+fn held_still(
+    frame: Option<&Arc<scene::Frame>>,
+    around: &Around,
+    slot: &Entity<Slot>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Arc<Drawn>> {
+    let (drawn, stale) = slot.update(cx, |slot, cx| {
+        if let (Some(held), Some(frame)) = (&slot.held, frame)
+            && Arc::ptr_eq(&held.frame, frame)
+            && held.around == *around
+        {
+            if let Some(drawn) = &held.drawn {
+                return (drawn.clone(), None);
+            }
+            if !slot.drawing {
+                slot.drawing = true;
+                let (frame, around) = (frame.clone(), around.clone());
+                let drawing = cx.background_executor().spawn(async move {
+                    let drawn = around.draw(&frame).map(Arc::new);
+                    (frame, around, drawn)
+                });
+                cx.spawn(async move |slot, cx| {
+                    let (frame, around, drawn) = drawing.await;
+                    let _ = slot.update(cx, |slot, _| {
+                        slot.drawing = false;
+                        if let Some(held) = slot.held.as_mut()
+                            && Arc::ptr_eq(&held.frame, &frame)
+                            && held.around == around
+                        {
+                            held.drawn = Some(drawn);
+                        }
+                    });
+                })
+                .detach();
+            }
+            return (None, None);
+        }
+        let next = frame.map(|frame| Held {
+            frame: frame.clone(),
+            around: around.clone(),
+            drawn: None,
+        });
+        let stale = std::mem::replace(&mut slot.held, next);
+        (None, stale.and_then(Held::image))
+    });
+    if let Some(stale) = stale {
+        let _ = window.drop_image(stale);
+    }
+    drawn
 }
 
 /// The backdrop's video in this window, and the task that redraws the
@@ -762,6 +886,8 @@ const DRIFT_STEP: f32 = 1. / 30.;
 /// the picture or video drifts against the pointer, eased; the shell
 /// redraws only while it drifts.
 pub struct Shell {
+    /// Between the theme's background and the content.
+    rose: Entity<Rose>,
     content: AnyView,
     app: Box<dyn Fn(&App) -> AppState>,
     working: Box<dyn Fn(&App) -> bool>,
@@ -790,8 +916,10 @@ impl Shell {
         content: impl Into<AnyView>,
         app: impl Fn(&App) -> AppState + 'static,
         working: impl Fn(&App) -> bool + 'static,
+        cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            rose: cx.new(Rose::new),
             content: content.into(),
             app: Box::new(app),
             working: Box::new(working),
@@ -806,6 +934,11 @@ impl Shell {
             drift: (0., 0.),
             drift_at: Instant::now(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn rose(&self) -> &Entity<Rose> {
+        &self.rose
     }
 
     fn touched(&mut self, cx: &mut Context<Self>) {
@@ -900,29 +1033,44 @@ impl Render for Shell {
             }))
             .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| this.touched(cx)))
             .children(layer.map(|l| l.element))
-            .child(content(&self.content))
+            // Cached: a scene's frames don't paint a still rose again.
+            .child(
+                AnyView::from(self.rose.clone())
+                    .cached(StyleRefinement::default().absolute().inset_0()),
+            )
+            .child(content(&self.content, window, cx))
     }
 }
 
 /// The workspace inside the shell: cached, so a scene's frames don't render
 /// it again.
-#[cfg(not(windows))]
-fn content(content: &AnyView) -> AnyElement {
-    content
-        .clone()
-        .cached(StyleRefinement::default().size_full())
-        .into_any_element()
-}
-
+///
+/// Except while a screen reader is connected: GPUI builds the accessibility
+/// tree again each frame, and a cached view's reused frame adds none of its
+/// nodes or actions (`Window::reuse_prepaint` in GPUI). Notified while this
+/// frame is drawn, the workspace renders again in the next one, whenever
+/// that comes: it asks for no frame. It stays a cached view because one that
+/// renders again also renders those cached under it (the panes, the files
+/// sidebar), which would otherwise be left out as well.
+///
 /// On Windows the workspace renders with every frame. Windows asks the app
 /// which window control (minimize, maximize, close, title-bar drag) is under
 /// the pointer, and GPUI answers from the control areas painted in the last
 /// frame; a cached view's reused paint leaves those areas out
 /// (`Window::reuse_paint` in GPUI), so while a scene moves the title bar's
 /// buttons stop answering (#543). Cache it here too once GPUI replays them.
-#[cfg(windows)]
-fn content(content: &AnyView) -> AnyElement {
-    content.clone().into_any_element()
+fn content(content: &AnyView, window: &Window, cx: &mut App) -> AnyElement {
+    let accessible = window.is_a11y_active();
+    if accessible {
+        cx.notify(content.entity_id());
+    }
+    if cfg!(windows) && !accessible {
+        return content.clone().into_any_element();
+    }
+    content
+        .clone()
+        .cached(StyleRefinement::default().size_full())
+        .into_any_element()
 }
 
 /// The backdrop layer, and whether its scene or video moves.
@@ -1208,13 +1356,44 @@ fn layer(
         drift,
     };
 
-    let mut layer = div().absolute().inset_0();
     // What the GPU shows covers the sky, or lies under the window's contents.
-    if !sky.is_empty() && !gpu_shows {
+    let mut sky = if gpu_shows { Vec::new() } else { sky };
+    // Right under the scene, the sky is painted with it.
+    let under_scene = frame.is_some()
+        && poster.is_none()
+        && framed_image.is_none()
+        && !video_on
+        && stage.as_ref().is_none_or(|s| s.image.is_none());
+    let around = Around {
+        sky: if under_scene {
+            std::mem::take(&mut sky)
+        } else {
+            Vec::new()
+        },
+        bg,
+        fade,
+        veil,
+        scale: window.scale_factor(),
+    };
+    let still = held_still(
+        frame
+            .as_ref()
+            .filter(|frame| !moving && !frame.commands.is_empty()),
+        &around,
+        &slot,
+        window,
+        cx,
+    );
+
+    let mut layer = div().absolute().inset_0();
+    if !sky.is_empty() {
         layer = layer.child(
             canvas(
                 |_, _, _| {},
-                move |bounds, _, window, _| paint_sky(&sky, bounds, window),
+                move |bounds, _, window, _| {
+                    let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                    paint_frame(&sky_commands(&sky, size), &[], bounds, window);
+                },
             )
             .absolute()
             .inset_0(),
@@ -1282,8 +1461,8 @@ fn layer(
                     Some((image, index))
                 },
                 move |bounds, image, window, cx| {
+                    let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                     if let Some((image, index)) = image {
-                        let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                         let [x, y, w, h] = frame
                             .as_ref()
                             .filter(|f| f.size == size)
@@ -1303,21 +1482,31 @@ fn layer(
                             window.paint_quad(fill(bounds, color(f64::from(bg), f64::from(dim))));
                         }
                     }
+                    if let Some(frame) = frame.as_ref().filter(|f| f.size == size)
+                        && let Some(Drawn { picture, rest }) = still.as_deref()
+                        && window
+                            .paint_image(
+                                bounds,
+                                bounds,
+                                Corners::default(),
+                                picture.clone(),
+                                0,
+                                false,
+                            )
+                            .is_ok()
+                    {
+                        paint_frame(rest, &frame.points, bounds, window);
+                        return;
+                    }
                     // In layers ([`paint_frame`]): thousands of overlapping
                     // shapes share a few draw orders instead of each being
                     // placed in GPUI's bounds tree, by far the costliest
                     // part otherwise.
+                    paint_frame(&sky_commands(&around.sky, size), &[], bounds, window);
                     if let Some(frame) = &frame {
-                        paint_frame(&frame.commands, &frame.points, bounds, window, cx);
+                        paint_frame(&frame.commands, &frame.points, bounds, window);
                     }
-                    if fade > 0. {
-                        window.paint_layer(|window| {
-                            window.paint_quad(fill(bounds, color(f64::from(bg), f64::from(fade))))
-                        });
-                    }
-                    if veil > 0. {
-                        window.paint_layer(|window| paint_veil(bg, veil, bounds, window));
-                    }
+                    paint_frame(&around.over(size), &[], bounds, window);
                 },
             )
             .absolute()
@@ -1841,44 +2030,37 @@ fn veil_alpha(veil: f32, u: f32) -> f64 {
     f64::from(veil) * 0.85 * f64::from(rise.min(fall))
 }
 
-/// Calm the middle of the window, where the conversation is, toward the
-/// background, fading in from lively sides.
-fn paint_veil(bg: u32, veil: f32, bounds: Bounds<Pixels>, window: &mut Window) {
-    let w = bounds.size.width;
-    let alpha = |u: f32| veil_alpha(veil, u);
+/// Calm the middle of a window of `w` by `h`, where the conversation is,
+/// toward the background, fading in from lively sides: as a scene's commands
+/// (`kit.js`).
+fn veil_commands(bg: u32, veil: f32, (w, h): (f32, f32)) -> Vec<f64> {
+    let mut commands = Vec::new();
     // Translucent bands meet edge to edge on whole pixels: any overlap
     // would draw twice and show as a darker line.
-    let edge = |at: f32| (bounds.origin.x + w * at).round();
-    let paint = |from: f32, to: f32, window: &mut Window| {
+    let edge = |at: f32| f64::from((w * at).round());
+    let mut band = |from: f32, to: f32| {
         let (left, right) = (edge(from), edge(to));
         if right <= left {
             return;
         }
-        let band = Bounds::new(
-            point(left, bounds.origin.y),
-            size(right - left, bounds.size.height),
-        );
-        let (a, b) = (alpha(from), alpha(to));
-        let fill_with: Background = if a == b {
-            color(bg as f64, a).into()
+        let (width, height, bg) = (right - left, f64::from(h), f64::from(bg));
+        let (a, b) = (veil_alpha(veil, from), veil_alpha(veil, to));
+        commands.extend(if a == b {
+            [1., left, 0., width, height, 0., bg, a, 0., 0.]
         } else {
-            linear_gradient(
-                90.,
-                linear_color_stop(color(bg as f64, a), 0.),
-                linear_color_stop(color(bg as f64, b), 1.),
-            )
-        };
-        window.paint_quad(fill(band, fill_with));
+            [5., left, 0., width, height, 90., bg, bg, a, b]
+        });
     };
     const STEPS: usize = 16;
     for (start, end) in [(0.1, 0.36), (0.64, 0.9)] {
         for i in 0..STEPS {
             let from = start + (end - start) * i as f32 / STEPS as f32;
             let to = start + (end - start) * (i + 1) as f32 / STEPS as f32;
-            paint(from, to, window);
+            band(from, to);
         }
     }
-    paint(0.36, 0.64, window);
+    band(0.36, 0.64);
+    commands
 }
 
 fn color(hex: f64, alpha: f64) -> Hsla {
@@ -1886,27 +2068,24 @@ fn color(hex: f64, alpha: f64) -> Hsla {
     c.opacity(alpha.clamp(0., 1.) as f32)
 }
 
-/// The sky: a vertical gradient through its colors, one band per pair.
-fn paint_sky(colors: &[u32], bounds: Bounds<Pixels>, window: &mut Window) {
-    if colors.len() == 1 {
-        window.paint_quad(fill(bounds, color(colors[0] as f64, 1.)));
-        return;
+/// The sky over a window of `w` by `h`: a vertical gradient through its
+/// colors, one band per pair, as a scene's commands (`kit.js`).
+fn sky_commands(colors: &[u32], (w, h): (f32, f32)) -> Vec<f64> {
+    let (w, h) = (f64::from(w), f64::from(h));
+    if let [only] = colors {
+        return vec![1., 0., 0., w, h, 0., f64::from(*only), 1., 0., 0.];
     }
-    let bands = colors.len() - 1;
-    let height = bounds.size.height / bands as f32;
-    for (i, pair) in colors.windows(2).enumerate() {
-        let band = Bounds::new(
-            point(bounds.origin.x, bounds.origin.y + height * i as f32),
+    let height = h / colors.len().saturating_sub(1).max(1) as f64;
+    colors
+        .windows(2)
+        .enumerate()
+        .flat_map(|(i, pair)| {
+            let (from, to) = (f64::from(pair[0]), f64::from(pair[1]));
             // A pixel of overlap hides the seams.
-            size(bounds.size.width, height + px(1.)),
-        );
-        let gradient = linear_gradient(
-            180.,
-            linear_color_stop(color(pair[0] as f64, 1.), 0.),
-            linear_color_stop(color(pair[1] as f64, 1.), 1.),
-        );
-        window.paint_quad(fill(band, gradient));
-    }
+            let (top, height) = (height * i as f64, height + 1.);
+            [5., 0., top, w, height, 180., from, to, 1., 1.]
+        })
+        .collect()
 }
 
 /// A glyph shaped once: its font, id, advance and vertical metrics.
@@ -2082,13 +2261,7 @@ fn run_end(chunks: &[[f64; STRIDE]], start: usize) -> usize {
 /// the order it drew them: each run [`run_end`] finds in one layer, so
 /// thousands of shapes share a few draw orders instead of each being placed
 /// in GPUI's bounds tree.
-fn paint_frame(
-    commands: &[f64],
-    points: &[f64],
-    bounds: Bounds<Pixels>,
-    window: &mut Window,
-    _: &mut App,
-) {
+fn paint_frame(commands: &[f64], points: &[f64], bounds: Bounds<Pixels>, window: &mut Window) {
     let family = ui::mono();
     GLYPH_FAMILY.with(|current| {
         if *current.borrow() != family {
@@ -2238,10 +2411,278 @@ fn paint_run(
 mod tests {
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
     use super::{
-        Motion, Power, QUIET, STRIDE, UNFOCUSED_KEY, WORKING_KEY, eased, lets_move,
-        read_animate_unfocused, read_animate_while_working, run_end, scene_moves, work_rest,
+        AppState, Motion, MotionChoice, Power, PowerNow, QUIET, STRIDE, Shell, UNFOCUSED_KEY,
+        WORKING_KEY, eased, lets_move, read_animate_unfocused, read_animate_while_working, run_end,
+        scene_moves, work_rest,
     };
     use std::time::{Duration, Instant};
+
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui_kit::{
+        AnyView, AppContext as _, Bounds, Context, Empty, Entity, IntoElement, Modifiers,
+        MouseButton, ParentElement as _, Render, StyleRefinement, Styled as _, TestAppContext,
+        VisualTestContext, Window, WindowBounds, WindowOptions, div, point, px, size,
+    };
+
+    use crate::shared::button::ActionButton;
+    use crate::shared::{diagnostics, themes};
+
+    /// A view with a button, and maybe another view cached under it, as the
+    /// workspace has its panes. Counts its renders and its button's clicks.
+    struct Buttons {
+        name: &'static str,
+        nested: Option<Entity<Buttons>>,
+        renders: usize,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Buttons {
+        fn new(name: &'static str, nested: Option<Entity<Buttons>>) -> Self {
+            Self {
+                name,
+                nested,
+                renders: 0,
+                clicks: Rc::default(),
+            }
+        }
+    }
+
+    impl Render for Buttons {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let (name, clicks) = (self.name, self.clicks.clone());
+            div()
+                .size_full()
+                .child(
+                    ActionButton::new(name)
+                        .label(name)
+                        .debug_selector(move || name.into())
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                )
+                .children(self.nested.clone().map(|nested| {
+                    div()
+                        .w_full()
+                        .h(px(100.))
+                        .child(AnyView::from(nested).cached(StyleRefinement::default().size_full()))
+                }))
+        }
+    }
+
+    /// A shell over a workspace with a cached pane, under a theme with no
+    /// background: a test draws the scene's frames by notifying the shell.
+    struct Shelled<'a> {
+        cx: &'a mut VisualTestContext,
+        shell: Entity<Shell>,
+        workspace: Entity<Buttons>,
+        pane: Entity<Buttons>,
+    }
+
+    impl<'a> Shelled<'a> {
+        fn new(cx: &'a mut TestAppContext) -> Self {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                cx.set_global(themes::Themes {
+                    catalog: themes::load_catalog(Vec::new(), Vec::new()),
+                    active: 0,
+                    glass: themes::Glass::DEFAULT,
+                    interface_size: gentle_core::interface_size::DEFAULT,
+                    fonts: themes::Fonts::default(),
+                });
+            });
+            let pane = cx.new(|_| Buttons::new("pane", None));
+            let workspace = cx.new(|_| Buttons::new("workspace", Some(pane.clone())));
+            let content = workspace.clone();
+            let (shell, cx) = cx.add_window_view(|_, cx| {
+                Shell::new(content, |_| AppState::default(), |_| false, cx)
+            });
+            cx.run_until_parked();
+            Self {
+                cx,
+                shell,
+                workspace,
+                pane,
+            }
+        }
+
+        fn scene_frame(&mut self) {
+            self.shell.update(self.cx, |_, cx| cx.notify());
+            self.cx.run_until_parked();
+        }
+
+        /// How many times the workspace and its pane have rendered.
+        fn renders(&self) -> (usize, usize) {
+            let renders = |view: &Entity<Buttons>| view.read_with(self.cx, |v, _| v.renders);
+            (renders(&self.workspace), renders(&self.pane))
+        }
+
+        /// The buttons a screen reader can press, by name.
+        fn pressable(&mut self) -> Vec<String> {
+            let tree: serde_json::Value = self
+                .cx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .expect("an accessibility tree");
+            let mut names: Vec<_> = tree["nodes"]
+                .as_object()
+                .expect("nodes")
+                .values()
+                .map(|node| &node["aria"])
+                .filter(|aria| {
+                    aria["role"] == "Button" && aria["on_action"] == serde_json::json!(["Click"])
+                })
+                .map(|aria| aria["label"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// Presses and releases each button with a scene's frame between.
+        fn click_across_a_frame(&mut self) {
+            for name in ["workspace", "pane"] {
+                let at = self.cx.debug_bounds(name).expect(name).center();
+                self.cx
+                    .simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+                self.scene_frame();
+                self.cx
+                    .simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+            }
+        }
+
+        fn clicks(&self) -> (usize, usize) {
+            let clicks = |view: &Entity<Buttons>| view.read_with(self.cx, |v, _| v.clicks.get());
+            (clicks(&self.workspace), clicks(&self.pane))
+        }
+    }
+
+    #[gpui::test]
+    fn a_screen_reader_keeps_every_button_on_each_frame_of_a_scene(cx: &mut TestAppContext) {
+        let mut shelled = Shelled::new(cx);
+        shelled.cx.simulate_accessibility_activation();
+        shelled.cx.run_until_parked();
+        assert_eq!(shelled.pressable(), ["pane", "workspace"], "on connecting");
+        for frame in 1..=3 {
+            shelled.scene_frame();
+            assert_eq!(shelled.pressable(), ["pane", "workspace"], "frame {frame}");
+        }
+        // Keeping them asks for no frames of its own.
+        let renders = shelled.renders();
+        shelled.cx.run_until_parked();
+        assert_eq!(shelled.renders(), renders);
+        // Nor is a click lost to a frame that renders the button again.
+        shelled.click_across_a_frame();
+        assert_eq!(shelled.clicks(), (1, 1));
+    }
+
+    #[gpui::test]
+    fn a_click_across_a_frame_of_a_scene_counts_once(cx: &mut TestAppContext) {
+        let mut shelled = Shelled::new(cx);
+        shelled.click_across_a_frame();
+        assert_eq!(shelled.clicks(), (1, 1));
+    }
+
+    #[gpui::test]
+    fn without_a_screen_reader_a_scenes_frames_reuse_the_workspace(cx: &mut TestAppContext) {
+        let mut shelled = Shelled::new(cx);
+        let (workspace, pane) = shelled.renders();
+        shelled.scene_frame();
+        shelled.scene_frame();
+        // Windows always renders the workspace itself (see `content`).
+        let again = if cfg!(windows) { 2 } else { 0 };
+        assert_eq!(shelled.renders(), (workspace + again, pane));
+    }
+
+    /// Redraws `shell` as a caret or a spinner in its window does, until what
+    /// the window paints is `what`.
+    fn redrawn_until(
+        what: &str,
+        shell: &Entity<Shell>,
+        cx: &mut VisualTestContext,
+        done: impl Fn(usize) -> bool,
+    ) {
+        let since = Instant::now();
+        loop {
+            shell.update(cx, |_, cx| cx.notify());
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            let quads = cx.update(|window, _| window.painted_quads().len());
+            if done(quads) {
+                return;
+            }
+            let waited = since.elapsed();
+            assert!(
+                waited < Duration::from_secs(30),
+                "not {what}: {quads} quads"
+            );
+            // The scene and its picture are drawn on threads of their own.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[gpui::test]
+    fn a_scene_holding_still_is_one_picture_and_asks_for_no_draws(cx: &mut TestAppContext) {
+        if crate::features::workspace::isolate_test_homes(
+            "shared::backdrop::tests::a_scene_holding_still_is_one_picture_and_asks_for_no_draws",
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        cx.update(themes::init);
+        cx.update(|cx| {
+            cx.set_global(PowerNow(Power::default()));
+            cx.set_global(MotionChoice(Motion::Still));
+            let catalog = &cx.global::<themes::Themes>().catalog;
+            let aurora = catalog.iter().position(|t| t.name == "Aurora").unwrap();
+            themes::select(aurora, cx);
+        });
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(640.), px(400.)),
+            ))),
+            ..Default::default()
+        };
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(options, cx, |_, cx| {
+                let content = cx.new(|_| Empty);
+                cx.new(|cx| Shell::new(content, |_| AppState::default(), |_| false, cx))
+            })
+        });
+        let (window, shell) = cx.foreground_executor().block_test(opening).unwrap();
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.update(|window, _| window.activate_window());
+
+        // Its thousands of shapes once, then a picture of them.
+        redrawn_until("the scene's shapes", &shell, cx, |quads| quads > 1000);
+        redrawn_until("a picture of them", &shell, cx, |quads| quads < 100);
+
+        // At rest nothing draws the window, for longer than any beat of it.
+        // The scene's thread may still have a last frame on its way: one
+        // that keeps drawing never leaves a stretch without any.
+        diagnostics::set_enabled(true);
+        let mut drew = Vec::new();
+        let rests = (0..5).any(|_| {
+            for _ in 0..30 {
+                cx.executor().advance_clock(Duration::from_millis(100));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let [frames, renders, _] = diagnostics::take();
+            let quiet = frames.is_empty() && renders.is_empty();
+            drew.push((frames, renders));
+            quiet
+        });
+        assert!(rests, "asked for frames, and drew: {drew:?}");
+
+        // Moving again, the window paints the scene's own frames.
+        cx.update(|_, cx| cx.set_global(MotionChoice(Motion::Calm)));
+        redrawn_until("the scene moving", &shell, cx, |quads| quads > 1000);
+        // Held still again on another frame, that one is a picture too.
+        cx.update(|_, cx| cx.set_global(MotionChoice(Motion::Still)));
+        redrawn_until("still again", &shell, cx, |quads| quads < 100);
+    }
 
     #[test]
     fn a_shape_of_an_earlier_kind_after_a_later_one_starts_a_new_layer() {

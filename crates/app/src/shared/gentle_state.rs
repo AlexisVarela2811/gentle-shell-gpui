@@ -8,27 +8,9 @@ use std::path::Path;
 use gentle_core::gentle_state::PermissionMode;
 use serde_json::Value;
 
-/// Save the default every fresh session starts in:
-/// `<config>/permission-mode.json`, exactly two keys, mode 0600
-/// (lib/permission-mode-policy.ts). Only for a Shell that cannot switch the
-/// live session over Desktop RPC (`set_permission_mode`), so callers restart
-/// the backend after.
-pub fn save_default_mode(config: &Path, mode: PermissionMode) -> std::io::Result<()> {
-    std::fs::create_dir_all(config)?;
-    let body = format!(
-        "{{\n  \"schema\": \"gentle-pi.permission-mode/v1\",\n  \"mode\": \"{}\"\n}}\n",
-        mode.id()
-    );
-    let target = config.join("permission-mode.json");
-    let temp = config.join(format!(".permission-mode.json.{}.tmp", std::process::id()));
-    std::fs::write(&temp, body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&temp, &target)
-}
+/// Only for a Shell that cannot switch the live session over Desktop RPC
+/// (`set_permission_mode`), so callers restart the backend after.
+pub use pi_rpc::save_default_mode;
 
 /// The default fresh sessions start in, from `<config>/permission-mode.json`
 /// (`None` when there's no valid file: Gentle Shell then starts in Normal).

@@ -136,6 +136,8 @@ or tailscale://host with --tailnet.
 ";
 
 fn main() -> ExitCode {
+    // SAFETY: the first statement of `main`: no other thread runs yet.
+    unsafe { pi_rpc::drop_relative_path_entries() };
     let command = std::env::args().nth(1).unwrap_or_default();
     let result = match command.as_str() {
         "version" | "--version" | "-V" => {
@@ -146,6 +148,9 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             Ok(())
         }
+        // A session of the user's own `claude`, as a process that speaks
+        // Pi's RPC. Started by the server, never by a person: not in the help.
+        "agent-rpc" => std::process::exit(pi_rpc::agents::run(arguments())),
         other => run(other),
     };
     match result {

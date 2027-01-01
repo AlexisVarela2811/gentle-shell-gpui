@@ -30,6 +30,9 @@ pub struct SessionSummary {
     pub truncated: bool,
     /// Model of the last assistant reply or `model_change`, whichever is later.
     pub model: Option<String>,
+    /// The agent that had it, as its header says (`gentleAgent.kind`); `None`
+    /// is Gentle Shell.
+    pub agent: Option<String>,
 }
 
 impl SessionSummary {
@@ -382,6 +385,7 @@ mod tests {
             message_count: 1,
             truncated: false,
             model: None,
+            agent: None,
         }
     }
 
@@ -396,6 +400,7 @@ mod tests {
             message_count: 1,
             truncated: false,
             model: None,
+            agent: None,
         }
     }
 

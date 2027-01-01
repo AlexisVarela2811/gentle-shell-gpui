@@ -25,20 +25,24 @@ pub(super) fn render(
     Some(match page {
         SettingsPage::AppearanceTools => stack.child(view.tool_placement_section(cx)),
         SettingsPage::AppearanceTypography => stack.child(view.typography_section(cx)),
-        SettingsPage::AppearanceThemes => stack.child(
-            // A `.gentletheme` file dropped anywhere on the page imports it;
-            // an image or a video becomes the background.
-            v_flex()
-                .id("theme-drop")
-                .gap_3()
-                .rounded_xl()
-                .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(ui::surface_hover()))
-                .on_drop(
-                    cx.listener(|this, paths: &ExternalPaths, _, cx| this.theme_drop(paths, cx)),
+        SettingsPage::AppearanceThemes => {
+            stack
+                .child(
+                    // A `.gentletheme` dropped on the library or backgrounds imports it;
+                    // an image or a video becomes the background.
+                    v_flex()
+                        .id("theme-drop")
+                        .gap_3()
+                        .rounded_xl()
+                        .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(ui::surface_hover()))
+                        .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                            this.theme_drop(paths, cx)
+                        }))
+                        .child(view.theme_library_section(cx))
+                        .child(view.background_section(cx)),
                 )
-                .child(view.theme_library_section(cx))
-                .child(view.background_section(cx)),
-        ),
+                .child(view.cursor_section(cx))
+        }
         SettingsPage::AppearanceEffects => stack.child(view.effects_section(cx)),
         SettingsPage::AppearanceTerminal => stack.child(terminal(snapshot?, cx)),
         // Workspace (`render_page` only sends Appearance's pages here).

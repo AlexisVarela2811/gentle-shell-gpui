@@ -92,6 +92,8 @@ pub enum PaletteAction {
     ToggleSidebar,
     /// Compact the vertical tab sidebar to its icon rail, or expand it.
     ToggleCompactSidebar,
+    /// Show or hide the vertical tab sidebar.
+    ToggleTabsSidebar,
     /// Move through the tab sidebar from the keyboard.
     BrowseTabs,
     /// Go back to the Command center.
@@ -127,8 +129,10 @@ pub enum PaletteAction {
     SwitchWorkspace(usize),
     /// Show the tab with this id, in whichever workspace it is.
     GoToTab(usize),
+    /// Rename the workspace with this id: its index may change while the
+    /// palette is open.
     RenameWorkspace {
-        index: usize,
+        id: u64,
         name: String,
     },
     DeleteWorkspace(usize),
@@ -183,6 +187,9 @@ pub struct BrowserCard {
 
 pub enum PaletteEvent {
     Run(PaletteAction),
+    /// The inline rename closed, committed or not: the workspaces may have
+    /// changed behind it, so the list wants them as they are now.
+    RenameClosed,
     Close,
 }
 
@@ -281,8 +288,8 @@ pub struct PaletteInput {
     pub commands: Vec<gentle_core::commands::SlashCommand>,
     pub workspaces: Vec<WorkspaceRow>,
     /// Folders recently opened or closed as workspaces, most recent first,
-    /// without those open now.
-    pub recent: Vec<PathBuf>,
+    /// without those open now: listed once checked on disk.
+    pub recent: Task<Vec<PathBuf>>,
     /// The current workspace's root, for files and branches.
     pub root: PathBuf,
     pub category: Category,
@@ -302,9 +309,18 @@ struct Row {
     action: PaletteAction,
     /// A command the backend lists but can't run yet: shown, never run.
     pending: bool,
-    /// Workspace rows get rename/delete buttons.
-    workspace: Option<usize>,
+    /// The workspace's id: its row gets rename/delete buttons.
+    workspace: Option<u64>,
     current: bool,
+}
+
+/// The inline rename of a workspace.
+struct Renaming {
+    /// The workspace's id.
+    id: u64,
+    /// The name the field opened with.
+    from: String,
+    input: Entity<InputState>,
 }
 
 enum Line {
@@ -325,7 +341,7 @@ pub struct PaletteView {
     root: PathBuf,
     files: Option<Vec<FileEntry>>,
     branches: Option<Vec<Branch>>,
-    renaming: Option<(usize, Entity<InputState>)>,
+    renaming: Option<Renaming>,
     /// The query as last matched.
     needle: Needle,
     /// Matched rows and their display lines, recomputed by
@@ -396,6 +412,15 @@ impl PaletteView {
             });
         });
 
+        let recent = cx.spawn(async move |this, cx| {
+            let recent = input.recent.await;
+            let _ = this.update(cx, |this, cx| {
+                this.recent = recent;
+                this.refresh_rows(cx);
+                cx.notify();
+            });
+        });
+
         let mut this = Self {
             tabs: input.tabs,
             query,
@@ -403,7 +428,7 @@ impl PaletteView {
             selected: 0,
             commands,
             workspaces: input.workspaces,
-            recent: input.recent,
+            recent: Vec::new(),
             root: input.root,
             files: None,
             branches: None,
@@ -414,7 +439,7 @@ impl PaletteView {
             scroll: ScrollHandle::new(),
             switch_keys: switch_keys(cx),
             _subscriptions: vec![subscription],
-            _tasks: vec![files, branches],
+            _tasks: vec![files, branches, recent],
         };
         this.refresh_rows(cx);
         this
@@ -434,6 +459,28 @@ impl PaletteView {
         cx.emit(PaletteEvent::Run(action.clone()));
     }
 
+    /// The recent folders listed now, in order.
+    #[cfg(test)]
+    pub(crate) fn listed_folders(&self) -> Vec<PathBuf> {
+        let actions = self.rows.iter().map(|row| &row.action);
+        actions
+            .filter_map(|action| match action {
+                PaletteAction::OpenFolder(folder) => Some(folder.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The names of the workspaces listed now, in order.
+    #[cfg(test)]
+    pub(crate) fn listed_workspaces(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|row| row.workspace.is_some())
+            .map(|row| row.title.clone())
+            .collect()
+    }
+
     pub fn category(&self) -> Category {
         self.category
     }
@@ -446,7 +493,9 @@ impl PaletteView {
     ) {
         self.category = category;
         self.selected = 0;
-        self.renaming = None;
+        if self.renaming.take().is_some() {
+            cx.emit(PaletteEvent::RenameClosed);
+        }
         self.scroll.scroll_to_item(0);
         let placeholder = category.placeholder(cx);
         self.query.update(cx, |state, cx| {
@@ -459,8 +508,21 @@ impl PaletteView {
 
     /// The workspaces changed while the switcher is open (an agent started,
     /// finished or asked something): re-list them in place.
-    pub fn set_workspaces(&mut self, workspaces: Vec<WorkspaceRow>, cx: &mut Context<Self>) {
+    pub fn set_workspaces(
+        &mut self,
+        workspaces: Vec<WorkspaceRow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.workspaces = workspaces;
+        // The field goes with its workspace, and leaves the keyboard it had
+        // to the search field.
+        let gone = self
+            .renaming
+            .take_if(|renaming| !self.workspaces.iter().any(|w| w.id == renaming.id));
+        if gone.is_some_and(|gone| gone.input.focus_handle(cx).is_focused(window)) {
+            self.query.update(cx, |state, cx| state.focus(window, cx));
+        }
         self.refresh_rows(cx);
         cx.notify();
     }

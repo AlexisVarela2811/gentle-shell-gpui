@@ -25,6 +25,7 @@ use super::events::{content_text, tool_output};
 use super::message::Message;
 use super::state::{BackendStatus, Preload};
 use super::submit::shell_command;
+use super::view::select_labels;
 pub(crate) use super::view::{checkbox_box, checkbox_option};
 use super::{SessionEvent, SessionView};
 use crate::features::browser::external;
@@ -96,6 +97,19 @@ impl SessionQuestion {
             },
             asked_at: asked.asked.unwrap_or_default(),
             since: asked.asked,
+        }
+    }
+
+    /// Its title and its options as the user reads them, as its tab's card
+    /// shows them. Only to show: it is answered with the option as it came.
+    pub(crate) fn shown(&self, cx: &App) -> (String, Vec<String>) {
+        let options = match &self.kind {
+            QuestionKind::Choose(options) | QuestionKind::Several(options) => &options[..],
+            _ => &[],
+        };
+        match select_labels(&self.title, options, cx) {
+            Some((title, labels, _)) => (title, labels),
+            None => (self.title.clone(), options.to_vec()),
         }
     }
 }
@@ -898,7 +912,7 @@ impl SessionView {
             return Err(NotTaken::Empty);
         }
         let switching = self.conversation() != self.conversation_shown();
-        if switching || self.fork_pending || self.edit_waiting() {
+        if switching || self.fork_pending || self.going_to().is_some() || self.edit_waiting() {
             return Err(NotTaken::Busy);
         }
         if self.backend.pending_prompt.is_some() {

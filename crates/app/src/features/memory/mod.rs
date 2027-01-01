@@ -51,6 +51,8 @@ pub struct MemoryView {
     /// The folder whose project it reads, and so whose machine's Engram.
     folder: Folder,
     docked: bool,
+    /// The docked panel is on screen; see [`Self::set_shown`].
+    on_screen: bool,
     project: Option<String>,
     scope: MemoryScope,
     /// The scope is All projects only because a machine was picked with no
@@ -71,7 +73,8 @@ pub struct MemoryView {
     /// Engram holds older observations than the list shows.
     more: bool,
     selected: Option<i64>,
-    /// The memory the screen was opened on, until the first load shows it.
+    /// The memory the screen was opened on, or the one selected when the panel
+    /// is shown again, until the load that follows shows it.
     focus: Option<i64>,
     /// That memory, when it sits on top of the list from outside the pages
     /// loaded; loading more keeps it there until a page holds it.
@@ -118,6 +121,7 @@ impl MemoryView {
         let mut this = Self {
             folder,
             docked: false,
+            on_screen: true,
             project: target.project,
             scope: MemoryScope::ThisProject,
             all_for_machine: false,
@@ -237,6 +241,26 @@ impl MemoryView {
         self.unavailable.as_deref()
     }
 
+    /// Whether the docked panel is on screen. Shown again, it reads again
+    /// what it lists, with the search and the memory selected as they were.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        let again = shown && !self.on_screen;
+        self.on_screen = shown;
+        if again {
+            self.focus = self
+                .selected
+                .filter(|id| self.items.iter().any(|o| o.id == *id));
+            self.load_projects(cx);
+            self.load(None, cx);
+        }
+    }
+
+    /// Whether it is reading the memories.
+    #[cfg(test)]
+    pub(crate) fn loading(&self) -> bool {
+        self.loading
+    }
+
     /// Drop the loads it started, before they ask Engram.
     #[cfg(test)]
     pub(crate) fn without_engram(&mut self) {
@@ -271,6 +295,7 @@ impl MemoryView {
         client::Words {
             not_running: language::text(cx, "memory.error.not_running"),
             no_answer: language::text(cx, "memory.error.no_answer_prefix"),
+            another_user: language::text(cx, "memory.error.another_user"),
             answered: language::text(cx, "memory.error.answered_prefix"),
             without_json: language::text(cx, "memory.error.without_json"),
         }
@@ -357,11 +382,15 @@ impl MemoryView {
                                 Some(known) => Ok(Some(known)),
                                 None => client::current_project(&folder, &words),
                             };
-                            // This computer's Engram not answering leaves
-                            // "This project" empty, as ever; another
-                            // machine's says why, naming it.
+                            // A computer that never had Engram isn't
+                            // missing its answer: "This project" is empty.
+                            let absent = |error: &String| {
+                                !folder.is_remote()
+                                    && *error == words.not_running
+                                    && crate::features::setup::engram_version().is_none()
+                            };
                             match project {
-                                Err(error) if folder.is_remote() => (None, Err(error)),
+                                Err(error) if !absent(&error) => (None, Err(error)),
                                 project => {
                                     let project = project.ok().flatten();
                                     let page = match project.as_deref() {
@@ -417,9 +446,11 @@ impl MemoryView {
                         {
                             this.selected = items.first().map(|o| o.id);
                         }
+                        // Shown again, the list stays where it was.
+                        let opened = this.items.is_empty();
                         this.items = items;
                         if let Some(index) = focus
-                            .filter(|id| this.selected == Some(*id))
+                            .filter(|id| opened && this.selected == Some(*id))
                             .and_then(|id| this.items.iter().position(|o| o.id == id))
                         {
                             this.list_scroll.scroll_to_item(index);

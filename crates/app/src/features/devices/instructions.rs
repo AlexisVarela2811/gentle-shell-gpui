@@ -134,6 +134,15 @@ pub fn agent_instructions(prefs: Prefs) -> Option<PathBuf> {
             text.push_str(&themes(&dir));
         }
     }
+    if let Some(dir) = crate::features::cursors::directory() {
+        let guide = dir.join("GUIDE.md");
+        if write_if_changed(&guide, crate::features::cursors::art::GUIDE).is_some() {
+            text.push_str(&format!(
+                "- Agent cursors: when asked to create or change the visual agent pointer, read `{}`, write the cursor there as described, inspect `{}/previews/<stem>.png`, and tell the user to select it in Configuration › Appearance › Themes › Agent cursors. Never change the system mouse.\n",
+                guide.display(), dir.display()
+            ));
+        }
+    }
     write_if_changed(&path, &text)?;
     Some(path)
 }

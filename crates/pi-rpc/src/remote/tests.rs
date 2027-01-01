@@ -1709,6 +1709,19 @@ mod remote_session {
         assert!(rx.try_recv().is_err());
     }
 
+    /// Its server can be this computer's own: no other machine is named.
+    #[test]
+    fn a_tab_without_a_connection_says_so_of_its_session() {
+        let (tab, _rx) = RemoteSession::new("s");
+        let told = tab.respond_ui("q", crate::UiAnswer::Cancelled).unwrap_err();
+        assert_eq!(told.to_string(), "this session is not connected right now");
+        let mut asked = std::pin::pin!(tab.request(json!({"type": "get_state"})));
+        let asked = asked.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(asked, Poll::Ready(Err(told)) if told.to_string() == "this session is not connected right now")
+        );
+    }
+
     #[test]
     fn a_detach_for_another_reason_before_the_snapshot_does_not_end_the_tab() {
         let temp = TempDir::new("session-other-detach-before-snapshot");

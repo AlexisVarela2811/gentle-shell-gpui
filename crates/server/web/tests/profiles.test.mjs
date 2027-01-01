@@ -196,6 +196,33 @@ test('a model’s levels are the ones Pi says it takes; one unknown here takes a
   assert.deepEqual([rules.clampLevel('high', ['off']), rules.clampLevel('minimal', ['off', 'low', 'high'])], ['off', 'low']);
 });
 
+test('the efforts offered are the ones all the models take; of a model of Claude or Antigravity unknown here, only the saved one', () => {
+  const [sonnet, carbon, newClaude, newGemini] = ['claude-code/sonnet', 'antigravity/carbon', 'claude-code/next', 'antigravity/next'];
+  const known = { [sonnet]: ['low', 'medium', 'high', 'max'], [carbon]: ['low', 'medium', 'high'], [ASTRA]: ['xhigh'], [LOCAL]: ['off'] };
+  const takes = (model) => known[model] ?? null;
+  const offered = (...routes) => {
+    const config = Object.fromEntries(routes.map((one, at) => [`a${at}`, one]));
+    return rules.offeredLevels(config, config, Object.keys(config), takes);
+  };
+  const upToHigh = ['low', 'medium', 'high'];
+  assert.deepEqual(offered(route(sonnet)), known[sonnet]);
+  assert.deepEqual(offered(route(sonnet), route(carbon)), upToHigh);
+  assert.deepEqual(offered(route(sonnet), route(ASTRA)), []);
+  assert.deepEqual(offered(route(carbon), route(OPUS), {}), upToHigh, 'any, or an inherited model, limits nothing');
+  assert.deepEqual(offered(route(carbon), route(LOCAL)), upToHigh, 'nor one with no efforts');
+  assert.deepEqual(offered(route(LOCAL), route(LOCAL)), ['off']);
+  for (const model of [newClaude, newGemini]) {
+    assert.deepEqual(offered(route(model)), [], model);
+    assert.deepEqual(offered(route(model, 'high')), ['high'], model);
+    assert.deepEqual(offered(route(model, 'off'), route(sonnet)), [], model);
+  }
+  assert.deepEqual(offered(route(OPUS, 'high')), rules.THINKING_LEVELS);
+  // Set to inherit and not saved yet, the one it had is there to go back to.
+  const saved = { a: route(newClaude, 'high') };
+  assert.deepEqual(rules.offeredLevels({ a: route(newClaude) }, saved, ['a'], takes), ['high']);
+  assert.deepEqual(rules.offeredLevels({ a: route(newGemini) }, saved, ['a'], takes), []);
+});
+
 test('Fast is offered by Gentle Shell’s list of models, served by OpenAI', () => {
   assert.deepEqual(['openai/gpt-6.3-astra', 'openai-codex/gpt-6.2-sol', 'openrouter/gpt-6.3-astra', 'openai/gpt-4o', 'local/x'].map((model) => rules.offersFast(catalog, model)),
     [true, true, false, false, false]);
@@ -231,4 +258,26 @@ test('edits go on top of a version saved elsewhere, and undo nothing of it', () 
   assert.deepEqual(next, definition({ a: { ...route(ASTRA, 'high'), later: 1 }, b: route(LOCAL), d: route(LOCAL) }, 'full-delegation', true));
   // One that has the same edits already leaves nothing to save.
   assert.equal(rules.changeCount(draft, rules.rebase(base, draft, draft)), 0);
+});
+
+test('the models of Claude go to every agent, and those of Antigravity to all but the reviews', () => {
+  const all = [ORCHESTRATOR, 'a', 'review-risk', 'review-refuter'];
+  const before = { [ORCHESTRATOR]: route(ASTRA, 'high'), 'review-risk': route(OPUS, 'low') };
+  const claude = 'claude-code/opus';
+  const everywhere = rules.setModel(before, all, claude, levels);
+  assert.deepEqual(everywhere, { [ORCHESTRATOR]: route(claude, 'high'), a: route(claude), 'review-risk': route(claude, 'low'), 'review-refuter': route(claude) });
+  assert.equal(rules.sharedModel(everywhere, all), claude);
+  const mine = 'antigravity/gemini';
+  const draft = rules.setModel(before, all, mine, levels);
+  assert.deepEqual(draft, { [ORCHESTRATOR]: route(mine, 'high'), a: route(mine), 'review-risk': route(OPUS, 'low') });
+  assert.equal(rules.sharedModel(draft, all), mine, 'all that can have it do');
+  assert.equal(rules.sharedModel({ ...draft, a: route(ASTRA) }, all), rules.MIXED);
+  assert.equal(rules.sharedModel(rules.setModel(draft, all, ASTRA, levels), all), ASTRA);
+  for (const [keys, runs] of [[[ORCHESTRATOR], true], [all, true], [['a'], true], [['review-refuter', 'review-risk'], false]]) {
+    assert.equal(rules.canTake(keys, mine), runs, keys.join());
+    for (const other of [claude, ASTRA]) assert.equal(rules.canTake(keys, other), true, `${other} ${keys.join()}`);
+  }
+  const saved = { [ORCHESTRATOR]: route(mine), a: route(mine), 'review-risk': route(mine), 'review-refuter': route(claude) };
+  assert.deepEqual([all, ['a'], ['review-risk'], ['review-refuter']].map((keys) => rules.hasBrokenReview(saved, keys)), [true, false, true, false]);
+  assert.deepEqual([saved, before, {}].map(rules.skipsRdd), [true, false, false]);
 });

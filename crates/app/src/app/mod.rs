@@ -127,7 +127,12 @@ pub fn run(
     url: Option<String>,
     requests: async_channel::Receiver<instance::Incoming>,
 ) {
-    let app = gpui_kit::application().with_assets(assets::AppAssets);
+    // A page's copy pastes from GTK, which can't answer GPUI's own read.
+    #[cfg(target_os = "linux")]
+    let app = crate::platform::page_clipboard::application();
+    #[cfg(not(target_os = "linux"))]
+    let app = gpui_kit::application();
+    let app = app.with_assets(assets::AppAssets);
     // Under a Wayland session the window runs on XWayland, where the in-app
     // browser can embed (`platform::display`).
     #[cfg(target_os = "linux")]
@@ -138,7 +143,9 @@ pub fn run(
     app.run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        crate::features::setup::choose_first_theme();
         themes::init(cx);
+        crate::features::cursors::init(cx);
         crate::features::browser::init(cx);
         #[cfg(target_os = "macos")]
         crate::platform::icons::set_dock_icon();
@@ -224,11 +231,12 @@ pub fn run(
                 // It holds still while that tab's agent works.
                 let shown = workspace.clone();
                 let working = workspace.clone();
-                cx.new(|_| {
+                cx.new(|cx| {
                     crate::shared::backdrop::Shell::new(
                         workspace,
                         move |cx| shown.read(cx).scene_app(cx),
                         move |cx| working.read(cx).scene_working(cx),
+                        cx,
                     )
                 })
             }
@@ -304,11 +312,15 @@ pub fn run(
                         let _ = reply.send(result);
                         continue;
                     }
+                    instance::Incoming::Cursor(event) => {
+                        cx.update(|cx| crate::features::cursors::show(event, cx));
+                        continue;
+                    }
                     // An agent driving a page doesn't pull the window forward.
-                    instance::Incoming::Browser { op, reply } => {
+                    instance::Incoming::Browser { op, agent, reply } => {
                         let answered = handle.update(cx, |_, window, cx| {
                             workspace.update(cx, |w, cx| {
-                                w.browser_request(op, reply.clone(), window, cx)
+                                w.browser_request_from(op, agent, reply.clone(), window, cx)
                             })
                         });
                         if !matches!(answered, Ok(Ok(()))) {

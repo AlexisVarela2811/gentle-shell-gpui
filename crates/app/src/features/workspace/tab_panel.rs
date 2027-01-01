@@ -12,8 +12,10 @@ fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
 
 impl Workspace {
     /// The main navigator stays on the left; this button only switches
-    /// between the expanded panel and the narrow icon rail. Tabs stay visible.
+    /// between the expanded panel and the narrow icon rail. Tabs stay visible,
+    /// and hidden ones come back.
     pub(super) fn toggle_sidebar_compact(&mut self, cx: &mut Context<Self>) {
+        self.need_tabs_sidebar(cx);
         self.set_sidebar_compact(!self.sidebar_compact, cx);
     }
 
@@ -77,6 +79,7 @@ impl Workspace {
         let profile = self.layout_profiles.current_mut();
         profile.tabs_visible = true;
         profile.tabs_sidebar_hidden = false;
+        profile.tabs_sidebar = workspaces::TabsSidebar::Automatic;
         profile.tab_layout = layout;
         profile.workspace_visible = layout == TabLayout::Vertical && !self.sidebar_compact;
         self.sidebar_compact = profile.navigation_compact();
@@ -554,7 +557,7 @@ impl Workspace {
     }
 
     /// Close a set of tabs by id, built or unbuilt, in one batch.
-    fn close_tab_ids_now(
+    pub(super) fn close_tab_ids_now(
         &mut self,
         space: usize,
         ids: &[usize],
@@ -989,6 +992,7 @@ pub(super) mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    agent: None,
                 }),
                 pinned,
                 focused: 0,
@@ -1431,6 +1435,10 @@ pub(super) mod tests {
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
                         home: None,
+                        welcomed: Default::default(),
+                        default_model_read: None,
+                        checking_setup: false,
+                        rails_motion: Default::default(),
                         command_center: None,
                         overlay: None,
                         floating_terminal: None,
@@ -1487,6 +1495,7 @@ pub(super) mod tests {
                         selected_machine: None,
                         tab_remote_roots: HashMap::new(),
                         remote_closed: Default::default(),
+                        resuming_there: Vec::new(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         closed: Vec::new(),
@@ -1671,6 +1680,7 @@ pub(super) mod tests {
                     session: None,
                     served: None,
                     title: None,
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,

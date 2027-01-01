@@ -3,11 +3,13 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 
+use gentle_core::backend::Backend;
 use gentle_core::command_center::{SessionEntry, SessionState, Site, session_state, tell_apart};
 use gentle_core::remote_machines::{THIS_MACHINE, Tone};
 use pi_rpc::remote::relay::SessionInfo;
 
 use super::*;
+use crate::features::backend::for_tab;
 use crate::features::remote;
 use crate::features::session::command_center::{SubagentState, listed_failure};
 
@@ -385,6 +387,44 @@ impl Workspace {
             }
         }
     }
+
+    /// Follow, in its tab behind what is shown, an agent this computer's server
+    /// runs, when no tab follows one yet: after the app opens again none is
+    /// built. It starts and wakes none.
+    pub(super) fn follow_one_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut agents = self.panes.keys().filter_map(|id| self.pane_agent(*id, cx));
+        let follows = agents.any(|agent| {
+            let agent = agent.read(cx);
+            agent.started() && !agent.stopped() && agent.runs_here()
+        });
+        if follows {
+            return;
+        }
+        let awake = |pane: SavedPane| {
+            // Where new agents run elsewhere its tab would start one there.
+            if !matches!(for_tab(&pane.cwd), Backend::Local) {
+                return None;
+            }
+            let (machine, info) = listed_here(&pane, cx)?;
+            let (state, _) = listed_state(machine, info);
+            use SessionState::{Idle, NeedsYou, Working};
+            matches!(state, Idle | NeedsYou | Working).then(|| info.id.clone())
+        };
+        let found = self.spaces.iter().enumerate().find_map(|(space, found)| {
+            found.tabs.iter().enumerate().find_map(|(tab, found)| {
+                let panes = found.state.unbuilt()?.layout.leaves();
+                Some((space, tab, panes.into_iter().find_map(awake)?))
+            })
+        });
+        let Some((space, tab, served)) = found else {
+            return;
+        };
+        self.ensure_tab_built(space, tab, window, cx);
+        let mut agents = self.sessions().into_iter();
+        if let Some(agent) = agents.find(|agent| agent.read(cx).served() == Some(&served)) {
+            agent.update(cx, |agent, cx| agent.ensure_started(window, cx));
+        }
+    }
 }
 
 /// The key of the sessions of `machine`: this computer has one, by whichever
@@ -541,7 +581,7 @@ pub(super) mod tests {
     use crate::features::remote::{self, SavedMachine};
     use crate::features::session::InertTestBackend;
 
-    fn pair() -> (Connection, Connection) {
+    pub(in super::super) fn pair() -> (Connection, Connection) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         (
             Connection::plain(Stream::Unix(ours), "server".into()).unwrap(),

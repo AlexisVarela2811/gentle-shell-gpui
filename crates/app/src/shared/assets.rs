@@ -187,7 +187,11 @@ gpui_kit::assets::icon_assets!(
         Atom,
         Bug,
         Puzzle,
-        Cat
+        Cat,
+        // A workspace row's fold and +: see `workspace_row_icons_are_in_the_binary`.
+        ChevronDown,
+        ChevronRight,
+        Plus
     ]
 );
 
@@ -408,6 +412,25 @@ mod tests {
             assert!(
                 bytes.is_some(),
                 "{path} must be embedded for the voice states"
+            );
+        }
+    }
+
+    /// GPUI Kit's own set is read from the crate's folder in a debug build,
+    /// so a user who can't read it (another account, another computer) sees
+    /// none of it. A workspace row's fold and + are in the binary.
+    #[test]
+    fn workspace_row_icons_are_in_the_binary() {
+        use gpui_kit::assets::IconName;
+        for icon in [
+            IconName::ChevronDown,
+            IconName::ChevronRight,
+            IconName::Plus,
+        ] {
+            let path = icon.path();
+            assert!(
+                matches!(AppAssets.load(&path), Ok(Some(Cow::Borrowed(_)))),
+                "{path} is read from disk"
             );
         }
     }

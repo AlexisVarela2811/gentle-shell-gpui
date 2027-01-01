@@ -84,6 +84,22 @@ test('a message update before its start leaves a pending block for the gap', () 
   assert.deepEqual(c.items[0].blocks, [{ type: 'pending', text: '' }, { type: 'text', text: 'hi' }]);
 });
 
+test('an answer whose start came before the snapshot is shown once', () => {
+  const answer = (timestamp) => ({ role: 'assistant', timestamp, stopReason: 'stop', content: [{ type: 'text', text: 'Done' }] });
+  const end = (timestamp) => ({ type: 'message_end', message: answer(timestamp) });
+  const said = (messages, records) => {
+    const { c, loadSnapshot, applyRecord } = transcriptModel();
+    loadSnapshot({ messages: [{ role: 'user', content: 'go' }, ...messages], state: { isStreaming: true } });
+    records.forEach(applyRecord);
+    return c.items.map((i) => (i.kind === 'assistant' ? [i.blocks[0].text, i.streaming] : i.kind));
+  };
+  const done = ['Done', false];
+  // Taken after its last update, and once Pi listed it but before its end.
+  assert.deepEqual(said([], [end(7)]), ['user', done]);
+  assert.deepEqual(said([answer(7)], [end(7)]), ['user', done]);
+  assert.deepEqual(said([answer(7)], [end(9)]), ['user', done, done]);
+});
+
 const turn = [
   { role: 'user', content: 'go' },
   {
@@ -128,6 +144,51 @@ test('a new snapshot keeps each still-asked question\u2019s answer state and dra
 });
 
 const words = (c) => c.items.map((i) => i.text ?? i.output ?? i.blocks?.map((b) => b.text).join('') ?? i.kind);
+
+test('what only the page shows stays after its message in another snapshot of the same conversation', () => {
+  const { c, loadSnapshot, applyRecord, answered } = transcriptModel();
+  const call = { type: 'toolCall', id: 't1', name: 'read', arguments: {} };
+  const user = (timestamp, content) => ({ role: 'user', content, timestamp });
+  const says = (timestamp, ...content) => ({ role: 'assistant', content, timestamp });
+  const text = (value) => ({ type: 'text', text: value });
+  const history = [user(1, 'go'), says(2, text('on it'), call), user(3, 'go'), says(4, text('done'))];
+  const load = (messages, sessionFile = '/a.jsonl', historyBefore = null) => loadSnapshot({ messages, state: { sessionFile }, historyBefore });
+  const notice = (id, message) => applyRecord({ type: 'extension_ui_request', id, method: 'notify', message });
+  const kinds = () => c.items.map((item) => item.kind).join(' ');
+  load([]);
+  notice('n', 'started');
+  notice('profile', 'why it began here');
+  applyRecord({ type: 'agent_start' });
+  applyRecord({ type: 'message_start', message: history[0] });
+  applyRecord({ type: 'message_start', message: { ...history[1], content: [] } });
+  applyRecord({ type: 'message_end', message: history[1] });
+  applyRecord({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read' });
+  answered({ req: { method: 'confirm', message: 'read' } }, { confirmed: true });
+  applyRecord({ type: 'agent_settled' });
+  applyRecord({ type: 'agent_start' });
+  applyRecord({ type: 'message_start', message: history[2] });
+  applyRecord({ type: 'message_start', message: { ...history[3], content: [] } });
+  applyRecord({ type: 'message_end', message: history[3] });
+  applyRecord({ type: 'agent_settled' });
+  const lines = c.items.filter((item) => item.kind === 'worked');
+  // The session says the profile's again while it is true.
+  for (let i = 0; i < 2; i++) {
+    load(history);
+    assert.equal(kinds(), 'notice user assistant tool trail worked user assistant worked');
+  }
+  assert.deepEqual(c.items.filter((item) => item.kind === 'worked'), lines);
+  // A turn that isn't in it takes its line along, wherever it begins.
+  load(history.slice(2), '/a.jsonl', 'e3');
+  assert.equal(kinds(), 'user assistant worked');
+  load(history.slice(2, 3), '/a.jsonl', 'e3');
+  assert.equal(kinds(), 'user');
+  load(history);
+  applyRecord({ type: 'agent_start' });
+  applyRecord({ type: 'agent_settled' });
+  assert.equal(kinds(), 'user assistant tool user assistant worked');
+  load(history, '/b.jsonl');
+  assert.equal(kinds(), 'user assistant tool user assistant', 'another conversation');
+});
 
 test('an earlier page goes before the snapshot and the message being written goes on', () => {
   const latest = [];
@@ -206,6 +267,20 @@ test('an earlier page changes neither the plan nor the latest state of a surface
   applyRecord({ type: 'tool_execution_start', toolCallId: 's4', toolName: 'gentle_ui', args: {} });
   applyRecord({ type: 'tool_execution_end', toolCallId: 's4', result: drawn('s4', 'board', 4) });
   assert.equal(board.snap.version, 4);
+});
+
+test('a review the agent waits for is drawn before its call ends', () => {
+  const { c, applyRecord } = transcriptModel();
+  const review = (version) => ({ content: [], details: { id: 'r', version, kind: 'review', spec: { files: [] } } });
+  applyRecord({ type: 'tool_execution_start', toolCallId: 'g', toolName: 'gentle_ui', args: {} });
+  applyRecord({ type: 'tool_execution_update', toolCallId: 'g', partialResult: { content: [] } });
+  assert.equal(c.surfaces.size, 0, 'nothing to draw yet');
+  applyRecord({ type: 'tool_execution_update', toolCallId: 'g', partialResult: review(1) });
+  assert.equal(c.surfaces.get('r').snap.version, 1);
+  assert.equal(c.tools.get('g').surface, 'r');
+  assert.equal(c.tools.get('g').status, 'running');
+  applyRecord({ type: 'tool_execution_end', toolCallId: 'g', isError: false, result: review(2) });
+  assert.equal(c.surfaces.get('r').snap.version, 2);
 });
 
 test('parentPath and joinPath handle POSIX and Windows paths', () => {
@@ -1617,6 +1692,11 @@ const machinesForBots = [
   { id: 'legacy', name: 'Legacy', status: 'connected' },
 ];
 const answer = (data, status = 200) => ({ ok: status === 200, status, json: async () => data });
+// What Gentle Shell announces of what the phone asks it (gentle-pi,
+// docs/desktop-rpc.md).
+const gentleShellSays = () => answer({ ok: true, data: { methods: ['capabilities', 'get_subscription_usage', 'refresh_subscription_usage', 'get_usage_stats',
+  'list_subagents', 'cancel_subagent', 'list_jobs', 'get_job_output', 'cancel_job', 'get_changes', 'get_change_diff', 'get_config', 'list_agent_definitions',
+  'get_profile_binding', 'save_profile', 'apply_profile', 'get_status', 'list_sessions', 'switch_session'], events: [] } });
 
 // The bot screen: one bot of one machine, its assignments as session cards.
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -2519,18 +2599,18 @@ test('images in user messages and tool results are kept, live and from a snapsho
   const { c, loadSnapshot, applyRecord } = transcriptModel();
   loadSnapshot({
     messages: [
-      { role: 'user', content: [{ type: 'text', text: 'look' }, pic(), pic('image/svg+xml'), pic('image/jpeg', '')] },
+      { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'look' }, pic(), pic('image/svg+xml'), pic('image/jpeg', '')] },
       { role: 'assistant', content: [{ type: 'toolCall', id: 'r1', name: 'read', arguments: { path: 'shot.png' } }] },
       { role: 'toolResult', toolCallId: 'r1', content: [{ type: 'text', text: 'Read image file [image/png]' }, pic('image/webp')] },
     ],
     state: { isStreaming: true },
   });
-  assert.deepEqual(c.items[0], { kind: 'user', text: 'look', images: [{ mimeType: 'image/png', data: PNG }] });
+  assert.deepEqual(c.items[0], { kind: 'user', sent: 1, text: 'look', images: [{ mimeType: 'image/png', data: PNG }] });
   assert.deepEqual(c.tools.get('r1').images, [{ mimeType: 'image/webp', data: PNG }]);
   assert.equal(c.tools.get('r1').output, 'Read image file [image/png]');
 
-  applyRecord({ type: 'message_start', message: { role: 'user', content: [pic('image/gif')] } });
-  assert.deepEqual(c.items.at(-1), { kind: 'user', text: '', images: [{ mimeType: 'image/gif', data: PNG }] });
+  applyRecord({ type: 'message_start', message: { role: 'user', timestamp: 2, content: [pic('image/gif')] } });
+  assert.deepEqual(c.items.at(-1), { kind: 'user', sent: 2, text: '', images: [{ mimeType: 'image/gif', data: PNG }] });
   applyRecord({ type: 'tool_execution_start', toolCallId: 'r2', toolName: 'read', args: { path: 'b.jpg' } });
   assert.deepEqual(c.tools.get('r2').images, []);
   applyRecord({ type: 'tool_execution_end', toolCallId: 'r2', isError: false, result: { content: [pic('image/jpeg')] } });
@@ -3367,7 +3447,7 @@ test('Spaces keeps sessions while the saved catalog is pending or incomplete and
   let finish;
   const pending = new Promise((resolve) => { finish = resolve; });
   const responses = [pending, answer({ error: 'private detail' }, 503), answer({ workspaces: 'private detail' })];
-  const { root, sources, go } = await phoneViews(t, 'es-ES', () => responses.shift());
+  const { root, sources, go } = await phoneViews(t, 'es-ES', (path) => (path === 'api/workspaces' ? responses.shift() : answer({ agents: [] })));
   sources[0].fire('machines', sessionMachines());
   go('#/spaces');
   assert.ok(byTag(root, 'P').some((p) => textOf(p) === 'Cargando los espacios guardados…'));
@@ -4370,6 +4450,193 @@ test('an ended session that did send its conversation keeps it above the card', 
   assert.ok(!classed(root, 'ended')[0].className.includes('error'));
 });
 
+test('a session whose server stopped is followed again once its machine is back, and says its turn was cut', async (t) => {
+  const listed = { id: 's5', state: 'working', title: 'Deploy', cwd: '/work/api' };
+  const { root, view, stream, sources } = conversationOf(t, listed);
+  const messages = [{ role: 'user', content: 'ship it' }];
+  stream.fire('snapshot', { messages, state: { isStreaming: true }, questions: [] });
+  await settle();
+  stream.fire('ended', { reason: 'the server stopped', lost: true });
+  await settle();
+  assert.equal(classed(root, 'ended')[0].hidden, true, 'not over: its server brings it back');
+  assert.match(textOf(classed(root, 'tx')[0]), /ship it/);
+  assert.equal(view.streamDown(), true, 'the page says it is reconnecting');
+  const following = () => sources.filter((s) => s.url.startsWith('api/session'));
+  const feeds = (machine) => {
+    app.state.machines = [machine];
+    view.machines();
+  };
+  // As the host lists one that worked when it was last seen.
+  feeds({ ...studio([{ ...listed, state: 'idle' }]), status: 'unreachable' });
+  assert.equal(classed(root, 'strip')[0].hidden, true, 'nothing of it works now');
+  assert.equal(following().length, 1, 'nothing to follow while it is away');
+  feeds(studio([{ ...listed, state: 'idle', restored: true, interrupted: true }]));
+  assert.equal(following().length, 2);
+  following()[1].fire('snapshot', { messages, state: { isStreaming: false }, questions: [], interrupted: true });
+  await settle();
+  assert.match(textOf(classed(root, 'tx')[0]), /ship it/);
+  assert.match(cutOf(root), /The last turn was interrupted: the server stopped/);
+  assert.equal(classed(root, 'ended')[0].hidden, true);
+  assert.equal(classed(root, 'composer')[0].hidden, false, 'and it can be written to');
+  feeds(studio([{ ...listed, state: 'idle', restored: true, interrupted: true }]));
+  assert.equal(following().length, 2, 'followed once');
+});
+
+// The line that says the last turn was cut, or nothing.
+const cutOf = (root) => classed(root, 'cut').filter((el) => !el.hidden).map(textOf).join('');
+
+test('the interruption is said until the session runs again, whoever asked, and only of its conversation', async (t) => {
+  const { root, sources } = conversationOf(t, { id: 's5', state: 'idle', title: 'Deploy', cwd: '/work/api' });
+  const stream = sources.find((s) => s.url.startsWith('api/session'));
+  const snapshot = (interrupted) => stream.fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [], ...(interrupted && { interrupted }) });
+  const record = (type, more) => stream.fire('record', { type, ...more });
+  const steps = [
+    [() => snapshot(true), true],
+    // Attached again, or read again: still so, and said once.
+    [() => snapshot(true), true],
+    // None of these is a turn.
+    [() => record('compaction_start'), true],
+    [() => record('queue_update', { steering: [] }), true],
+    [() => record('agent_start'), false],
+    [() => record('message_start', { message: { role: 'user', content: 'go on' } }), false],
+    [() => record('agent_settled'), false],
+    [() => snapshot(false), false],
+    [() => snapshot(true), true],
+    // Another conversation (`/new`, `/resume`): the host says it has none.
+    [() => snapshot(false), false],
+  ];
+  for (const [i, [step, says]] of steps.entries()) {
+    step();
+    await settle();
+    assert.equal(/^The last turn was interrupted[^]*to go on\.$/.test(cutOf(root)), says, `step ${i}`);
+    assert.doesNotMatch(textOf(classed(root, 'tx')[0]), /interrupted/);
+  }
+});
+
+// The session's stream and the machines' list are separate connections: what
+// each says of a stop comes in any order, and the list may skip what passed.
+{
+  const listed = { id: 's5', state: 'idle', title: 'Deploy', cwd: '/work/api' };
+  const LISTS = {
+    before: () => studio([listed]), // the list that hasn't noticed the stop
+    away: () => studio([listed], { status: 'unreachable', sessionsKnown: false }),
+    unread: () => studio([], { sessionsKnown: false }),
+    back: () => studio([{ ...listed, interrupted: true }], { sessionsKnown: true }),
+    without: () => studio([], { sessionsKnown: true }),
+  };
+  const hears = [];
+  for (const last of ['back', 'without']) {
+    for (const passed of [[], ['away'], ['unread'], ['away', 'unread'], ['before', 'away', 'unread']]) {
+      for (let at = 0; at <= passed.length + 1; at += 1) hears.push([...passed, last].toSpliced(at, 0, 'lost'));
+    }
+  }
+  for (const heard of hears) {
+    for (const loaded of [true, false]) {
+      test(`a session lost with its server is followed again or said to be over: ${heard.join(', ')}${loaded ? '' : ', nothing shown yet'}`, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const { root, view, sources } = conversationOf(t, listed);
+        const following = () => sources.filter((s) => s.url.startsWith('api/session'));
+        let answered = 1;
+        // What the host answers each stream opened since: the server is back
+        // once the list says so, at the latest.
+        const answers = async (list) => {
+          for (; answered < following().length; answered += 1) {
+            const stream = following()[answered];
+            assert.equal(following()[answered - 1].readyState, EventSource.CLOSED, 'one stream at a time');
+            stream.fire('open');
+            if (list === 'back') stream.fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [], interrupted: true });
+            else stream.fire('ended', list === 'without' ? { reason: 'there is no such session' } : { reason: 'the server stopped', lost: true });
+            await settle();
+          }
+        };
+        if (loaded) following()[0].fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [] });
+        await settle();
+        let list = 'before';
+        for (const step of heard) {
+          if (step === 'lost') following()[0].fire('ended', { reason: 'the server stopped', lost: true });
+          else {
+            list = step;
+            app.state.machines = [LISTS[step]()];
+            view.machines();
+          }
+          await settle();
+          await answers(list);
+        }
+        for (let i = 0; i < 20; i += 1) {
+          t.mock.timers.tick(1000);
+          await settle();
+          await answers(list);
+        }
+        const over = !classed(root, 'ended')[0].hidden || /This session isn’t there/.test(root.textContent);
+        assert.equal(over, list === 'without');
+        assert.equal(view.streamDown(), false, 'nothing is left reconnecting');
+        if (list === 'back') {
+          assert.match(textOf(classed(root, 'tx')[0]), /ship it/);
+          assert.match(cutOf(root), /The last turn was interrupted/);
+        }
+        assert.equal(following().at(-1).readyState, list === 'back' ? 1 : EventSource.CLOSED);
+      });
+    }
+  }
+
+  // Its machine goes away during a try, or just before or after that try is
+  // lost: the tries start over, whichever number it was.
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    for (const heard of [['away', 'lost', 'back'], ['lost', 'away', 'back'], ['away', 'back', 'lost'], ['away', 'lost', 'unread', 'back']]) {
+      test(`a session is followed again when its machine goes away during try ${attempt}: ${heard.join(', ')}`, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const { root, view, sources } = conversationOf(t, listed);
+        const following = () => sources.filter((s) => s.url.startsWith('api/session'));
+        const lose = () => following().at(-1).fire('ended', { reason: 'the server stopped', lost: true });
+        const pass = async (seconds) => {
+          for (let i = 0; i < seconds; i += 1) {
+            t.mock.timers.tick(1000);
+            await settle();
+          }
+        };
+        following()[0].fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [] });
+        lose();
+        for (let n = 1; following().length <= attempt; n += 1) {
+          assert.ok(n < 60, 'tried again');
+          await pass(1);
+          if (following().length <= attempt && following().at(-1).readyState === 1) lose();
+        }
+        for (const step of heard) {
+          if (step === 'lost') lose();
+          else {
+            app.state.machines = [LISTS[step]()];
+            view.machines();
+          }
+          await settle();
+        }
+        await pass(20);
+        const stream = following().at(-1);
+        assert.equal(stream.readyState, 1, 'followed again');
+        stream.fire('open');
+        stream.fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [], interrupted: true });
+        await settle();
+        assert.equal(classed(root, 'ended')[0].hidden, true);
+        assert.equal(view.streamDown(), false);
+        assert.match(cutOf(root), /The last turn was interrupted/);
+      });
+    }
+  }
+
+  test('a session its connected machine keeps losing is said to be over, with why', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { root, sources } = conversationOf(t, listed);
+    const following = () => sources.filter((s) => s.url.startsWith('api/session'));
+    for (let i = 0; i < 120 && classed(root, 'ended')[0].hidden; i += 1) {
+      const stream = following().at(-1);
+      if (stream.readyState === 1) stream.fire('ended', { reason: 'studio did not send the session', lost: true });
+      t.mock.timers.tick(1000);
+      await settle();
+    }
+    assert.equal(following().length, 6);
+    assert.match(textOf(classed(root, 'ended')[0]), /Studio did not send the session/);
+  });
+}
+
 test('the working strip’s live region holds only its words; the ticking clock sits outside it', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', since: Date.now() - 5000, cwd: '/work/x' });
   stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
@@ -4676,6 +4943,30 @@ test('a reader scroll while restoration is clamped sets a new position', async (
   resize();
   assert.equal(tx.scrollTop, 0, 'the saved position is out of reach');
   t.mock.timers.tick(500);
+  await tx.fire('wheel');
+  tx.scrollTop = 5;
+  await tx.fire('scroll');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 215, 'the reader is now 85 px above the end');
+});
+
+test('a touch and then a resize in the same millisecond: the scroll that follows is not the reader', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  size.box = 950;
+  resize();
+  await tx.fire('scroll');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the restoration did not replace the saved position');
+});
+
+test('a resize and then a wheel in the same millisecond: the scroll that follows is the reader', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  size.box = 910;
+  resize();
   await tx.fire('wheel');
   tx.scrollTop = 5;
   await tx.fire('scroll');
@@ -5121,6 +5412,23 @@ test('a page a new snapshot overtakes is dropped', async (t) => {
   await rest();
   assert.deepEqual(asked, ['e90', 'e95']);
   assert.match(tx.textContent, /fresh.*kept0/s);
+});
+
+test('a snapshot of the same conversation keeps the reader’s place, and another one starts at its end', async (t) => {
+  const { stream, tx, scrollTo, rest, place } = await compacted(t);
+  const prompts = (n) => Array.from({ length: n }, (_, i) => ({ role: 'user', content: `kept${i}` }));
+  const says = async (sessionFile, n) => {
+    stream.fire('snapshot', { messages: prompts(n), state: { sessionFile }, questions: [] });
+    await settle();
+  };
+  await says('/a.jsonl', 30);
+  assert.equal(tx.scrollTop, 2300, 'the first one shows its end');
+  await scrollTo(1050);
+  await rest();
+  await says('/a.jsonl', 30);
+  assert.equal(place(), 'kept10+50');
+  await says('/b.jsonl', 30);
+  assert.equal(tx.scrollTop, 2300);
 });
 
 test('without a cursor the transcript ends where the snapshot does', async (t) => {
@@ -5850,6 +6158,69 @@ test('answering an approval leaves «Approved · time» where it was asked; deny
   assert.equal(classed(root, 'trail').length, 1, 'the trail is not');
 });
 
+// The cards of the Claude and Antigravity agents (crates/pi-rpc/src/agents),
+// which ask in English, and how a phone in Spanish shows them.
+const spanish = JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8'));
+const TRUST = 'Trust this folder? It has its own Claude settings, which can run commands on this computer.';
+const ONLY = "Trust this folder? It has its own Antigravity settings, which can run commands on this computer. Antigravity can't leave them out, so it only opens if you trust the folder.";
+const CONFIAS = '¿Confías en esta carpeta? Tiene sus propios ajustes de Claude, que pueden ejecutar comandos en este equipo.';
+const SOLO = '¿Confías en esta carpeta? Tiene sus propios ajustes de Antigravity, que pueden ejecutar comandos en este equipo. Antigravity no puede dejarlos fuera, así que solo se abre si confías en la carpeta.';
+const KNOWN_CARDS = [
+  ['Allow Write? /w/$&.txt', ['Allow once', 'Allow for this session', 'Deny'], '¿Permitir Write? /w/$&.txt', ['Permitir una vez', 'Permitir durante esta sesión', 'Denegar']],
+  ['Allow Edit? /w/a.txt', ['Allow once', 'Allow all edits for this session', 'Deny'], '¿Permitir Edit? /w/a.txt', ['Permitir una vez', 'Permitir todas las ediciones durante esta sesión', 'Denegar']],
+  ["explorer: Allow Bash? echo 'Allow once?'", ['Allow once', 'Deny'], "explorer: ¿Permitir Bash? echo 'Allow once?'", ['Permitir una vez', 'Denegar']],
+  [`${TRUST}\n/repo`, ['Trust', "Don't trust"], `${CONFIAS}\n/repo`, ['Confiar', 'No confiar']],
+  [`explorer: ${ONLY}\n/repo`, ['Trust and open', "Don't open"], `explorer: ${SOLO}\n/repo`, ['Confiar y abrir', 'No abrir']],
+];
+const UNKNOWN_CARDS = [
+  ['Pick one', ['Allow once', 'Deny']],
+  ['Allow Write? /w/a.txt', ['Allow once', 'Remember', 'Deny']],
+  ['Allow Write? /w/a.txt', ['Allow once', 'Allow once']],
+  ['Please Allow Write? /w/a.txt', ['Allow once', 'Deny']],
+  ['Trust?\n/repo', ['Trust', "Don't trust"]],
+  [`${TRUST} Really.\n/repo`, ['Trust', "Don't trust"]],
+  [`${TRUST}\n/repo`, ['Yes', 'No']],
+];
+const choicesOf = (root) => byTag(classed(root, 'choices')[0], 'BUTTON');
+
+test('a card the phone knows is in its language and answers with the agent’s own words', async (t) => {
+  const posts = [];
+  const session = { id: 's3', state: 'waiting', title: 'Port', cwd: '/w' };
+  const { root, sources, leaves } = page(t, [studio([session])], async (path, sent) => {
+    if (path === 'api/answer') posts.push(JSON.parse(sent.body));
+    return answer({ ok: true });
+  });
+  const view = app.conversation('m', 's3');
+  leaves.push(() => view.leave());
+  const stream = sources.find((s) => s.url.startsWith('api/session'));
+  app.useTexts(spanish, botCatalog);
+  for (const [title, options, heading, labels] of KNOWN_CARDS) {
+    for (const [i, option] of options.entries()) {
+      const id = `${title} ${i}`;
+      stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [{ id, method: 'select', title, options }] });
+      await settle();
+      assert.equal(classed(root, 'q')[0].textContent, heading);
+      assert.deepEqual(choicesOf(root).map(textOf), labels);
+      await choicesOf(root)[i].click();
+      await settle();
+      assert.deepEqual(posts.splice(0), [{ machine: 'm', session: 's3', id, value: option }]);
+      assert.ok(textOf(classed(root, 'trail')[0]).endsWith(` ${labels[i]}`), 'what was answered, as it was read');
+    }
+  }
+});
+
+test('a card the phone doesn’t know keeps its own text, and in English every one does', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's3', state: 'waiting', title: 'Port', cwd: '/w' });
+  const cards = [...UNKNOWN_CARDS.map((card) => [spanish, ...card]), ...KNOWN_CARDS.map((card) => [botCatalog, ...card])];
+  for (const [n, [catalog, title, options]] of cards.entries()) {
+    app.useTexts(catalog, botCatalog);
+    stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [{ id: `q${n}`, method: 'select', title, options }] });
+    await settle();
+    assert.equal(classed(root, 'q')[0].textContent, title);
+    assert.deepEqual(choicesOf(root).map(textOf), options);
+  }
+});
+
 test('denying an approval leaves «Denied · time», marked as a refusal', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's2', state: 'waiting', title: 'Other', cwd: '/work/b' });
   stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [{ id: 'q2', method: 'confirm', title: 'Run?', message: 'rm -rf build' }] });
@@ -6003,6 +6374,432 @@ test('the model sheet filters as the reader types, keeps only the provider heade
   assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'the sheet closes on the model it applied');
 });
 
+// A session's page whose Desktop requests and commands `on` answers by name;
+// `asked` is every one of them, `sheet` what is open over it.
+async function modelPage(t, { on = {}, entry = {}, machine = {}, state = {} } = {}) {
+  const asked = [];
+  const s1 = { id: 's1', state: 'working', title: 'Work', cwd: '/work/x', ...entry };
+  const env = page(t, [studio([s1], machine)], async (path, request) => {
+    if (path !== 'api/command' && path !== 'api/desktop') return answer({ ok: true, data: {} });
+    const body = JSON.parse(request.body);
+    const [name, params] = path === 'api/command' ? [body.command.type, body.command] : [body.method, body.params];
+    asked.push([name, params, body.session]);
+    const own = await on[name]?.(params, body.session);
+    if (own) return own;
+    if (name === 'get_available_models') return answer({ success: true, data: { models: nativeModels } });
+    return name === 'capabilities' ? answer({ ok: true, data: { methods: ['get_permission_mode', 'get_profile_binding', 'get_config', 'apply_profile'] } }) : answer({ ok: true, success: true, data: {} });
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.at(-1);
+  const says = async (more = {}) => {
+    stream.fire('snapshot', { messages: [], state: { isStreaming: true, model: nativeModels[0], ...state, ...more }, questions: [] });
+    await settled();
+  };
+  await says();
+  const chip = (name) => ofClass(env.root, 'cbar')[0].childNodes.find((b) => b.getAttribute('aria-label').startsWith(name));
+  const times = (name) => asked.filter(([method]) => method === name).length;
+  return { ...env, view, stream, says, asked, chip, times,
+    composer: byTag(env.root, 'TEXTAREA').find((n) => n.getAttribute('id') === 'composer'),
+    problem: () => ofClass(env.root, 'err').map(textOf).join(''),
+    body: () => sheetBodyOf(env),
+    lists: (more) => { app.state.machines = [studio([{ ...s1, ...more }], machine)]; view.machines(); },
+    async hears(record) { stream.fire('record', record); await settled(); },
+    async choose(name) {
+      await chip('Model').click();
+      await settled();
+      byTag(listRows(sheetBodyOf(env)).find((li) => rowName(li) === name), 'BUTTON')[0].click();
+      await settled();
+    } };
+}
+const nativeModels = [
+  { provider: 'openai', id: 'gpt-9', name: 'GPT-9' },
+  { provider: 'anthropic', id: 'opus', name: 'Opus' },
+  { provider: 'claude-bridge', id: 'opus', name: 'Opus' },
+  { provider: 'claude-code', id: 'opus', name: 'Opus of mine' },
+  { provider: 'google', id: 'gemini', name: 'Gemini' },
+  { provider: 'antigravity', id: 'gemini', name: 'Gemini of mine' },
+];
+const desktopEvent = (event, data = {}) => ({ type: 'extension_ui_request', id: 'u1', method: 'setWidget', widgetKey: 'gentle-desktop-rpc', widgetLines: [JSON.stringify({ event, data })] });
+
+test('Anthropic and Gemini by subscription are providers of the model list, told apart from the ones by API key', async (t) => {
+  const env = await modelPage(t);
+  await env.chip('Model').click();
+  await settled();
+  assert.deepEqual(shownHeads(env.body()), ['OpenAI', 'Claude', 'claude-bridge', 'Anthropic · subscription', 'Gemini', 'Gemini · subscription']);
+  await typed(env.body, 'subscription');
+  assert.deepEqual(shownRows(env.body()), ['Opus of mine', 'Gemini of mine'], 'found by the name people read');
+});
+
+test('a model that waits for the work to end closes its sheet, and the session says what it goes on with', async (t) => {
+  const choice = held(() => answer({ success: true, data: { waits: true } }));
+  const env = await modelPage(t, { on: { set_model: choice.answer } });
+  env.composer.value = 'half a thought';
+  await env.choose('Opus of mine');
+  assert.ok(env.body(), 'still asking');
+  env.lists({ nextModel: 'claude-code/opus' });
+  assert.equal(env.body(), undefined, 'it waits, and the session can be used');
+  assert.equal(textOf(env.chip('Model')), 'GPT-9 → Opus of mine');
+  assert.equal(env.chip('Model').getAttribute('aria-label'), 'Model: GPT-9. This session goes on with Opus of mine once its work ends. Change it');
+  choice.finish();
+  await settled();
+  assert.equal(textOf(env.chip('Model')), 'GPT-9 → Opus of mine', 'an answer that says it waits is no change');
+  await env.says({ model: nativeModels[3] });
+  env.lists({});
+  assert.equal(textOf(env.chip('Model')), 'Opus of mine');
+  assert.equal(env.composer.value, 'half a thought');
+  assert.equal(env.problem(), '');
+});
+
+test('the models have their names while another agent starts, and in what the session goes on with', async (t) => {
+  const env = await modelPage(t);
+  const details = async () => {
+    await buttonNamed(env.root, 'Details: machine, folder, model').click();
+    const said = textOf(env.body());
+    await document.fire('keydown', { key: 'Escape' });
+    return said;
+  };
+  await env.chip('Model').click();
+  await settled();
+  await document.fire('keydown', { key: 'Escape' });
+  // It says only the id until it is ready.
+  await env.says({ model: { provider: 'claude-code', id: 'opus', name: 'opus' } });
+  env.lists({ nextModel: 'antigravity/gemini' });
+  assert.equal(textOf(env.chip('Model')), 'Opus of mine → Gemini of mine');
+  assert.match(await details(), /Opus of mine.*Gemini of mine/s);
+  assert.doesNotMatch(await details(), /antigravity|\/gemini/);
+  // One the list doesn't have says what it can.
+  await env.says({ model: { provider: 'claude-code', id: 'new', name: 'new' } });
+  env.lists({ nextModel: 'claude-code/newer' });
+  assert.equal(textOf(env.chip('Model')), 'new → newer');
+  assert.match(await details(), /Anthropic · subscription · newer/);
+});
+
+test('a page opened while a model waits reads its name, once', async (t) => {
+  const env = await modelPage(t);
+  env.lists({ nextModel: 'antigravity/gemini' });
+  await settled();
+  assert.equal(textOf(env.chip('Model')), 'GPT-9 → Gemini of mine');
+  env.lists({ nextModel: 'claude-code/newer' });
+  await settled();
+  assert.equal(env.times('get_available_models'), 1);
+});
+
+test('a model that arrived isn’t one that waits', async (t) => {
+  const env = await modelPage(t);
+  env.lists({ nextModel: 'openai/gpt-9' });
+  assert.equal(textOf(env.chip('Model')), 'GPT-9');
+});
+
+test('the profiles’ list of models names them too', async (t) => {
+  const store = { status: 'ok', value: { active: 'work', profiles: { work: {} } } };
+  const env = await modelPage(t, { on: { get_config: () => answer({ ok: true, data: store }) } });
+  await env.chip('Profiles').click();
+  await settled();
+  await document.fire('keydown', { key: 'Escape' });
+  await env.says({ model: { provider: 'claude-code', id: 'opus', name: 'opus' } });
+  assert.equal(textOf(env.chip('Model')), 'Opus of mine');
+});
+
+test('a provider whose models are missing says why in the list, and where to sign in', async (t) => {
+  const command = 'agy acp --login --gemini-dir "/my state/gemini" --app-data-dir "../a"';
+  const signIn = 'Not signed in on studio. Sign in from the desktop app, then open this list again.';
+  let data = { models: nativeModels.slice(0, 2), unavailable: [
+    { provider: 'claude-code', why: 'Claude ended: too old a system' },
+    { provider: 'antigravity', why: 'Antigravity isn’t signed in.', signIn: true, command },
+  ] };
+  const env = await modelPage(t, { on: { get_available_models: () => answer({ success: true, data }) } });
+  await env.chip('Model').click();
+  await settled();
+  assert.deepEqual(shownHeads(env.body()), ['OpenAI', 'Claude', 'Anthropic · subscription', 'Gemini · subscription']);
+  const hints = () => ofClass(env.body(), 'grp').filter((grp) => !grp.hidden).flatMap((grp) => ofClass(grp, 'hint')).map(textOf);
+  assert.deepEqual(hints(), [
+    'Its models couldn’t be listed: Claude ended: too old a system',
+    signIn,
+  ]);
+  // Nothing to run, nor to sign in with: phone access does neither.
+  assert.deepEqual(byTag(env.body(), 'CODE'), []);
+  assert.doesNotMatch(textOf(env.body()), /acp --login/);
+  assert.equal(countLine(env.body()), '2 models', 'they are no models');
+  await typed(env.body, 'gemini');
+  assert.deepEqual(shownHeads(env.body()), ['Gemini · subscription']);
+  assert.equal(noMatch(env.body()).hidden, true);
+  await typed(env.body, 'gpt');
+  assert.deepEqual(shownHeads(env.body()), ['OpenAI']);
+  // Signed in: its models take the place, in the open list.
+  data = { models: nativeModels };
+  await env.hears({ type: 'available_models_changed' });
+  await clearField(env.body()).click();
+  assert.deepEqual(hints(), []);
+  assert.equal(countLine(env.body()), '6 models');
+  // With no other model it is all there is to read. An older server says it
+  // with the command alone.
+  data = { models: [], unavailable: [{ provider: 'claude-code', why: 'x', command: 'claude auth login' }] };
+  await env.hears({ type: 'available_models_changed' });
+  assert.deepEqual(hints(), [signIn]);
+  assert.deepEqual(byTag(env.body(), 'CODE'), []);
+});
+
+test('the list says that more models are on their way, until they come or can’t be listed', async (t) => {
+  const own = nativeModels.slice(0, 2);
+  let data = { models: own, loading: true };
+  const env = await modelPage(t, { on: { get_available_models: () => answer({ success: true, data }) } });
+  await env.chip('Model').click();
+  await settled();
+  assert.equal(countLine(env.body()), '2 models · loading more…');
+  await typed(env.body, 'gpt');
+  assert.equal(countLine(env.body()), '1 of 2 models · matching “gpt” · loading more…');
+  await clearField(env.body()).click();
+  data = { models: own, unavailable: [{ provider: 'claude-code', why: 'x' }] };
+  await env.hears({ type: 'available_models_changed' });
+  assert.equal(countLine(env.body()), '2 models');
+  // With none yet, it isn't an empty sheet.
+  data = { models: [], loading: true };
+  await env.hears({ type: 'available_models_changed' });
+  assert.equal(countLine(env.body()), '0 models · loading more…');
+  data = { models: nativeModels };
+  await env.hears({ type: 'available_models_changed' });
+  assert.equal(countLine(env.body()), '6 models');
+});
+
+test('an empty chat says so until there is a message', async (t) => {
+  const env = await modelPage(t);
+  const first = () => ofClass(env.root, 'first').length;
+  assert.equal(first(), 1);
+  const [line] = ofClass(env.root, 'first');
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'yolo' }));
+  await env.hears({ type: 'extension_ui_request', id: 'n', method: 'notify', message: 'started' });
+  assert.equal(ofClass(env.root, 'first')[0], line);
+  await env.says({ model: nativeModels[3] });
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'yolo' }));
+  assert.equal(first(), 1);
+  await env.hears({ type: 'message_start', message: { role: 'user', content: 'hi', timestamp: 1 } });
+  assert.equal(first(), 0);
+});
+
+test('a choice of model that fails later says why, by its answer or by the session’s records', async (t) => {
+  const refusedLate = { type: 'response', command: 'set_model', success: false, error: 'nobody is signed in' };
+  for (const byRecord of [true, false]) {
+    await t.test(byRecord ? 'record' : 'answer', async (t) => {
+      const choice = held(() => answer(byRecord ? { success: true, data: { waits: true } } : refusedLate));
+      const env = await modelPage(t, { on: { set_model: choice.answer } });
+      env.composer.value = 'half a thought';
+      await env.choose('Opus of mine');
+      env.lists({ nextModel: 'claude-code/opus' });
+      choice.finish();
+      await settled();
+      await env.says();
+      env.lists({});
+      if (byRecord) await env.hears(refusedLate);
+      assert.equal(env.problem(), 'The model wasn’t changed: nobody is signed in');
+      assert.equal(textOf(env.chip('Model')), 'GPT-9');
+      assert.equal(env.composer.value, 'half a thought');
+    });
+  }
+});
+
+test('a model whose place another choice took isn’t told as a failure', async (t) => {
+  const env = await modelPage(t);
+  await env.hears({ type: 'response', command: 'set_model', success: false, error: 'Another model was chosen instead' });
+  assert.equal(env.problem(), '');
+});
+
+test('a model refused at once says why in its sheet', async (t) => {
+  const env = await modelPage(t, { on: { set_model: () => answer({ success: false, error: 'no such model' }) } });
+  await env.choose('Gemini');
+  assert.equal(textOf(env.body()), 'no such model');
+});
+
+test('the efforts are asked again: another model has others', async (t) => {
+  let levels = ['off', 'high'];
+  const env = await modelPage(t, { state: { thinkingLevel: 'high' }, on: { get_available_thinking_levels: () => answer({ success: true, data: { levels } }) } });
+  const offered = async () => {
+    await env.chip('Effort').click();
+    await settled();
+    return byTag(env.body(), 'BUTTON').map(textOf);
+  };
+  assert.deepEqual(await offered(), ['off', 'high']);
+  levels = ['low', 'max'];
+  await env.says();
+  assert.deepEqual(await offered(), ['low', 'max']);
+});
+
+for (const [provider, expected] of [['claude-code', ['low', 'high', 'max']], ['antigravity', ['low', 'high', 'max']], ['openai', ['off', 'minimal', 'low', 'medium', 'high']]]) {
+  test(`when the efforts can’t be read, a model of ${provider} offers ${expected.join(', ')}`, async (t) => {
+    const thinkingLevelMap = { off: null, minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: 'max' };
+    const env = await modelPage(t, { state: { thinkingLevel: 'high', model: { provider, id: 'm', reasoning: true, thinkingLevelMap } }, on: { get_available_thinking_levels: () => answer({ success: false, error: 'no' }) } });
+    await env.chip('Effort').click();
+    await settled();
+    assert.deepEqual(byTag(env.body(), 'BUTTON').map(textOf), expected);
+  });
+}
+
+// The permission mode of the session, chosen from its bar.
+async function modeSheet(t, { mode = 'normal', provider = 'claude-code', methods = ['get_permission_mode', 'set_permission_mode'], set = () => answer({ ok: true, data: {} }) } = {}) {
+  const env = await modelPage(t, { state: { model: { ...nativeModels[0], provider } }, on: {
+    capabilities: () => answer({ ok: true, data: { methods } }),
+    get_permission_mode: () => answer({ ok: true, data: { mode } }),
+    set_permission_mode: set,
+  } });
+  const rows = () => byTag(env.body(), 'BUTTON').map((b) => ({ name: textOf(byTag(b, 'B')[0]), says: textOf(ofClass(b, 'd')[0]), on: b.getAttribute('aria-checked') === 'true', off: b.getAttribute('disabled') !== null }));
+  return { ...env, rows, open: async () => { await env.chip('Permission').click(); await settled(); } };
+}
+
+test('the permission mode is chosen for this session, and the bar says it', async (t) => {
+  const env = await modeSheet(t);
+  assert.equal(textOf(env.chip('Permission')), 'Normal');
+  await env.open();
+  assert.deepEqual(env.rows().map(({ name, on, off }) => [name, on, off]), [['Normal', true, false], ['Auto', false, false], ['YOLO', false, false], ['Super YOLO', false, false]]);
+  assert.match(textOf(env.body()), /only to this session/);
+  await byTag(env.body(), 'BUTTON')[2].click();
+  await settled();
+  assert.deepEqual(env.asked.filter(([name]) => name === 'set_permission_mode'), [['set_permission_mode', { mode: 'yolo' }, 's1']]);
+  assert.equal(textOf(env.chip('Permission')), 'YOLO');
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'the sheet closed');
+  // Changed on the computer, the bar follows it.
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'auto' }));
+  assert.equal(textOf(env.chip('Permission')), 'Auto');
+});
+
+test('a mode chosen elsewhere while this one is answered is the one the bar keeps', async (t) => {
+  const set = held(() => answer({ ok: true, data: {} }));
+  const env = await modeSheet(t, { set: set.answer });
+  await env.open();
+  const choosing = byTag(env.body(), 'BUTTON')[2].click(); // not awaited: its answer is held
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'yolo' }));
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'normal' }));
+  set.finish();
+  await choosing;
+  await settled();
+  assert.equal(textOf(env.chip('Permission')), 'Normal');
+});
+
+test('a mode Antigravity doesn’t have shows disabled, with why', async (t) => {
+  const env = await modeSheet(t, { provider: 'antigravity' });
+  await env.open();
+  assert.deepEqual(env.rows().map(({ off }) => off), [false, false, false, true]);
+  assert.equal(env.rows()[3].says, "Antigravity doesn't have it");
+});
+
+test('a mode the session refuses says why, and the bar keeps the one it has', async (t) => {
+  const env = await modeSheet(t, { set: () => answer({ error: 'Auto isn’t in your plan' }, 409) });
+  await env.open();
+  await byTag(env.body(), 'BUTTON')[1].click();
+  await settled();
+  assert.match(textOf(env.body()), /Auto isn’t in your plan/);
+  assert.equal(textOf(env.chip('Permission')), 'Normal');
+});
+
+test('a session that can’t change its mode has no control for it', async (t) => {
+  const env = await modeSheet(t, { methods: ['get_permission_mode'] });
+  assert.equal(env.chip('Permission'), undefined);
+});
+
+test('models that arrive later show in the open list, with what was searched kept', async (t) => {
+  let models = nativeModels.slice(0, 2);
+  const env = await modelPage(t, { on: { get_available_models: () => answer({ success: true, data: { models } }) } });
+  await env.hears({ type: 'available_models_changed' });
+  assert.equal(env.times('get_available_models'), 0, 'no list is open');
+  await env.chip('Model').click();
+  await settled();
+  await typed(env.body, 'opus');
+  assert.deepEqual(shownRows(env.body()), ['Opus']);
+  models = nativeModels;
+  await env.hears({ type: 'available_models_changed' });
+  assert.equal(searchField(env.body()).value, 'opus');
+  assert.deepEqual(shownRows(env.body()), ['Opus', 'Opus', 'Opus of mine']);
+});
+
+test('after a snapshot the permission mode and the profile are asked again, and the mode shows in Details', async (t) => {
+  let mode = 'super-yolo';
+  let profile = 'fable';
+  const env = await modelPage(t, { on: {
+    get_permission_mode: () => answer({ ok: true, data: { mode } }),
+    get_profile_binding: () => answer({ ok: true, data: { kind: 'explicit', profile } }),
+  } });
+  const details = async () => {
+    await buttonNamed(env.root, 'Details: machine, folder, model').click();
+    return textOf(env.body());
+  };
+  assert.match(await details(), /Permission modeSuper YOLO/);
+  mode = 'yolo';
+  profile = 'work';
+  await env.says();
+  assert.match(await details(), /Permission modeYOLO/, 'the one it really runs in');
+  assert.equal(textOf(env.chip('Profiles')), 'work');
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'normal' }));
+  assert.match(await details(), /Permission modeNormal/);
+  assert.equal(env.times('set_permission_mode'), 0);
+});
+
+test('a snapshot that comes while the session is being read has it read again', async (t) => {
+  const first = held(() => answer({ ok: true, data: { mode: 'normal' } }));
+  let reads = 0;
+  const env = await modelPage(t, { on: { get_permission_mode: () => ((reads += 1) === 1 ? first.answer() : answer({ ok: true, data: { mode: 'yolo' } })) } });
+  await env.says();
+  first.finish();
+  await settled();
+  await settled();
+  assert.equal(reads, 2);
+  await buttonNamed(env.root, 'Details: machine, folder, model').click();
+  assert.match(textOf(env.body()), /Permission modeYOLO/);
+});
+
+test('a profile chosen elsewhere shows on the chip, and its model is read', async (t) => {
+  let profile = 'fable';
+  const env = await modelPage(t, { on: { get_profile_binding: () => answer({ ok: true, data: { kind: 'explicit', profile } }), get_state: () => answer({ success: true, data: { model: nativeModels[profile === 'fable' ? 0 : 3] } }) } });
+  assert.equal(textOf(env.chip('Profiles')), 'fable');
+  profile = 'work';
+  await env.hears(desktopEvent('profile_binding_changed'));
+  assert.equal(textOf(env.chip('Profiles')), 'work');
+  await env.hears(desktopEvent('profile_applied'));
+  assert.equal(textOf(env.chip('Model')), 'Opus of mine');
+});
+
+test('why a session isn’t where its profile says names the provider as people do', async (t) => {
+  const env = await modelPage(t);
+  await env.hears({ type: 'extension_ui_request', id: 'profile', method: 'notify', message: 'claude-code/opus did not start: not signed in', notifyType: 'warning' });
+  await settled();
+  assert.match(textOf(ofClass(env.root, 'tx')[0]), /Anthropic · subscription · opus did not start: not signed in/);
+});
+
+test('a session put to sleep again says to choose another permission mode on the computer', async (t) => {
+  const why = 'it was put to sleep again: it refused the permission mode auto: no';
+  const env = await modelPage(t, { entry: { state: 'idle' }, state: { isStreaming: false }, on: { prompt: () => answer({ success: false, error: why }) } });
+  env.composer.value = 'go on';
+  await classed(env.root, 'composer')[0].fire('submit');
+  await settled();
+  assert.match(env.problem(), /it refused the permission mode auto: no.*Choose another permission mode for this session on the computer\./);
+  env.stream.fire('ended', { reason: why });
+  await settled();
+  assert.match(textOf(ofClass(env.root, 'ended')[0]), /Choose another permission mode for this session on the computer\./);
+});
+
+test('a session on Claude or Antigravity reads its machine’s profiles itself, and uses one', async (t) => {
+  const env = await modelPage(t, { entry: { agent: 'claude' }, on: {
+    capabilities: () => answer({ ok: true, data: { methods: ['get_profile_binding', 'apply_profile', 'get_config', 'set_config', 'save_profile', 'list_agent_definitions'] } }),
+    get_config: () => answer({ ok: true, data: { status: 'ok', value: { active: 'work', profiles: { work: { orchestrator: { model: 'claude-code/opus' } } } } } }),
+    apply_profile: () => answer({ ok: true, data: { status: 'applied', notes: [{ level: 'info', text: 'This session goes on with antigravity/gemini once its work ends.' }] } }),
+  } });
+  app.state.machines[0].sessions.push({ id: 'near', cwd: '/work/x' });
+  await env.chip('Profiles').click();
+  await settled();
+  await buttonNamed(env.body(), byTag(env.body(), 'BUTTON').find((b) => /^work/.test(textOf(b))).textContent).click();
+  await settled();
+  const [back] = ofClass(env.appEl, 'sheet-back');
+  await buttonNamed(back, 'Use in this session').click();
+  await settled();
+  for (const method of ['get_config', 'list_agent_definitions', 'save_profile', 'apply_profile']) {
+    assert.deepEqual([...new Set(env.asked.filter(([name]) => name === method).map(([, , session]) => session))], ['s1'], method);
+  }
+  assert.match(textOf(ofClass(back, 'told')[0]), /This session goes on with Gemini · subscription · gemini once its work ends\./);
+});
+
+test('a session that doesn’t read the profiles offers none, and no other one is asked', async (t) => {
+  const env = await modelPage(t, { on: { capabilities: () => answer({ ok: true, data: { methods: ['get_profile_binding', 'apply_profile'] } }) } });
+  assert.equal(env.chip('Profiles'), undefined);
+});
+
 // Profiles. A session on `studio` whose Gentle Shell answers as its Desktop
 // contract says (gentle-pi, docs/desktop-rpc.md): `shell` is its store, `on` what
 // it answers instead to a method, `asked` every request made of it.
@@ -6019,7 +6816,7 @@ const refusedWith = (code, message = code) => answer({ ok: false, error: { code,
 const lostAnswer = () => answer({ error: 'the session did not answer the request' }, 502);
 const saves = (asked) => asked.filter(([method, params]) => method === 'save_profile' && params.draft.config).map(([, params]) => params);
 const asksOf = (asked, wanted) => asked.filter(([method]) => method === wanted).map(([, params]) => params);
-async function profilesPage(t, { profiles, active = 'work', workflow, binding = { kind: 'explicit', profile: 'fable', origin: 'session' }, on = {}, sessions = 1, models = () => answer({ success: true, data: { models: profileModels } }) } = {}) {
+async function profilesPage(t, { profiles, active = 'work', workflow, binding = { kind: 'explicit', profile: 'fable', origin: 'session' }, on = {}, sessions = 1, commands = [], models = () => answer({ success: true, data: { models: profileModels } }) } = {}) {
   const shell = { active, workflow, binding, profiles: profiles ?? {
     work: { orchestrator: { model: OPUS, thinking: 'high' }, 'gentle-ai-worker': { model: OPUS, thinking: 'high', later: { kept: 1 } }, 'jd-fix-agent': { model: SOL, thinking: 'low' }, elsewhere: { model: 'x/y' } },
     fable: { orchestrator: { model: ASTRA, thinking: 'high', tier: 'fast' } },
@@ -6028,10 +6825,12 @@ async function profilesPage(t, { profiles, active = 'work', workflow, binding = 
   const env = page(t, [studio(Array.from({ length: sessions }, (_, i) => ({ id: `s${i + 1}`, state: 'idle', title: 'Work', cwd: '/work/x' })))], async (path, request) => {
     if (path === 'api/command') {
       const { command } = JSON.parse(request.body);
+      if (command.type === 'get_commands') return answer({ success: true, data: { commands: commands.map((name) => ({ name })) } });
       return command.type === 'get_available_models' ? models() : answer({ success: true, data: {} });
     }
     if (path !== 'api/desktop') return answer({ ok: true, data: {} });
     const { method, params } = JSON.parse(request.body);
+    if (method === 'capabilities') return gentleShellSays();
     asked.push([method, params]);
     const other = await on[method]?.(params, shell);
     if (other) return other;
@@ -6182,6 +6981,162 @@ test('a job sets all its agents, and one of them on its own; effort and inherit 
   await phone.tap('Save 2 changes');
   const [{ draft }] = saves(phone.asked);
   assert.deepEqual([draft.config['gentle-ai-worker'].thinking, draft.config['jd-fix-agent']], ['medium', { model: SOL }]);
+});
+
+const subscribed = [...profileModels, { provider: 'claude-code', id: 'opus', name: 'Opus of mine', reasoning: true }, { provider: 'antigravity', id: 'gemini', name: 'Gemini of mine' }];
+const withSubscriptions = { models: () => answer({ success: true, data: { models: subscribed } }) };
+const NO_REVIEWS = 'Antigravity can’t do reviews: it needs its tools to start, and a review has none.';
+const NO_RDD = 'With Antigravity as the orchestrator, RDD (Gentle AI’s code reviews) doesn’t run.';
+const isOff = (button) => button.getAttribute('disabled') === '';
+const timesSaid = (el, text) => textOf(el).split(text).length - 1;
+
+test('a profile offers Anthropic and Gemini by subscription to the orchestrator, to all and to each role, and only Anthropic to the reviews', async (t) => {
+  const phone = await profilesPage(t, withSubscriptions);
+  await phone.open('work', 'Orchestrator');
+  assert.deepEqual(shownHeads(phone.body()).slice(-2), ['Anthropic · subscription', 'Gemini · subscription']);
+  assert.equal(timesSaid(phone.body(), NO_REVIEWS), 0);
+  assert.equal(byTag(phone.body(), 'FORM').length, 0, 'no id is written by hand');
+  await phone.tap('Opus of mine');
+  assert.doesNotMatch(textOf(phone.body()), /claude-code/);
+  await phone.tap('Back to work');
+  await phone.tap('Explore');
+  assert.equal(isOff(phone.button('Gemini of mine')), false);
+  await phone.tap('Gemini of mine');
+  await phone.tap('Back to work');
+  await phone.tap('Review2 agents');
+  assert.equal(isOff(phone.button('Opus of mine')), false);
+  await phone.tap('Back to work');
+  await phone.tap('Save 2 changes');
+  const { config } = saves(phone.asked)[0].draft;
+  assert.deepEqual([config.orchestrator.model, config['gentle-ai-explore'].model], ['claude-code/opus', 'antigravity/gemini']);
+  await phone.tap('All agents');
+  assert.equal(timesSaid(phone.body(), NO_REVIEWS), 1);
+  assert.equal(isOff(phone.button('Gemini of mine')), false);
+  await phone.tap('Opus of mine');
+  assert.equal(phone.button('Opus of mine').getAttribute('aria-pressed'), 'true');
+  await phone.tap('Back to work');
+  assert.match(phone.says('All agents'), /^opus/);
+  assert.match(phone.says('Review2 agents'), /^opus/);
+});
+
+test('all the agents at once are offered only the efforts that every one’s model takes', async (t) => {
+  const taking = (...levels) => Object.fromEntries(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((level) => [level, levels.includes(level) ? level : null]));
+  const models = [{ provider: 'claude-code', id: 'opus', reasoning: true, thinkingLevelMap: taking('low', 'high', 'max') }, { provider: 'antigravity', id: 'gemini', reasoning: true, thinkingLevelMap: taking('low', 'high') }];
+  const known = { orchestrator: { model: 'claude-code/opus' }, 'gentle-ai-explore': { model: 'antigravity/gemini' } };
+  const phone = await profilesPage(t, { models: () => answer({ success: true, data: { models } }), profiles: { known, work: { ...known, 'gentle-ai-worker': { model: 'claude-code/gone' }, 'jd-fix-agent': { model: 'claude-code/gone' } } } });
+  const offered = () => byTag(ofClass(phone.body(), 'levels')[0], 'BUTTON').map(textOf).slice(1);
+  await phone.open('known', 'Orchestrator');
+  assert.deepEqual(offered(), ['low', 'high', 'max']);
+  await phone.tap('Back to known');
+  await phone.tap('All agents');
+  assert.deepEqual(offered(), ['low', 'high']);
+  await phone.tap('Back to known');
+  await phone.tap('Back to profiles');
+  await phone.open('work', 'Build2 agents');
+  assert.deepEqual(offered(), [], 'nobody here knows what it takes');
+  await phone.tap('Back to work');
+  await phone.tap('All agents');
+  assert.deepEqual(offered(), []);
+});
+
+test('the reviews show Antigravity’s models off, with why once over them, whatever is searched', async (t) => {
+  const phone = await profilesPage(t, { ...withSubscriptions, profiles: { work: { 'gentle-ai-explore': { model: 'antigravity/gemini' } } } });
+  await phone.open('work', 'Review2 agents');
+  for (const search of ['', 'gemini']) {
+    await typed(phone.body, search);
+    const group = ofClass(phone.body(), 'grp').filter((grp) => !grp.hidden).at(-1);
+    assert.equal(textOf(ofClass(group, 'eyebrow')[0]), 'Gemini · subscription');
+    assert.equal(timesSaid(group, NO_REVIEWS), 1);
+    assert.equal(timesSaid(phone.body(), NO_REVIEWS), 1);
+    assert.equal(shownRows(phone.body()).filter((name) => name === 'Gemini of mine').length, 1);
+    assert.equal(isOff(phone.button('Gemini of mine')), true);
+  }
+  assert.deepEqual(shownRows(phone.body()), ['review-refuter', 'review-validator', 'Gemini of mine'], 'under the agents, only them');
+  assert.equal(phone.button('Gemini of mine').getAttribute('aria-pressed'), 'false');
+});
+
+test('a review saved on Antigravity says on its row that it doesn’t work and why', async (t) => {
+  const phone = await profilesPage(t, { ...withSubscriptions, profiles: { work: { 'review-validator': { model: 'antigravity/gemini' } } } });
+  await phone.open('work');
+  assert.match(phone.says('Review2 agents'), new RegExp(NO_REVIEWS));
+  assert.equal(timesSaid(phone.body(), NO_REVIEWS), 1);
+  await phone.tap('Review2 agents');
+  assert.match(phone.says('review-validator'), new RegExp(NO_REVIEWS));
+  assert.doesNotMatch(phone.says('review-refuter'), new RegExp(NO_REVIEWS));
+  await phone.tap('review-validator');
+  const chosen = phone.button('Gemini of mine');
+  assert.deepEqual([isOff(chosen), chosen.getAttribute('aria-pressed')], [true, 'true']);
+  await phone.tap('Opus of mine');
+  await phone.tap('Back to Review');
+  await phone.tap('Back to work');
+  assert.equal(timesSaid(phone.body(), NO_REVIEWS), 0);
+});
+
+test('while the orchestrator is on Antigravity its row says that RDD doesn’t run, and nothing is blocked', async (t) => {
+  const phone = await profilesPage(t, { ...withSubscriptions, profiles: { work: { orchestrator: { model: 'antigravity/gemini' } } } });
+  await phone.open('work');
+  assert.ok(phone.says('Orchestrator').endsWith(NO_RDD), 'a saved one');
+  assert.ok(phone.button('Use in this session'));
+  await phone.tap('Orchestrator');
+  await phone.tap('Opus of mine');
+  await phone.tap('Back to work');
+  assert.equal(timesSaid(phone.body(), NO_RDD), 0);
+  await phone.tap('All agents');
+  await phone.tap('Gemini of mine');
+  assert.equal(timesSaid(phone.body(), NO_RDD), 1, 'as it is chosen');
+  await phone.tap('Back to work');
+  assert.ok(phone.says('Orchestrator').endsWith(NO_RDD));
+  await phone.tap('Full delegation');
+  assert.ok(phone.says('Orchestrator').endsWith(NO_RDD), 'it stays');
+  await phone.tap(textOf(ofClass(phone.back(), 'acts')[0].childNodes[1]));
+  assert.equal(saves(phone.asked)[0].draft.config.orchestrator.model, 'antigravity/gemini');
+});
+
+test('a machine without those models offers the ones it always did', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('work', 'All agents');
+  assert.doesNotMatch(textOf(phone.body()), /· subscription|Antigravity/);
+});
+
+test('models that arrive while a profile is edited are offered there', async (t) => {
+  let models = profileModels;
+  const phone = await profilesPage(t, { models: () => answer({ success: true, data: { models } }) });
+  await phone.open('work', 'Explore');
+  await typed(phone.body, 'opus');
+  models = [...profileModels, { provider: 'claude-code', id: 'opus', name: 'Opus of mine' }];
+  phone.sources.at(-1).fire('record', { type: 'available_models_changed' });
+  await settled();
+  assert.equal(phone.title(), 'Explore');
+  assert.equal(searchField(phone.body()).value, 'opus');
+  assert.ok(shownRows(phone.body()).includes('Opus of mine'));
+});
+
+test('a profile’s list of models says that more are on their way, until they come', async (t) => {
+  let data = { models: profileModels, loading: true };
+  const phone = await profilesPage(t, { models: () => answer({ success: true, data }) });
+  await phone.open('work', 'Explore');
+  const before = countLine(phone.body());
+  assert.match(before, /^\d+ models · loading more…$/);
+  data = { models: profileModels };
+  phone.sources.at(-1).fire('record', { type: 'available_models_changed' });
+  await settled();
+  assert.equal(phone.title(), 'Explore');
+  assert.equal(countLine(phone.body()), before.replace(' · loading more…', ''));
+});
+
+test('models that arrive while a profile is being read are offered once it is', async (t) => {
+  let models = profileModels;
+  const agents = held();
+  const phone = await profilesPage(t, { models: () => answer({ success: true, data: { models } }), on: { list_agent_definitions: agents.answer } });
+  await phone.open();
+  const opened = phone.tap('work');
+  models = [...profileModels, { provider: 'claude-code', id: 'opus', name: 'Opus of mine' }];
+  phone.sources.at(-1).fire('record', { type: 'available_models_changed' });
+  await settled();
+  agents.finish();
+  await opened;
+  await phone.tap('Explore');
+  assert.ok(shownRows(phone.body()).includes('Opus of mine'), 'the models of now');
 });
 
 test('Fast shows only where the model offers it, says what it costs, and saves', async (t) => {
@@ -6719,6 +7674,7 @@ test('an apply that ends after its session was left and entered again reaches th
       const phone = await phoneViews(t, lang, async (path, request) => {
         if (path === 'api/command') return answer({ success: true, data: { models: [] } });
         const { method, params, session } = JSON.parse(request?.body || '{}');
+        if (method === 'capabilities') return gentleShellSays();
         if (method === 'get_config') return answer({ ok: true, data: { status: 'ok', value: { active: 'fable', profiles: { fable: {}, work: {} } } } });
         if (method === 'get_profile_binding') return answer({ ok: true, data: { profile: bound[session] } });
         if (method === 'apply_profile') {
@@ -6761,6 +7717,7 @@ test('a profile read older than an apply doesn’t put the previous profile back
   const phone = await phoneViews(t, 'en-x-old-binding', async (path, request) => {
     if (path === 'api/command') return answer({ success: true, data: { models: [] } });
     const { method, params } = JSON.parse(request?.body || '{}');
+    if (method === 'capabilities') return gentleShellSays();
     if (method === 'get_config') return answer({ ok: true, data: { status: 'ok', value: { active: 'fable', profiles: { fable: {}, work: {} } } } });
     if (method === 'get_profile_binding') {
       const profile = uses;
@@ -6796,6 +7753,7 @@ test('a save that ends in another session of the machine clears its unsaved mark
   const phone = await phoneViews(t, 'en-x-save-other', async (path, request) => {
     if (path === 'api/command') return answer({ success: true, data: { models: [] } });
     const { method, params } = JSON.parse(request?.body || '{}');
+    if (method === 'capabilities') return gentleShellSays();
     if (method === 'get_config') return answer({ ok: true, data: { status: 'ok', value: { active: 'fable', profiles: { fable: {} } } } });
     if (method === 'get_profile_binding') return answer({ ok: true, data: { profile: 'fable' } });
     if (method === 'list_agent_definitions') return answer({ ok: true, data: { agents: [] } });
@@ -6853,6 +7811,7 @@ async function slashOf(t, { desktop = () => ({ ok: true, data: {} }), restart = 
   const sent = [];
   const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x', ...entry }])], async (path, req) => {
     const body = JSON.parse(req.body);
+    if (body.method === 'capabilities') return gentleShellSays();
     if (path === 'api/desktop' && !['list_sessions', 'switch_session'].includes(body.method)) return answer({ ok: true, data: {} });
     if (path === 'api/command' && /^get_/.test(body.command.type)) return answer({ success: true, data: {} });
     sent.push([path, body]);
@@ -8695,6 +9654,31 @@ test('Command center: who needs you is listed in the host’s order, answered th
   assert.match(textOf(c.root), /Nobody needs you/);
 });
 
+test('Command center: a card the phone knows is in its language, and one it doesn’t know as it came', async (t) => {
+  const [title, options, heading, labels] = KNOWN_CARDS[0];
+  const [other, others] = UNKNOWN_CARDS[1];
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'qa', title, options }), asks('b', 2, { id: 'qb', title: other, options: others })])]);
+  app.useTexts(spanish, botCatalog);
+  c.feed(boxed([asks('a', 1, { id: 'qa', title, options, asked: 1 }), asks('b', 2, { id: 'qb', title: other, options: others, asked: 1 })]));
+  assert.deepEqual(c.queue().map((row) => textOf(classed(row, 'ct')[0])), [heading, other]);
+  await c.tap(c.queue()[0]);
+  assert.equal(textOf(classed(c.panel(), 'q')[0]), heading);
+  assert.deepEqual(choicesOf(c.panel()).map(textOf), labels);
+  await c.tap(labels[1]);
+  c.feed(boxed([asks('b', 1, { id: 'qb', title: other, options: others }), doing('a', 'working')]));
+  assert.equal(textOf(classed(c.panel(), 'q')[0]), other);
+  assert.deepEqual(choicesOf(c.panel()).map(textOf), others);
+  await c.tap(others[0]);
+  assert.deepEqual(answersOf(c.posts).map(({ id, value }) => [id, value]), [['qa', options[1]], ['qb', others[0]]]);
+});
+
+test('Command center: a phone in Spanish reads the cards from the catalogs its page came with', async (t) => {
+  const { root, sources } = await phoneViews(t, 'es-AR-x-cards');
+  const [title, options, heading] = KNOWN_CARDS[0];
+  sources[0].fire('machines', [boxed([asks('a', 1, { id: 'qa', title, options })])]);
+  assert.equal(classed(classed(root, 'center-ask')[0], 'ct')[0].textContent, heading);
+});
+
 test('Command center: a press answers only the question on screen when it began, never as the next tap of a series', async (t) => {
   const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1' })])]);
   await c.tap(c.queue()[0]);
@@ -9395,6 +10379,7 @@ for (const [what, subagents, tasks] of [
     const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
     t.mock.method(globalThis, 'fetch', async (path, options) => {
       if (path.startsWith('api/session-details?')) return answer(subagents ? { subagents } : { error: 'unknown request' });
+      if (JSON.parse(options.body).method === 'capabilities') return gentleShellSays();
       const agents = ['running', 'completed', 'completed'].map((status, n) => ({ id: `a${n}`, agent: 'worker', status, lastStep: status, ...(!n && { activeTool: 'bash' }) }));
       return answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents } : {} });
     });
@@ -9409,12 +10394,53 @@ for (const [what, subagents, tasks] of [
   });
 }
 
+test('a subagent that waits for a permission is at work, and can be cancelled', async (t) => {
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path.startsWith('api/session-details?')) return answer({});
+    const { method, params } = JSON.parse(options.body);
+    asked.push([method, params]);
+    if (method === 'capabilities') return gentleShellSays();
+    return answer({ ok: true, success: true, data: method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'waiting' }, { id: 'a1', agent: 'worker', status: 'completed' }] } : {} });
+  });
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  const chip = all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:'));
+  assert.equal(textOf(chip), '1', 'the one at work');
+  await chip.click();
+  await settled();
+  const [cancel, ...others] = byTag(sheetBodyOf(env), 'BUTTON').filter((b) => textOf(b) === 'Cancel');
+  assert.deepEqual(others, []);
+  await cancel.click();
+  await settled();
+  assert.deepEqual(asked.filter(([method]) => method === 'cancel_subagent'), [['cancel_subagent', { id: 'a0' }]]);
+});
+
+test('a conversation’s subagents say their cost only when it is known', async (t) => {
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  const agents = [['completed', null], ['running', 0], ['completed', 0], ['completed', 0.27]]
+    .map(([status, cost], n) => ({ id: `a${n}`, agent: 'worker', status, lastStep: status, turns: 1, usage: { total: 5, cost } }));
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path.startsWith('api/session-details?')) return answer({ error: 'unknown request' });
+    if (JSON.parse(options.body).method === 'capabilities') return gentleShellSays();
+    return answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents } : {} });
+  });
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+  await settled();
+  const said = byTag(sheetBodyOf(env), 'LI').map((li) => classed(li, 'meta').map(textOf)[0]);
+  assert.deepEqual(said, ['1 turns', '1 turns', '1 turns · $0.000', '1 turns · $0.270']);
+});
+
 test('a conversation’s subagents are listed, and can be stopped, before their tasks arrive', async (t) => {
   const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
   let tell;
   t.mock.method(globalThis, 'fetch', async (path, options) => (path.startsWith('api/session-details?')
     ? new Promise((resolve) => { tell = () => resolve(answer({ subagents: [helper('a0', 'Worker 1', 'running', { task: 'Write the tests' })] })); })
-    : answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'running' }] } : {} })));
+    : JSON.parse(options.body).method === 'capabilities' ? gentleShellSays()
+      : answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'running' }] } : {} })));
   env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
   await settled();
   await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
@@ -9426,6 +10452,49 @@ test('a conversation’s subagents are listed, and can be stopped, before their 
   await settled();
   assert.deepEqual(classed(sheetBodyOf(env), 'run-task').map(textOf), ['Write the tests']);
   assert.equal(buttonNamed(sheetBodyOf(env), 'Cancel'), stop, 'the list isn’t drawn again');
+});
+
+// `pi_rpc::extensions`: the widget of the agents of `run_agent`.
+const runAgentsSay = (...agents) => ({ type: 'extension_ui_request', id: 'w', method: 'setWidget', widgetKey: 'gentle-run-agents',
+  ...(agents.length && { widgetLines: ['{}', JSON.stringify({ kind: 'event', event: 'agents_update', data: { agents: agents.map(([id, status]) => ({ id, agent: 'reviewer', status, lastStep: status })) } })] }) });
+
+test('the agents of run_agent are listed beside a conversation’s own, and each stops its own way', async (t) => {
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path.startsWith('api/session-details?')) return answer({});
+    const body = JSON.parse(options.body);
+    if (body.method === 'capabilities') return gentleShellSays();
+    if (body.method === 'cancel_subagent' || body.command?.type === 'prompt') asked.push(body.params || body.command);
+    return answer({ ok: true, success: true, data: body.method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'running' }] } : {} });
+  });
+  const chip = () => all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:'));
+  const count = () => chip().getAttribute('aria-label');
+  const rows = () => byTag(sheetBodyOf(env), 'LI').map((li) => textOf(li).match(/^(worker|reviewer)(running|completed|cancelled)/)?.slice(1).join(' '));
+  const stops = () => all(sheetBodyOf(env)).filter((n) => n.tagName === 'BUTTON' && textOf(n) === 'Cancel');
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  assert.equal(count(), 'Subagents: 1');
+  env.stream.fire('record', runAgentsSay(['agent-1', 'running'], ['agent-2', 'completed']));
+  await settled();
+  assert.equal(count(), 'Subagents: 3');
+  await chip().click();
+  await settled();
+  assert.deepEqual(rows(), ['worker running', 'reviewer running', 'reviewer completed']);
+  assert.equal(stops().length, 2);
+  await stops()[1].click();
+  await settled();
+  await stops()[0].click();
+  await settled();
+  assert.deepEqual(asked, [{ type: 'prompt', message: '/gentle-run-agents:stop agent-1' }, { id: 'a0' }]);
+  // It says so once it stopped.
+  env.stream.fire('record', runAgentsSay(['agent-1', 'cancelled'], ['agent-2', 'completed']));
+  await settled();
+  assert.deepEqual(rows(), ['worker running', 'reviewer cancelled', 'reviewer completed']);
+  // Another conversation has none.
+  env.stream.fire('record', runAgentsSay());
+  await settled();
+  assert.equal(count(), 'Subagents: 1');
 });
 
 test('Command center: a chosen subagent says what it needs, was asked, did and got, and what is written names it to its session', async (t) => {
@@ -9802,7 +10871,7 @@ test('Command center: a session’s card says what it was asked, did and said, i
   for (const id of ['w', 'i', 'z']) {
     await c.tap(c.row(id));
     assert.deepEqual(parts(c.panel()), ['What it was last asked', 'What it did lately', 'What it last said', 'Its to-do', 'Its subagents'], id);
-    for (const text of ['Fix the build', 'Read src/a.rs', 'Bash make', 'One line is missing.', 'Worker 1', 'big-1 · high', '4,150 / 200,000 · 2%']) {
+    for (const text of ['Fix the build', 'Read src/a.rs', 'Bash make', 'One line is missing.', 'Worker 1', 'big-1 · high', `${(4150).toLocaleString()} / ${(200000).toLocaleString()} · 2%`]) {
       assert.ok(textOf(c.panel()).includes(text), `${id}: ${text}`);
     }
   }
@@ -9876,9 +10945,9 @@ test('Command center: a subagent’s card says what it runs on, spent and took, 
   await c.tap(c.row('z'));
   await c.tap(classed(c.panel(), 'subagent')[0]);
   const rows = () => classed(c.panel(), 'kv').map((row) => row.childNodes.map(textOf).join(': '));
-  assert.deepEqual(rows(), ['Model: lab/big-1 · high', 'Tokens: 34,210', 'Cost: $0.270', 'Time: 1m 5s', 'Turns: 3', 'Tools used: 7']);
+  assert.deepEqual(rows(), ['Model: lab/big-1 · high', `Tokens: ${(34210).toLocaleString()}`, 'Cost: $0.270', 'Time: 1m 5s', 'Turns: 3', 'Tools used: 7']);
   assert.match(textOf(c.panel()), /What it did isn’t known here/);
-  c.details['z/w1'] = { subagent: { ...one, needs: 'nothing' } };
+  c.details['z/w1'] = { subagent: { ...one, needs: 'nothing', cost: null } };
   await c.tap(buttonNamed(c.panel(), 'Back to “Talk z”') || 'See “Talk z”');
   await c.tap(classed(c.panel(), 'subagent')[0]);
   assert.deepEqual(rows(), []);
@@ -10063,4 +11132,185 @@ test('Command center: what was written for a new session waits, unsent, in the o
   assert.deepEqual(posts, ['api/open'], 'nothing was sent');
   v.go('#/');
   assert.equal(byTag(classed(root, 'thumbs')[0], 'LI').length, 0, 'and is for no other');
+});
+
+test('a new session opens without a choice of what runs it: its profile decides', async (t) => {
+  const asked = [];
+  const { root, sources, go } = await phoneViews(t, 'en-x-new', (path, options) => {
+    asked.push(path.split('?')[0]);
+    if (path.startsWith('api/browse?')) return answer({ path: '/work', entries: [] });
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    assert.deepEqual(JSON.parse(options.body), { machine: 'm', cwd: '/work' });
+    return answer({ session: 'n1' });
+  });
+  sources[0].fire('machines', [studio([])]);
+  go('#/machines');
+  await settled();
+  assert.equal(byTag(root, 'UL').filter((ul) => ul.getAttribute('role') === 'radiogroup').length, 1, 'only the machines');
+  await buttonNamed(root, 'Start in work').click();
+  await settled();
+  assert.ok(asked.includes('api/open'));
+  assert.ok(!asked.includes('api/agents'));
+});
+
+test('a workspace adds an agent as any other, and no row says what runs it', async (t) => {
+  const opened = [];
+  const saved = [{ name: 'Web', root: '/web', color: 'teal' }];
+  const { root, sources, go, follow } = await phoneViews(t, 'en-x-add', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: saved });
+    opened.push([path, JSON.parse(options.body)]);
+    return answer({ session: 'n1' });
+  });
+  sources[0].fire('machines', [studio([{ id: 'agy', cwd: '/web', title: 'Talk', state: 'idle', agent: 'antigravity' }], { sessionsKnown: true })]);
+  go('#/spaces');
+  await nextTurn();
+  await follow(workspaceLink(root, 'Web'));
+  await settled();
+  assert.doesNotMatch(textOf(linkByHref(root, '#/s/m/agy')), /Antigravity/);
+  await buttonNamed(root, 'Add agent').click();
+  const choices = all(root).filter((n) => n.getAttribute?.('role') === 'menuitem');
+  assert.equal(textOf(choices[0]), 'Agent');
+  assert.equal(choices.length, 2, 'an agent or a terminal');
+  await choices[0].click();
+  await settled();
+  assert.deepEqual(opened, [['api/open', { machine: 'm', cwd: '/web' }]]);
+});
+
+test('Command center: a new session starts without a choice of agent, and no row says what runs one', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { agent: 'claude' }), doing('i', 'working')])]);
+  await settled();
+  assert.doesNotMatch(textOf(c.row('w')), /Claude/);
+  await c.tap(classed(c.root, 'center-pick')[0]);
+  await byTag(sheetBodyOf(c), 'BUTTON').find((b) => textOf(b).startsWith('w')).click();
+  await settled();
+  assert.equal(classed(c.root, 'center-pick').length, 1);
+  await c.write('build it');
+  await c.tap('Send');
+  assert.deepEqual(c.posts[0], ['api/open', { machine: 'm', cwd: '/w/w' }]);
+});
+
+test('a session that is over starts again in its folder, whatever ran it', async (t) => {
+  const env = await agentScreen(t, { methods: [], entry: { agent: 'claude' } });
+  env.sources.at(-1).fire('ended', { reason: 'closed' });
+  await settled();
+  await byTag(ofClass(env.root, 'ended')[0], 'BUTTON')[0].click();
+  await settled();
+  assert.deepEqual(env.opened, [{ machine: 'm', cwd: '/work/x' }]);
+});
+
+// A session's screen whose agent announces `methods` and answers a command
+// with what `on` says of it.
+async function agentScreen(t, { methods, on = {}, entry = {} }) {
+  const asked = [];
+  const opened = [];
+  const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x', ...entry }])], async (path, req) => {
+    const body = JSON.parse(req.body);
+    if (path === 'api/open') opened.push(body);
+    if (path === 'api/desktop') {
+      asked.push(body.method);
+      return body.method === 'capabilities' ? (typeof methods === 'function' ? methods() : answer({ ok: true, data: { methods } })) : answer({ ok: true, data: {} });
+    }
+    const type = body.command?.type;
+    if (type) asked.push(type === 'prompt' ? body.command.message : type);
+    return on[type] ? answer({ type: 'response', success: false, error: on[type] }) : answer({ success: true, data: {}, session: 'n1', _path: path, _body: body });
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const says = async () => {
+    env.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false, model: { id: 'opus', name: 'Opus' }, thinkingLevel: 'high' }, questions: [] });
+    await settled();
+  };
+  await says();
+  const chips = () => ofClass(env.root, 'cbar')[0].childNodes.map((b) => b.getAttribute('aria-label').split(/[: ]/)[0]);
+  return { ...env, asked, opened, says, chips, chip: (name) => ofClass(env.root, 'cbar')[0].childNodes.find((b) => b.getAttribute('aria-label').startsWith(name)) };
+}
+
+test('a session shows only what its agent announces, and is never asked for the rest', async (t) => {
+  const env = await agentScreen(t, { methods: ['capabilities', 'get_snapshot', 'list_subagents', 'cancel_subagent'], entry: { agent: 'claude' } });
+  assert.doesNotMatch(textOf(ofClass(env.root, 'convhead')[0]), /Claude/);
+  assert.deepEqual(env.chips(), ['Model', 'Effort', 'Context', 'Subagents']);
+  assert.deepEqual(env.asked.filter((name) => !name.startsWith('get_s')), ['capabilities', 'list_subagents']);
+  // Without past conversations to list, `/resume` is a message like any other.
+  const field = byTag(env.root, 'TEXTAREA').find((n) => n.getAttribute('id') === 'composer');
+  field.value = '/resume';
+  await classed(env.root, 'composer')[0].fire('submit');
+  await settled();
+  assert.equal(env.asked.at(-1), '/resume');
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
+});
+
+test('Gentle Shell keeps every control, unnamed, and a lost announcement is asked for again', async (t) => {
+  let lost = true;
+  const methods = ['list_subagents', 'list_jobs', 'get_changes', 'get_profile_binding', 'get_config'];
+  const env = await agentScreen(t, { methods: () => (lost ? answer({ error: 'no answer' }, 502) : answer({ ok: true, data: { methods } })) });
+  const every = ['Model', 'Effort', 'Context', 'Profiles', 'Subagents', 'Background', 'Changes'];
+  assert.doesNotMatch(textOf(ofClass(env.root, 'convhead')[0]), /Gentle Shell/);
+  assert.deepEqual(env.chips(), every);
+  assert.ok(!env.asked.includes('list_jobs'), 'nothing it has not announced');
+  lost = false;
+  await env.says();
+  assert.deepEqual(env.chips(), every);
+  for (const method of methods.slice(0, 4)) assert.ok(env.asked.includes(method), method);
+});
+
+test('a control goes once its session says it doesn’t know the command, and stays after any other failure', async (t) => {
+  const env = await agentScreen(t, { methods: [], on: { get_session_stats: 'Unknown command: get_session_stats', set_thinking_level: 'Unknown command: set_thinking_level', get_available_models: 'no network' } });
+  assert.deepEqual(env.chips(), ['Model', 'Effort']);
+  await env.chip('Effort').click();
+  await settled();
+  await byTag(sheetBodyOf(env), 'BUTTON')[0].click();
+  await settled();
+  await env.chip('Model').click();
+  await settled();
+  assert.deepEqual(env.chips(), ['Model']);
+});
+
+test('Stats asks a session that announces the usage, and none that doesn’t', async (t) => {
+  const asked = [];
+  const { root, sources, go } = await phoneViews(t, 'en-x-stats', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    const { session, method } = JSON.parse(options.body);
+    asked.push([session, method]);
+    if (method === 'capabilities') return answer({ ok: true, data: { methods: session === 'gs' ? ['get_subscription_usage'] : ['capabilities'] } });
+    return answer({ ok: true, data: { providers: [{ provider: 'openai', limits: [] }] } });
+  });
+  sources[0].fire('machines', [studio([{ id: 'cc', state: 'working' }, { id: 'gs', state: 'idle' }]),
+    studio([{ id: 'only', state: 'idle' }], { id: 'far', host: false })]);
+  go('#/stats');
+  await settled();
+  assert.deepEqual(asked.toSorted(), [['cc', 'capabilities'], ['gs', 'capabilities'], ['gs', 'get_subscription_usage'], ['only', 'capabilities']]);
+  assert.match(textOf(root), /OpenAI/);
+  assert.match(textOf(root), /No subscription usage reported/);
+});
+
+test('Stats goes on to the next session when one fails, and tells why only when none answers', async (t) => {
+  const usage = ['get_subscription_usage'];
+  const fails = (why) => answer({ ok: false, error: { message: why } });
+  const { root, sources, go } = await phoneViews(t, 'en-x-stats-fails', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    const { session, method } = JSON.parse(options.body);
+    if (session.startsWith('lost')) return fails(`${session} is gone`);
+    if (method === 'capabilities') return answer({ ok: true, data: { methods: session === 'none' ? [] : usage } });
+    if (session === 'broken') return fails('broken has none');
+    return answer({ ok: true, data: { providers: [{ provider: session === 'gs' ? 'openai' : 'anthropic', limits: [] }] } });
+  });
+  const sessions = (...ids) => ids.map((id) => ({ id, state: 'idle' }));
+  const shown = async (machine, ...ids) => {
+    sources[0].fire('machines', [studio(sessions(...ids), { id: machine, host: false })]);
+    go('#/machines');
+    await settled();
+    go('#/stats');
+    await settled();
+    return textOf(root);
+  };
+  assert.match(await shown('a', 'lost', 'gs'), /OpenAI/);
+  assert.match(await shown('b', 'broken', 'gs'), /OpenAI/);
+  const refused = await shown('c', 'lost', 'none');
+  assert.match(refused, /No subscription usage reported/);
+  assert.doesNotMatch(refused, /is gone/);
+  const lost = await shown('d', 'lost', 'lost2');
+  assert.match(lost, /lost is gone/);
+  assert.doesNotMatch(lost, /lost2/);
+  // One that has it and can't say it isn't one without it.
+  assert.match(await shown('e', 'broken', 'none'), /broken has none/);
 });

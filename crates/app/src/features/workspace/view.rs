@@ -610,6 +610,7 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
                         title_button("new-tab", IconName::Plus)
+                            .debug_selector(|| "title-new-tab".into())
                             .action_tooltip(
                                 language::text(cx, "workspace.tabs.new"),
                                 &NewTab,
@@ -1466,6 +1467,10 @@ pub(super) mod tests {
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
                     home: None,
+                    welcomed: Default::default(),
+                    default_model_read: None,
+                    checking_setup: false,
+                    rails_motion: Default::default(),
                     command_center: None,
                     overlay: None,
                     floating_terminal: None,
@@ -1521,6 +1526,7 @@ pub(super) mod tests {
                     selected_machine: None,
                     tab_remote_roots: HashMap::new(),
                     remote_closed: Default::default(),
+                    resuming_there: Vec::new(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: Vec::new(),
@@ -1859,6 +1865,7 @@ done
                     session: None,
                     title: Some("kept".into()),
                     served: Some("kept".into()),
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -3144,6 +3151,7 @@ exec /bin/cat >/dev/null
                             session: None,
                             title: None,
                             served: None,
+                            agent: None,
                         }),
                         pinned: false,
                         focused: 0,
@@ -3256,6 +3264,82 @@ exec /bin/cat >/dev/null
         let status = command.status().expect("run isolated menu test");
         assert!(status.success(), "isolated menu test failed: {status}");
         true
+    }
+
+    /// The shown tab is restored while the window is still being built: the
+    /// notice of a folder that's gone must wait for the window's root, or the
+    /// app closes at every launch (#1476).
+    #[gpui::test]
+    fn a_launch_restores_a_terminal_whose_folder_is_gone(cx: &mut TestAppContext) {
+        use crate::features::workspaces::{SavedPane, SavedState, SavedTab, SavedWorkspace, save};
+        use gpui_kit::component::WindowExt as _;
+
+        if isolated(
+            "features::workspace::view::tests::a_launch_restores_a_terminal_whose_folder_is_gone",
+        ) {
+            return;
+        }
+        let root = std::env::temp_dir();
+        crate::features::setup::mark_done();
+        save(&SavedState {
+            workspaces: vec![SavedWorkspace {
+                name: "shop".into(),
+                root: root.clone(),
+                tabs: vec![SavedTab {
+                    layout: PaneTree::Leaf(SavedPane {
+                        kind: PaneKind::Terminal,
+                        cwd: root.join("deleted"),
+                        path: None,
+                        session: None,
+                        agent: None,
+                        title: None,
+                        served: None,
+                    }),
+                    pinned: false,
+                    focused: 0,
+                    stamps: Default::default(),
+                }],
+                active_tab: 0,
+                last_active: 0,
+                badge: Default::default(),
+                sidebar_expanded: true,
+                project_group: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::Terminal,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                })),
+                ..Default::default()
+            });
+        });
+        // Opened with its folder: a plain launch shows the Command center.
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(Some(root), None, None, window, cx))
+            })
+        });
+        let (handle, workspace) = cx.foreground_executor().block_test(opening).unwrap();
+        cx.update(|cx| {
+            handle.update(cx, |_, window, cx| {
+                assert_eq!(workspace.read(cx).panes.len(), 1);
+                assert_eq!(window.notifications(cx).len(), 1);
+            })
+        })
+        .unwrap();
     }
 
     #[cfg(unix)]
@@ -3565,7 +3649,72 @@ exec /bin/cat >/dev/null
         });
     }
 
+    /// An agent in a turn it has not told of yet has a message queued that
+    /// goes with it: closing its tab or quitting asks first, as in one seen.
     #[cfg(unix)]
+    #[gpui::test]
+    fn an_agent_in_a_turn_not_seen_yet_is_asked_about(cx: &mut TestAppContext) {
+        if isolated_with_shell(
+            "features::workspace::view::tests::an_agent_in_a_turn_not_seen_yet_is_asked_about",
+            true,
+        ) {
+            return;
+        }
+        use crate::features::session::InertTestBackend;
+        use std::time::{Duration, Instant};
+        let script = r#"while IFS= read -r line; do
+  id=${line##*'"id":"'}
+  id=${id%%'"'*}
+  case "$line" in
+    *'"message":"go"'*)
+      printf '{"type":"queue_update","steering":["go"],"followUp":[]}\n'
+      data='{"disposition":"queued"}' ;;
+    *) data='{"isStreaming":true}' ;;
+  esac
+  printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
+done"#;
+        let spec = pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        let session = cx.update(|window, cx| {
+            cx.set_global(InertTestBackend(Default::default()));
+            ws.update(cx, |ws, cx| {
+                let root = std::env::temp_dir();
+                ws.open_tab(PaneKind::Agent, root, None, None, window, cx);
+                ws.active_session().expect("the agent's tab")
+            })
+        });
+        session.update_in(&mut cx, |view, window, cx| {
+            view.start_stand_in(&spec, window, cx);
+            assert!(!view.in_turn());
+            view.send_message("go", window, cx).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !session.read_with(&cx, |view, _| view.in_turn()) {
+            assert!(Instant::now() < deadline, "the message was never queued");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let agent = ws.active_session();
+                let pane = ws.panes.iter().find(|(_, pane)| pane.session == agent);
+                let pane = *pane.unwrap().0;
+                assert!(!ws.panes[&pane].running, "nothing says it works yet");
+                assert_eq!(ws.busy_titles([pane], cx).len(), 1);
+                assert!(!ws.may_close(window, cx));
+            });
+        });
+        session.update(&mut cx, |view, _| view.shutdown_backend());
+    }
+
     pub(crate) fn settings_capture_window(
         cx: &mut TestAppContext,
     ) -> (
@@ -4311,6 +4460,10 @@ exec /bin/cat >/dev/null
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
                         home: None,
+                        welcomed: Default::default(),
+                        default_model_read: None,
+                        checking_setup: false,
+                        rails_motion: Default::default(),
                         command_center: None,
                         overlay: None,
                         floating_terminal: None,
@@ -4367,6 +4520,7 @@ exec /bin/cat >/dev/null
                         selected_machine: None,
                         tab_remote_roots: HashMap::new(),
                         remote_closed: Default::default(),
+                        resuming_there: Vec::new(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         recent_folders: Vec::new(),

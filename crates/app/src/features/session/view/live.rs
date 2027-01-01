@@ -25,12 +25,16 @@ pub(in crate::features::session) struct Live {
     /// Spans in `tools` and `thinking` still running (their labels show tenths).
     pub(super) open_spans: usize,
     pub(in crate::features::session) pending: Option<Pending>,
+    /// Since when the agent is in a turn it has not told of yet: it queued a
+    /// message for it. The tab is busy with it as with one it sees.
+    pub(in crate::features::session) unseen: Option<Instant>,
     /// Live skill invocations the app confirmed against the command it sent,
     /// by transcript index. Only these collapse; see [`ConfirmedSkill`].
     pub(in crate::features::session) skills: HashMap<usize, ConfirmedSkill>,
     /// Keyboard highlight of the front dialog, by dialog id.
     pub(super) dialog_cursor: Option<(String, usize)>,
     pub(in crate::features::session) model_picker: bool,
+    pub(in crate::features::session) welcome_picker: bool,
     /// Whether the composer's profile switch is open.
     pub(in crate::features::session) profile_picker: bool,
     pub(in crate::features::session) history_picker: bool,
@@ -188,7 +192,7 @@ pub(in crate::features::session) struct Pending {
     /// Nothing was in flight when it was sent: only then can its echo be
     /// told apart as a skill invocation.
     pub(in crate::features::session) idle: bool,
-    pub(super) since: Instant,
+    pub(in crate::features::session) since: Instant,
     /// Pi answered the `prompt` request.
     pub(super) acked: Option<Instant>,
     /// Pi reported the agent running.

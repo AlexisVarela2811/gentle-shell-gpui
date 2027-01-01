@@ -148,7 +148,7 @@ impl PaletteView {
                     group: language::text(cx, "palette.group.workspaces"),
                     action: PaletteAction::SwitchWorkspace(w.index),
                     pending: false,
-                    workspace: Some(w.index),
+                    workspace: Some(w.id),
                     current: w.current,
                 }
             })
@@ -237,11 +237,7 @@ impl PaletteView {
         };
         let found = |text: &str| fuzzy_score(&self.needle.lower, text).is_some();
         let mut rows = Vec::new();
-        for machine in state
-            .machines()
-            .iter()
-            .filter(|machine| gentle_core::remote_machines::in_machines(&machine.saved))
-        {
+        for machine in state.other_machines() {
             let name = &machine.saved.name;
             let named = found(name);
             let sessions: Vec<_> = machine
@@ -451,7 +447,7 @@ impl PaletteView {
 #[cfg(test)]
 mod tests {
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-    use gpui_kit::{Entity, KeyBinding, TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, KeyBinding, Task, TestAppContext, VisualTestContext};
 
     use std::path::PathBuf;
 
@@ -475,7 +471,7 @@ mod tests {
             tabs: Vec::new(),
             commands: Vec::new(),
             workspaces,
-            recent,
+            recent: Task::ready(recent),
             root: std::env::temp_dir(),
             category,
             tab_layout: TabLayout::Horizontal,
@@ -520,6 +516,65 @@ mod tests {
                 ("B".into(), PaletteAction::SwitchWorkspace(1)),
             ]
         );
+    }
+
+    /// Issue #1235: a refreshed list without the workspace being renamed ends
+    /// the rename and gives the keyboard to the search field; one that still
+    /// has it leaves the field typing.
+    #[gpui::test]
+    fn a_rename_ends_with_its_workspace(cx: &mut TestAppContext) {
+        let row = |index: usize, id: u64| WorkspaceRow {
+            id,
+            index,
+            name: format!("w{id}"),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let rows = vec![row(0, 10), row(1, 11), row(2, 12)];
+        let (view, cx) = open(cx, Category::Workspaces, rows, Vec::new());
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = ran.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        // The field open on 12, then a refresh with `rows`.
+        let refresh_renaming = |rows: Vec<WorkspaceRow>, cx: &mut VisualTestContext| {
+            view.update_in(cx, |this, window, cx| this.start_rename(12, window, cx));
+            draw(cx);
+            view.update_in(cx, |this, window, cx| this.set_workspaces(rows, window, cx));
+            draw(cx);
+        };
+
+        refresh_renaming(vec![row(0, 10), row(1, 12)], cx);
+        cx.simulate_input("New");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(query(&view, cx), "", "the field kept the keyboard");
+        assert_eq!(
+            ran.borrow_mut().drain(..).collect::<Vec<_>>(),
+            [PaletteAction::RenameWorkspace {
+                id: 12,
+                name: "New".into()
+            }]
+        );
+
+        refresh_renaming(vec![row(0, 10), row(1, 11)], cx);
+        cx.simulate_input("w1");
+        assert_eq!(query(&view, cx), "w1", "the search field has the keyboard");
+        // From Create workspace “w1” to w10.
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(*ran.borrow(), [PaletteAction::SwitchWorkspace(0)]);
     }
 
     /// Recent folders follow the workspaces in their own group, most recent
@@ -633,7 +688,7 @@ mod tests {
             cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
                 seen.borrow_mut().push(match event {
                     PaletteEvent::Run(action) => Some(action.clone()),
-                    PaletteEvent::Close => None,
+                    PaletteEvent::RenameClosed | PaletteEvent::Close => None,
                 });
             })
             .detach();

@@ -6,8 +6,9 @@
 //! (`list_agent_definitions`), Gentle Shell's own status (`get_status`),
 //! background-subagents policy (`get_background_subagents`,
 //! `set_background_subagents`), sign-ins (`get_auth_status`) and the
-//! anonymous-usage-telemetry consent (`get_telemetry`, `set_telemetry`), and
-//! the tab's own credentials reload (`reload_credentials`). Each method is used
+//! anonymous-usage-telemetry consent (`get_telemetry`, `set_telemetry`), the
+//! dictation settings (`voice_settings`, `voice_set_settings`) and microphone
+//! test (`voice_test_start`, `voice_test_stop`), and the tab's own credentials reload (`reload_credentials`). Each method is used
 //! only when `capabilities` advertises it; otherwise the caller keeps its own
 //! path (session files, the stats file scan, the npm registry, the agent
 //! files and Pi's `settings.json`, no status, the policy files and
@@ -19,9 +20,9 @@
 //! is answered once, as an outcome for its ticket that the screen takes.
 //! A `session_switching` answer means a switch was in flight: nothing was
 //! done, so screen requests are queued again (a few times) instead of failing.
-//! The default-model read never retries. Of these methods only
-//! `telemetry_changed` is pushed by the server, and it is kept here for the
-//! screen to re-render from.
+//! The default-model read never retries. The server
+//! pushes only `telemetry_changed` and `voice_microphone`, which are kept here
+//! for their screens to re-render from.
 
 use std::collections::VecDeque;
 
@@ -31,15 +32,18 @@ use pi_rpc::desktop_rpc::{
     DesktopErrorCode, DesktopEvent, DesktopMethod, DesktopRecord, DesktopResponse, DesktopRpcError,
     DesktopSession, ListSessionsQuery, ReloadCredentials, SessionList, SessionsScope,
     SetBackgroundSubagentsResult, ShellStatus, StatsRange, StatsScope, SwitchSessionResult,
-    Telemetry, UpdateStatus, UsageStats,
+    Telemetry, UpdateStatus, UsageStats, VoiceMicrophoneUpdate, VoiceSettings, VoiceSettingsChange,
 };
 
 use super::Send;
 use crate::shared::language;
 
-/// The one event these methods have: the telemetry policy changed outside
+/// The telemetry policy changed outside
 /// this channel, with exactly the `get_telemetry` payload.
 const TELEMETRY_CHANGED: &str = "telemetry_changed";
+
+/// The microphones and the running microphone test, for the Dictation page.
+const VOICE_MICROPHONE: &str = "voice_microphone";
 
 /// Identifies one queued read; never rewound, so a ticket from before a reset
 /// never matches.
@@ -105,6 +109,14 @@ pub(crate) enum ReadRequest {
     SetTelemetry {
         enabled: bool,
     },
+    /// The dictation settings; a fresh list of microphones follows as an event.
+    VoiceSettings,
+    /// Save one dictation setting; the answer is what is saved now.
+    SetVoiceSettings(VoiceSettingsChange),
+    /// Open the chosen microphone to show its level, or close it.
+    VoiceTest {
+        start: bool,
+    },
 }
 
 impl ReadRequest {
@@ -123,6 +135,10 @@ impl ReadRequest {
             Self::ReloadCredentials => DesktopMethod::ReloadCredentials,
             Self::Telemetry => DesktopMethod::GetTelemetry,
             Self::SetTelemetry { .. } => DesktopMethod::SetTelemetry,
+            Self::VoiceSettings => DesktopMethod::VoiceSettings,
+            Self::SetVoiceSettings(_) => DesktopMethod::VoiceSetSettings,
+            Self::VoiceTest { start: true } => DesktopMethod::VoiceTestStart,
+            Self::VoiceTest { start: false } => DesktopMethod::VoiceTestStop,
         }
     }
 
@@ -151,6 +167,8 @@ impl ReadRequest {
             Self::ReloadCredentials => session.issue(DesktopMethod::ReloadCredentials),
             Self::Telemetry => session.issue(DesktopMethod::GetTelemetry),
             Self::SetTelemetry { enabled } => session.issue_set_telemetry(*enabled),
+            Self::SetVoiceSettings(change) => session.issue_voice_set_settings(change),
+            Self::VoiceSettings | Self::VoiceTest { .. } => session.issue(self.method()),
         }
     }
 }
@@ -242,18 +260,21 @@ pub(crate) enum ReadOutcome {
     /// The telemetry consent, as `get_telemetry` read it or `set_telemetry`
     /// answered it: the answer's state is the one to show.
     Telemetry(Telemetry),
+    VoiceSettings(VoiceSettings),
+    /// The microphone test was started or stopped; its state is an event.
+    VoiceTest,
     Failed(ReadFailure),
 }
 
-/// What one decision produced: the requests to send; `switched` when the
-/// tab's session was replaced (the wiring forgets the conversation and
+/// What one decision produced: the requests to send; `switched`, the
+/// id of the session that replaced the tab's (the wiring forgets the conversation and
 /// re-reads everything, as after Pi's own `switch_session`); `retry` when a
 /// request was queued again behind a switch and the queue should be pumped
 /// again shortly.
 #[derive(Debug, Default)]
 pub(in crate::features::session) struct Applied {
     pub(in crate::features::session) sends: Vec<Send>,
-    pub(in crate::features::session) switched: bool,
+    pub(in crate::features::session) switched: Option<String>,
     pub(in crate::features::session) retry: bool,
 }
 
@@ -276,6 +297,8 @@ pub(in crate::features::session) struct Reads {
     outcomes: Vec<(ReadTicket, ReadOutcome)>,
     /// The last `telemetry_changed` payload nobody took.
     telemetry: Option<Telemetry>,
+    /// The last `voice_microphone` payload nobody took.
+    voice_microphone: Option<VoiceMicrophoneUpdate>,
     /// A request was queued again behind a switch: nothing is sent until the
     /// wiring's short delay releases the queue.
     held: bool,
@@ -400,12 +423,33 @@ impl Reads {
     pub(in crate::features::session) fn reset(&mut self) {
         self.capabilities = None;
         self.telemetry = None;
+        self.voice_microphone = None;
         if let Some(queued) = self.in_flight.take() {
             self.answer(queued.ticket, ReadOutcome::Failed(ReadFailure::Dropped));
         }
         self.drop_queued();
         self.held = false;
         self.generation += 1;
+    }
+
+    /// The session the last `switch_session` not answered yet goes to, sent
+    /// or still queued.
+    pub(in crate::features::session) fn switching(&self) -> Option<&str> {
+        let mut open = self.queue.iter().rev().chain(&self.in_flight);
+        open.find_map(|queued| match &queued.request {
+            ReadRequest::SwitchSession { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Answer the switches not sent yet `Dropped`: the tab goes elsewhere.
+    pub(in crate::features::session) fn drop_switches(&mut self) {
+        let is_switch = |q: &Queued| matches!(q.request, ReadRequest::SwitchSession { .. });
+        while let Some(at) = self.queue.iter().position(is_switch)
+            && let Some(queued) = self.queue.remove(at)
+        {
+            self.answer(queued.ticket, ReadOutcome::Failed(ReadFailure::Dropped));
+        }
     }
 
     /// Answer every queued (not yet sent) ticket `Dropped`: the channel
@@ -423,7 +467,8 @@ impl Reads {
     }
 
     /// A pushed record: `telemetry_changed` carries exactly the
-    /// `get_telemetry` payload, so the screen re-renders from it. Every other
+    /// `get_telemetry` payload and `voice_microphone` the whole microphone
+    /// state, so their screens re-render from the last one. Every other
     /// event is not this slice's.
     pub(in crate::features::session) fn apply_event(&mut self, event: &DesktopEvent) {
         if event.event == TELEMETRY_CHANGED
@@ -431,11 +476,23 @@ impl Reads {
         {
             self.telemetry = Some(state);
         }
+        if event.event == VOICE_MICROPHONE
+            && let Ok(update) = event.voice_microphone()
+        {
+            self.voice_microphone = Some(update);
+        }
     }
 
     /// The last pushed telemetry policy, once, if one arrived.
     pub(in crate::features::session) fn take_telemetry_event(&mut self) -> Option<Telemetry> {
         self.telemetry.take()
+    }
+
+    /// The last pushed microphone state, once, if one arrived.
+    pub(in crate::features::session) fn take_voice_microphone_event(
+        &mut self,
+    ) -> Option<VoiceMicrophoneUpdate> {
+        self.voice_microphone.take()
     }
 
     fn answer(&mut self, ticket: ReadTicket, outcome: ReadOutcome) {
@@ -494,6 +551,10 @@ impl Reads {
             ReadRequest::SetTelemetry { .. } => {
                 response.set_telemetry().map(ReadOutcome::Telemetry)
             }
+            ReadRequest::VoiceSettings | ReadRequest::SetVoiceSettings(_) => {
+                response.voice_settings().map(ReadOutcome::VoiceSettings)
+            }
+            ReadRequest::VoiceTest { .. } => response.voice_test().map(|_| ReadOutcome::VoiceTest),
         };
         let outcome = match decoded {
             Ok(outcome) => outcome,
@@ -531,7 +592,10 @@ impl Reads {
             }
             Err(error) => ReadOutcome::Failed(ReadFailure::Failure(error.to_string())),
         };
-        let switched = matches!(&outcome, ReadOutcome::Switched(result) if result.changed);
+        let switched = match &outcome {
+            ReadOutcome::Switched(result) if result.changed => Some(result.id.clone()),
+            _ => None,
+        };
         self.answer(queued.ticket, outcome);
         Applied {
             switched,
@@ -556,6 +620,10 @@ pub(in crate::features::session) fn is_read(method: DesktopMethod) -> bool {
             | DesktopMethod::ReloadCredentials
             | DesktopMethod::GetTelemetry
             | DesktopMethod::SetTelemetry
+            | DesktopMethod::VoiceSettings
+            | DesktopMethod::VoiceSetSettings
+            | DesktopMethod::VoiceTestStart
+            | DesktopMethod::VoiceTestStop
     )
 }
 
@@ -866,7 +934,7 @@ mod tests {
             &id,
             json!({"sessions": [{"id": "s1", "modified": 1, "messageCount": 2, "firstMessage": "hi", "project": "w", "current": true}]}),
         ));
-        assert!(!applied.switched);
+        assert!(applied.switched.is_none());
         let Some(ReadOutcome::Sessions(list)) = desktop.reads_take(ticket) else {
             panic!("expected the page");
         };
@@ -899,7 +967,10 @@ mod tests {
         assert_ne!(first, second);
 
         let applied = desktop.reads_apply(&ok(&second, json!({"id": "s2", "changed": true})));
-        assert!(applied.switched, "the tab forgets and re-reads its session");
+        assert!(
+            applied.switched.is_some(),
+            "the tab forgets and re-reads its session"
+        );
         assert!(matches!(
             desktop.reads_take(ticket),
             Some(ReadOutcome::Switched(result)) if result.changed && !result.cancelled
@@ -940,7 +1011,7 @@ mod tests {
             &id,
             json!({"id": "s2", "changed": false, "cancelled": true}),
         ));
-        assert!(!applied.switched);
+        assert!(applied.switched.is_none());
         assert!(matches!(
             desktop.reads_take(ticket),
             Some(ReadOutcome::Switched(result)) if result.cancelled
@@ -1160,6 +1231,88 @@ mod tests {
             state.toggle,
             TelemetryToggle::Off,
             "the answer's state, not the requested one"
+        );
+    }
+
+    /// The dictation settings are asked only of a Shell that serves them, and
+    /// the last pushed microphone state waits for the page.
+    #[test]
+    fn dictation_settings_and_the_microphone_test_reach_the_page() {
+        let voice = [
+            "voice_settings",
+            "voice_set_settings",
+            "voice_test_start",
+            "voice_test_stop",
+        ];
+        let mut old = main_shell();
+        assert_eq!(
+            old.reads_enqueue(ReadRequest::VoiceSettings),
+            Err(ReadFailure::NotOffered)
+        );
+
+        let mut methods = RELEASE_METHODS.to_vec();
+        methods.extend(voice);
+        let mut desktop = probed(&methods);
+        let data = json!({
+            "installed": true, "microphone": null, "microphones": null,
+            "vocabulary": ["engram"], "vocabulary_limit": 100,
+        });
+        let change = super::VoiceSettingsChange::Vocabulary(vec!["engram".into()]);
+        for (request, method, params, answer) in [
+            (ReadRequest::VoiceSettings, voice[0], json!({}), &data),
+            (
+                ReadRequest::SetVoiceSettings(change),
+                voice[1],
+                json!({ "vocabulary": ["engram"] }),
+                &data,
+            ),
+            (
+                ReadRequest::VoiceTest { start: true },
+                voice[2],
+                json!({}),
+                &json!({ "ok": true }),
+            ),
+            (
+                ReadRequest::VoiceTest { start: false },
+                voice[3],
+                json!({}),
+                &json!({ "ok": true }),
+            ),
+        ] {
+            let ticket = desktop.reads_enqueue(request).unwrap();
+            let (id, payload) = sent(&desktop.reads_pump().sends);
+            assert_eq!(
+                (payload["method"].as_str(), &payload["params"]),
+                (Some(method), &params)
+            );
+            let _ = desktop.reads_apply(&ok(&id, answer.clone()));
+            match desktop.reads_take(ticket) {
+                Some(ReadOutcome::VoiceSettings(saved)) => assert_eq!(saved.vocabulary, ["engram"]),
+                Some(ReadOutcome::VoiceTest) => assert!(method.starts_with("voice_test")),
+                other => panic!("{method}: {other:?}"),
+            }
+        }
+
+        assert_eq!(desktop.take_voice_microphone_event(), None);
+        for (seq, level) in [(1, 3), (2, 7)] {
+            let _ = desktop.ui(&widget(json!({
+                "schema": SCHEMA, "kind": "event", "seq": seq, "event": "voice_microphone",
+                "data": { "microphones": null, "testing": true, "level": level, "error": null },
+            })));
+        }
+        let last = desktop.take_voice_microphone_event().expect("the last one");
+        assert_eq!((last.testing, last.level), (true, 7));
+        assert_eq!(desktop.take_voice_microphone_event(), None, "taken once");
+
+        let _ = desktop.ui(&widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": 3, "event": "voice_microphone",
+            "data": { "microphones": null, "testing": true, "level": 7, "error": null },
+        })));
+        desktop.reset();
+        assert_eq!(
+            desktop.take_voice_microphone_event(),
+            None,
+            "the backend that sent it is gone"
         );
     }
 

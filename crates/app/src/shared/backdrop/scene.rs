@@ -21,8 +21,8 @@ pub const STRIDE: usize = 10;
 const FRAME_BUDGET: Duration = Duration::from_millis(500);
 /// Memory for the whole JS runtime.
 const MEMORY_LIMIT: usize = 64 << 20;
-/// The most shapes a frame keeps; the rest aren't drawn. The window paints
-/// every shape again on each of its redraws (streamed text, a spinner), on
+/// The most shapes a frame keeps; the rest aren't drawn. While the scene
+/// moves, the window paints every shape again on each of its redraws, on
 /// the thread that answers the person: 60,000 shapes cost ~28 ms there per
 /// redraw, this many about 5. The built-in scenes draw under 10,000.
 pub const MAX_SHAPES: usize = 12_000;

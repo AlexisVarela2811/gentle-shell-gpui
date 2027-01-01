@@ -30,6 +30,8 @@ pub enum VoiceError {
     NotRecording,
     /// The microphone could not be opened or read.
     CaptureFailed,
+    /// The microphone the user chose is not connected; no other one is used.
+    MicrophoneMissing,
     /// The recording held no speech.
     NoSpeech,
     /// The local decode failed.
@@ -40,7 +42,7 @@ pub enum VoiceError {
 
 impl VoiceError {
     /// Every code the contract speaks.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::InvalidRequest,
         Self::VoiceUnavailable,
         Self::NotInstalled,
@@ -49,6 +51,7 @@ impl VoiceError {
         Self::AlreadyRecording,
         Self::NotRecording,
         Self::CaptureFailed,
+        Self::MicrophoneMissing,
         Self::NoSpeech,
         Self::DecodeFailed,
         Self::InstallFailed,
@@ -65,6 +68,7 @@ impl VoiceError {
             Self::AlreadyRecording => "already_recording",
             Self::NotRecording => "not_recording",
             Self::CaptureFailed => "capture_failed",
+            Self::MicrophoneMissing => "microphone_missing",
             Self::NoSpeech => "no_speech",
             Self::DecodeFailed => "decode_failed",
             Self::InstallFailed => "install_failed",
@@ -325,7 +329,7 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip_the_closed_vocabulary() {
-        assert_eq!(VoiceError::ALL.len(), 11);
+        assert_eq!(VoiceError::ALL.len(), 12);
         for code in VoiceError::ALL {
             assert_eq!(VoiceError::parse(code.as_str()), Some(code));
             assert_eq!(code.to_string(), code.as_str());

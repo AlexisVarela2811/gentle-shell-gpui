@@ -142,7 +142,7 @@ pub fn normalize_model_id(value: &str) -> Option<String> {
 }
 
 /// `isSafeAgentName`.
-fn is_safe_agent_name(name: &str) -> bool {
+pub(super) fn is_safe_agent_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
@@ -310,6 +310,16 @@ pub fn parse_model_ref(model: &str) -> Option<(String, String)> {
     let model = normalize_model_id(model)?;
     let (provider, id) = model.split_once('/')?;
     (!provider.is_empty() && !id.is_empty()).then(|| (provider.to_string(), id.to_string()))
+}
+
+/// The providers that only `run_agent` runs, each in the user's own agent:
+/// Claude Code and Antigravity.
+pub const RUN_AGENT_PROVIDERS: [&str; 2] = ["claude-code", "antigravity"];
+
+/// Whether `model` is of [`RUN_AGENT_PROVIDERS`].
+pub fn is_of_run_agent(model: &str) -> bool {
+    let provider = model.split_once('/').map(|(provider, _)| provider);
+    provider.is_some_and(|provider| RUN_AGENT_PROVIDERS.contains(&provider))
 }
 
 /// `writeModelConfig`: what `models.json` holds, normalized.

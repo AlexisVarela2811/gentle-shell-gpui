@@ -63,15 +63,24 @@ fn say_how(question: &mut Value, options: &[String], whole: bool) {
     }
 }
 
+/// The longest `nextModel` a list may say.
+const MODEL_BYTES: usize = 512;
+
 /// What a machine's list says of a session for the Command center.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
     todo: Option<Value>,
     subagents: Option<Value>,
     failed: Option<String>,
+    /// The model it goes on with once its work ends (`provider/id`).
+    next_model: Option<String>,
 }
 
 impl Listed {
+    pub fn next_model(&self) -> Option<&str> {
+        self.next_model.as_deref()
+    }
+
     /// Adds it to the phone's `entry` of a session doing `activity`.
     pub fn add_to(&self, entry: &mut Value, activity: Activity) {
         let at_work = matches!(activity, Activity::Working | Activity::Waiting);
@@ -86,6 +95,9 @@ impl Listed {
         if let Some(why) = self.failed.as_ref().filter(|_| activity == Activity::Idle) {
             entry["failed"] = json!(why);
         }
+        if let Some(model) = &self.next_model {
+            entry["nextModel"] = json!(model);
+        }
     }
 }
 
@@ -99,6 +111,10 @@ pub fn listed(message: &Value) -> HashMap<String, Listed> {
                 todo: details::checked_summary(&entry["todo"]),
                 subagents: agents::checked_list(&entry["subagents"]),
                 failed: details::checked_failure(&entry["failed"]),
+                next_model: entry["nextModel"]
+                    .as_str()
+                    .filter(|model| model.len() <= MODEL_BYTES)
+                    .map(str::to_string),
             };
             Some((entry["id"].as_str()?.to_string(), listed))
         })

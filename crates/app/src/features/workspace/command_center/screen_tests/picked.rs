@@ -156,10 +156,11 @@ fn a_workspace_it_creates_is_where_the_new_session_goes(cx: &mut TestAppContext)
     assert_eq!(home.started.get(), 0);
 }
 
-/// The first workspace too, with none open.
+/// The first workspace too, with none open, before the welcome is known.
 #[gpui::test]
 fn the_first_workspace_is_created_behind(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
+    home.says_nothing_yet();
     act(&home.workspace, &mut home.cx, |ws, _, cx| {
         ws.spaces.clear();
         ws.current = 0;

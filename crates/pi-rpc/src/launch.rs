@@ -91,6 +91,38 @@ pub struct LaunchSpec {
 }
 
 impl LaunchSpec {
+    /// The RPC launch of `agent` in `cwd` through `translator`, the app's or the
+    /// server's own program, which speaks Pi's RPC for it (`agent-rpc`): its
+    /// conversations go in `sessions` and what the agent runs with in `harness`.
+    /// Of `options`, only the folders on the PATH: the rest is Gentle Shell's.
+    pub fn of_agent(
+        translator: PathBuf,
+        agent: crate::remote::relay::Agent,
+        cwd: &Path,
+        options: &LaunchOptions,
+        sessions: &Path,
+        harness: &Path,
+    ) -> Self {
+        let folder = |path: &Path| path.to_string_lossy().into_owned();
+        Self {
+            args: vec![
+                "agent-rpc".into(),
+                agent.program().into(),
+                "--mode".into(),
+                "rpc".into(),
+                "--sessions".into(),
+                folder(sessions),
+                "--harness".into(),
+                folder(harness),
+            ],
+            cwd: cwd.to_path_buf(),
+            env: vec![("PATH".into(), search_path_with(&options.extra_path))],
+            launcher: translator.clone(),
+            program: translator,
+            bundled: None,
+        }
+    }
+
     /// `gentle-shell <sub…>` as this install runs it: the same program and
     /// the arguments that precede Pi's (launcher options from
     /// `GENTLE_SHELL_ARGS`, or a managed install's entry script), in `cwd`
@@ -1921,8 +1953,9 @@ struct BasePath {
     on_fallback: bool,
 }
 
-/// How long after a failed login shell read a miss reads it again.
-const FAILED_READ_RETRY: Duration = Duration::from_secs(30);
+/// How long after a failed login shell read a miss, or an agent about to
+/// start ([`retry_failed_login_path`]), reads it again.
+pub const FAILED_READ_RETRY: Duration = Duration::from_secs(30);
 
 impl BasePath {
     const fn new() -> Self {
@@ -2030,7 +2063,7 @@ fn unaided_base(state: &Mutex<BasePath>) -> OsString {
 
 /// The run started on the saved login PATH and the fresh read hasn't
 /// answered, or the login shell read failed (again only
-/// [`FAILED_READ_RETRY`] after a failure): read the login shell now (a
+/// `retry_after` a failure): read the login shell now (a
 /// program wasn't found, and an install since the last launch may have
 /// added its folder) and keep what it found. Whether the PATH may have
 /// changed; `false` once it is a fresh read.
@@ -2039,12 +2072,13 @@ fn confirm_base(
     file: Option<PathBuf>,
     source: String,
     login: fn(&str) -> Option<OsString>,
+    retry_after: Duration,
 ) -> bool {
     let mut base = state.lock().unwrap_or_else(|e| e.into_inner());
     if !base.provisional
         || base
             .failed_at
-            .is_some_and(|failed| failed.elapsed() < FAILED_READ_RETRY)
+            .is_some_and(|failed| failed.elapsed() < retry_after)
     {
         return false;
     }
@@ -2076,14 +2110,33 @@ fn find_on_path_in<T>(
     path: impl Fn() -> OsString,
     find: impl Fn(&OsString) -> Option<T>,
 ) -> Option<T> {
-    let confirm = || {
-        let file = LOGIN_PATH_FILE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        confirm_base(&BASE_PATH, file, login_source(), login_path);
-    };
-    retry_when_changed(path, confirm, find)
+    retry_when_changed(path, || confirm_login_path(FAILED_READ_RETRY), find)
+}
+
+/// [`confirm_base`] for this process's PATH.
+fn confirm_login_path(retry_after: Duration) {
+    let file = LOGIN_PATH_FILE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    confirm_base(&BASE_PATH, file, login_source(), login_path, retry_after);
+}
+
+/// Read the login PATH again if its last read failed at least `retry_after`
+/// ([`FAILED_READ_RETRY`]) ago, waiting for it (up to [`LOGIN_PATH_TIMEOUT`]).
+/// For a host about to start an agent, which keeps the PATH it starts with:
+/// a self-contained `gentle-shell` is found without the PATH, so no lookup
+/// would miss and read it again (#1424).
+pub fn retry_failed_login_path(retry_after: Duration) {
+    let failed = BASE_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .failed_at
+        .is_some();
+    // A saved PATH whose first background read still runs is no failure.
+    if failed {
+        confirm_login_path(retry_after);
+    }
 }
 
 /// `find` on `path()`; after a miss, `confirm` (which may read the login
@@ -2140,7 +2193,7 @@ fn save_login_path(file: &Path, source: &str, login: &OsStr) {
 }
 
 /// `login` (the login PATH, if read), then the inherited PATH, then the
-/// `go install` folder, each directory once.
+/// `go install` folder and `~/.local/bin`, each directory once.
 fn merge_login(login: Option<OsString>) -> OsString {
     let current = std::env::var_os("PATH").unwrap_or_default();
     // Last, filling a gap only: where `go install` puts programs (gentle-ai,
@@ -2155,7 +2208,24 @@ fn merge_login(login: Option<OsString>) -> OsString {
         .flat_map(std::env::split_paths)
         .chain(std::env::split_paths(&current))
         .chain(go.is_dir().then_some(go));
-    merge_dirs(dirs).unwrap_or(current)
+    let path = merge_dirs(dirs)
+        .or_else(|| merge_dirs(std::env::split_paths(&current)))
+        .unwrap_or_default();
+    let path = or_system_dirs(path);
+    // Where the installers of Claude and Antigravity put them, also when no
+    // shell has it on its PATH. The folder can come later, and never stands
+    // for the system's.
+    let local = crate::home::home_dir().join(".local").join("bin");
+    merge_dirs(std::env::split_paths(&path).chain([local])).unwrap_or(path)
+}
+
+/// `path`, or the system's folders when it is empty: on Unix an empty PATH is
+/// the folder a program runs in. On Windows it is just empty.
+fn or_system_dirs(path: OsString) -> OsString {
+    if cfg!(unix) && path.is_empty() {
+        return "/usr/bin:/bin".into();
+    }
+    path
 }
 
 /// Where `go install` puts programs (`go help environment`): `GOBIN`, else
@@ -2171,15 +2241,43 @@ fn go_bin_dir(gobin: Option<OsString>, gopath: Option<OsString>, home: &Path) ->
         .join("bin")
 }
 
-/// `dirs` in order, each once, as one PATH value.
+/// `dirs` in order, each once, as one PATH value. Only absolute ones (`~` is
+/// the home): a relative or empty entry is searched in the folder a program
+/// runs in, the project, whose files must never pass for `gentle-shell`,
+/// `node` or a tool (#1509).
 fn merge_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Option<OsString> {
     let mut unique: Vec<PathBuf> = Vec::new();
     for dir in dirs {
+        let dir = match dir.strip_prefix("~") {
+            Ok(rest) => crate::home::home_dir().join(rest),
+            Err(_) => dir,
+        };
+        if !dir.is_absolute() {
+            continue;
+        }
         if !unique.contains(&dir) {
             unique.push(dir);
         }
     }
     std::env::join_paths(unique).ok()
+}
+
+/// Take the relative and empty entries out of this process's own PATH, as
+/// [`merge_dirs`] does: programs started by their name (`git` in a project's
+/// folder) are searched on it, and children that get no other inherit it.
+///
+/// # Safety
+/// As [`std::env::set_var`]: call it first in `main`, before any thread.
+pub unsafe fn drop_relative_path_entries() {
+    let Some(path) = std::env::var_os("PATH") else {
+        return;
+    };
+    if std::env::split_paths(&path).all(|dir| dir.is_absolute()) {
+        return;
+    }
+    let path = or_system_dirs(merge_dirs(std::env::split_paths(&path)).unwrap_or_default());
+    // SAFETY: the caller's.
+    unsafe { std::env::set_var("PATH", path) };
 }
 
 fn search_path() -> OsString {
@@ -2200,14 +2298,74 @@ fn with_extra(extra: &[PathBuf], base: OsString) -> OsString {
     merge_dirs(extra.iter().cloned().chain(std::env::split_paths(&base))).unwrap_or(base)
 }
 
-/// What the login PATH is read from: the user's shell (`$SHELL`), or on
-/// Windows the registry. A saved login PATH counts only for the same one.
+/// What the login PATH is read from: the user's shell (`$SHELL`, else
+/// [`account_shell`], else `/bin/sh`), or on Windows the registry. A saved
+/// login PATH counts only for the same one.
 fn login_source() -> String {
-    if cfg!(windows) {
-        "registry".into()
-    } else {
-        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
-    }
+    #[cfg(windows)]
+    return "registry".into();
+    #[cfg(not(windows))]
+    std::env::var("SHELL")
+        .ok()
+        .or_else(|| {
+            let shell = account_shell().filter(|shell| gives_login_path(shell))?;
+            shell.into_os_string().into_string().ok()
+        })
+        .unwrap_or_else(|| "/bin/sh".into())
+}
+
+/// Whether `shell` can be asked its login PATH as [`login_shell_path`] does:
+/// csh and tcsh take `-l` only alone, and Nushell doesn't expand `"$PATH"`.
+#[cfg(unix)]
+fn gives_login_path(shell: &Path) -> bool {
+    !shell
+        .file_name()
+        .is_some_and(|name| name == "csh" || name == "tcsh" || name == "nu")
+}
+
+/// The shell the password database gives this account, for a process started
+/// without `$SHELL` (a container, a service). `None` when it is no shell to
+/// log in with ([`is_login_shell`]).
+#[cfg(unix)]
+pub fn account_shell() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // SAFETY: the reentrant lookup writes into this buffer; pw_shell, on a
+    // successful lookup, is a NUL-terminated pointer valid within the buffer.
+    let shell = unsafe {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut buf = [0u8; 16 * 1024];
+        let mut found = std::ptr::null_mut();
+        if libc::getpwuid_r(
+            libc::geteuid(),
+            entry.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut found,
+        ) != 0
+            || found.is_null()
+            || (*found).pw_shell.is_null()
+        {
+            return None;
+        }
+        let shell = std::ffi::CStr::from_ptr((*found).pw_shell);
+        PathBuf::from(std::ffi::OsStr::from_bytes(shell.to_bytes()))
+    };
+    is_login_shell(&shell).then_some(shell)
+}
+
+/// Whether `shell` is an absolute path to a program that can run and isn't
+/// one that refuses logins, as service accounts have (`nologin`, `false`).
+#[cfg(unix)]
+fn is_login_shell(shell: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    shell.is_absolute()
+        && std::fs::metadata(shell)
+            .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+        && !shell
+            .file_name()
+            .is_some_and(|name| name == "nologin" || name == "false")
 }
 
 /// Longest a login PATH read (the login shell, or each `reg query`) may run.
@@ -2369,6 +2527,66 @@ mod tests {
     use std::fs::File;
     use std::os::unix::fs::PermissionsExt as _;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn an_account_shell_is_absolute_runs_and_accepts_logins() {
+        let dir = std::env::temp_dir().join(format!("pi-rpc-account-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["fish", "nologin", "false"] {
+            let file = dir.join(name);
+            std::fs::write(&file, "").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.join("text"), "").unwrap();
+        let accepted = |shell: PathBuf| is_login_shell(&shell);
+        let found = [
+            accepted(dir.join("fish")),
+            accepted("fish".into()),
+            accepted(dir.join("gone")),
+            accepted(dir.join("text")),
+            accepted(dir.clone()),
+            accepted(dir.join("nologin")),
+            accepted(dir.join("false")),
+        ];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [true, false, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn csh_and_nushell_are_not_asked_their_login_path() {
+        let asked = ["/bin/bash", "/bin/csh", "/bin/tcsh", "/usr/bin/nu"]
+            .map(|shell| gives_login_path(shell.as_ref()));
+        assert_eq!(asked, [true, false, false, false]);
+    }
+
+    /// In a copy of this program: the environment is shared by every test.
+    #[test]
+    fn without_shell_the_login_path_is_read_from_the_accounts() {
+        const CHILD: &str = "PI_RPC_TEST_ACCOUNT_SHELL";
+        if std::env::var_os(CHILD).is_some() {
+            let account = account_shell()
+                .filter(|shell| gives_login_path(shell))
+                .unwrap_or_else(|| "/bin/sh".into());
+            assert_eq!(PathBuf::from(login_source()), account);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::tests::without_shell_the_login_path_is_read_from_the_accounts",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("SHELL")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     #[test]
     fn launcher_args_keep_quoted_paths_with_spaces() {
@@ -2735,7 +2953,15 @@ mod tests {
         let file = dir.join("login-path.json");
         save_login_path(&file, &shell, OsStr::new("/saved/bin"));
         let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
-        let confirm = || confirm_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || {
+            confirm_base(
+                &STATE,
+                Some(file.clone()),
+                shell.clone(),
+                login_shell_path,
+                FAILED_READ_RETRY,
+            )
+        };
 
         assert_eq!(first_dir(&base()), Path::new("/saved/bin"));
         assert!(confirm(), "the saved PATH was read again");
@@ -2856,7 +3082,15 @@ mod tests {
         let file = dir.join("login-path.json");
         save_login_path(&file, &shell, OsStr::new("/saved/bin"));
         let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
-        let confirm = || confirm_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || {
+            confirm_base(
+                &STATE,
+                Some(file.clone()),
+                shell.clone(),
+                login_shell_path,
+                FAILED_READ_RETRY,
+            )
+        };
 
         assert_eq!(first_dir(&base()), Path::new("/saved/bin"));
         wait_until("the background read", || runs(&shell) == 1);
@@ -2893,7 +3127,15 @@ mod tests {
         );
         let file = dir.join("login-path.json");
         let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
-        let confirm = || confirm_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || {
+            confirm_base(
+                &STATE,
+                Some(file.clone()),
+                shell.clone(),
+                login_shell_path,
+                FAILED_READ_RETRY,
+            )
+        };
 
         // Past the retry delay, without waiting for it.
         let age = |state: &Mutex<BasePath>| {
@@ -2922,7 +3164,15 @@ mod tests {
         let broken_dir = login_dir("retry-broken");
         let broken = fake_shell(&broken_dir, "exit 1");
         let base = || resolve_base(&FAILING, None, broken.clone(), login_shell_path);
-        let confirm = || confirm_base(&FAILING, None, broken.clone(), login_shell_path);
+        let confirm = || {
+            confirm_base(
+                &FAILING,
+                None,
+                broken.clone(),
+                login_shell_path,
+                FAILED_READ_RETRY,
+            )
+        };
         assert_eq!(base(), merge_login(None));
         assert_eq!(base(), merge_login(None));
         assert_eq!(runs(&broken), 1, "a hit doesn't read the shell");
@@ -2996,7 +3246,13 @@ mod tests {
                 .failed_at
                 .and_then(|at| at.checked_sub(FAILED_READ_RETRY));
         }
-        assert!(confirm_base(&STATE, None, shell.clone(), login_shell_path));
+        assert!(confirm_base(
+            &STATE,
+            None,
+            shell.clone(),
+            login_shell_path,
+            FAILED_READ_RETRY
+        ));
         assert_eq!(base(), merge_login(Some(OsString::from("/fresh/bin"))));
         assert_eq!(find(&base()), None, "withdrawn once the shell answers");
         assert_eq!(unaided_base(&STATE), base());
@@ -3200,7 +3456,9 @@ mod managed_tests {
         ]
         .iter()
         .fold(root.clone(), |path, part| path.join(part));
-        let inherited = std::env::join_paths([PathBuf::from("/usr/bin")]).unwrap();
+        // Absolute on Windows too, where `/usr/bin` is not.
+        let system = std::env::temp_dir();
+        let inherited = std::env::join_paths([&system]).unwrap();
         // Found on the PATH (the WindowsApps shim) or in its own folder (the
         // command binding): the same launch.
         for launcher in [
@@ -3241,7 +3499,7 @@ mod managed_tests {
             let path: Vec<PathBuf> =
                 std::env::split_paths(env_of(&spec, "PATH").unwrap()).collect();
             assert_eq!(path.first(), Some(&root.join("runtime").join("node")));
-            assert_eq!(path.last(), Some(&PathBuf::from("/usr/bin")));
+            assert_eq!(path.last(), Some(&system));
             // Launcher subcommands reach the launcher, not Pi.
             let version = spec.launcher_command(["--version"]);
             assert_eq!(version.get_program(), spec.program.as_os_str());
@@ -3363,6 +3621,58 @@ mod managed_tests {
         Layout { dir, root, shim }
     }
 
+    /// Installed while the app runs, with no launcher config file before or
+    /// after: the homes are the new install's at once (#1509).
+    #[test]
+    #[cfg(unix)]
+    fn an_install_that_appears_moves_the_homes_at_once() {
+        const CHILD: &str = "PI_RPC_TEST_HOMES_DIR";
+        let homes = crate::home::this_computer_homes;
+        if let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let own = dir.join(".gentle-shell");
+            assert_eq!(homes().config, own.join("gentle-ai"));
+
+            let root = dir.join(".local/share/gentle-shell/install");
+            std::fs::rename(dir.join("later"), &root).unwrap();
+            assert_eq!(homes().agent, root.join("agent"), "gentle-ai's");
+
+            std::fs::create_dir_all(own.join("bin")).unwrap();
+            std::fs::write(own.join("bin/gentle-shell"), "").unwrap();
+            assert_eq!(homes().agent, own.join("agent"), "self-contained");
+            std::fs::remove_dir_all(&root).unwrap();
+            assert_eq!(homes().config, own.join("config/gentle-ai"));
+
+            std::fs::remove_dir_all(own.join("bin")).unwrap();
+            assert_eq!(homes().config, own.join("gentle-ai"), "removed");
+            return;
+        }
+        let layout = unix_layout("memo");
+        std::fs::rename(&layout.root, layout.dir.join("later")).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::managed_tests::an_install_that_appears_moves_the_homes_at_once",
+                "--nocapture",
+            ])
+            .env(CHILD, &layout.dir)
+            .env("HOME", &layout.dir)
+            .env("SHELL", "/bin/false")
+            .env("PATH", layout.dir.join("nothing"))
+            .env_remove("GENTLE_SHELL_ARGS")
+            .env_remove("GENTLE_SHELL_BIN")
+            .env_remove("GENTLE_SHELL_CONFIG")
+            .env_remove("GENTLE_SHELL_HOME")
+            .env_remove("GENTLE_PI_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[test]
     fn the_unix_managed_install_runs_its_own_node_in_its_own_homes() {
         let layout = unix_layout("launch");
@@ -3377,7 +3687,9 @@ mod managed_tests {
         ]
         .iter()
         .fold(root.clone(), |path, part| path.join(part));
-        let inherited = std::env::join_paths([PathBuf::from("/usr/bin")]).unwrap();
+        // Absolute on Windows too, where `/usr/bin` is not.
+        let system = std::env::temp_dir();
+        let inherited = std::env::join_paths([&system]).unwrap();
         for launcher in [layout.shim.clone(), root.join("bin").join("gentle-shell")] {
             let spec = launch_spec(launcher, root, inherited.clone(), None, &[]);
             assert_eq!(spec.program, root.join("runtime/node/bin/node"));
@@ -3427,7 +3739,7 @@ mod managed_tests {
                 path.first(),
                 Some(&root.join("runtime").join("node").join("bin"))
             );
-            assert_eq!(path.last(), Some(&PathBuf::from("/usr/bin")));
+            assert_eq!(path.last(), Some(&system));
             let version = spec.launcher_command(["--version"]);
             assert_eq!(version.get_program(), spec.program.as_os_str());
             let args: Vec<&OsStr> = version.get_args().collect();

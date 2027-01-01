@@ -5,12 +5,17 @@
 //! `extension_ui_request` records come out. Records are split on LF only, never
 //! on Unicode line separators, which are valid inside JSON strings.
 
+pub mod agents;
 pub mod desktop_rpc;
+pub mod engram;
+pub mod extensions;
 pub mod file_cache;
+pub mod harness;
 mod home;
 mod job;
 mod launch;
 mod login;
+mod permission_mode;
 mod process;
 mod record;
 pub mod remote;
@@ -25,19 +30,22 @@ pub use login::{
     AuthEvent, AuthPrompt, LoginHelper, LoginMessage, LoginRequest, PromptOption, ProviderInfo,
 };
 
-#[cfg(windows)]
-pub use job::child_job;
 pub use job::contain;
+#[cfg(windows)]
+pub use job::{child_job, whole_job};
+#[cfg(unix)]
+pub use launch::account_shell;
 #[cfg(windows)]
 pub use launch::neutral_dir;
 pub use launch::{
-    BundledInstall, LaunchOptions, LaunchSpec, ManagedInstall, PathProbe, backend_version,
-    bundled_install, child_path, command, find_program, find_program_unaided, forget_cached,
-    forget_versions, managed_install_root, output_within, path_probe, remote_backend,
-    resolve_backend, resolve_backend_with, resolve_node, set_extensions, set_extra_path,
-    set_login_path_file, set_path_fallback, set_system_prompt, split_args, version_output,
-    version_stderr,
+    BundledInstall, FAILED_READ_RETRY, LaunchOptions, LaunchSpec, ManagedInstall, PathProbe,
+    backend_version, bundled_install, child_path, command, drop_relative_path_entries,
+    find_program, find_program_unaided, forget_cached, forget_versions, managed_install_root,
+    output_within, path_probe, remote_backend, resolve_backend, resolve_backend_with, resolve_node,
+    retry_failed_login_path, set_extensions, set_extra_path, set_login_path_file,
+    set_path_fallback, set_system_prompt, split_args, version_output, version_stderr,
 };
+pub use permission_mode::save_default_mode;
 #[cfg(unix)]
 pub use process::foreground_cwd;
 pub use process::{process_cwd, redirection_guard};
@@ -50,6 +58,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -67,6 +76,11 @@ pub enum Incoming {
 }
 
 type Pending = Arc<Mutex<HashMap<String, async_channel::Sender<Response>>>>;
+
+/// How often a backend whose stdout is still open is looked at, and how long
+/// nothing has to come once it is gone: what it left running can hold
+/// it open for hours, and on Windows any process it started does.
+const HELD: Duration = Duration::from_millis(500);
 
 /// A running Pi RPC child process.
 pub struct PiProcess {
@@ -91,7 +105,9 @@ struct Taps {
     /// Dialogs asked and not answered, as the backend wrote them, and when
     /// they expire (their `timeout`).
     open: Vec<(String, Option<Instant>, Value)>,
-    /// The backend's stdout closed: nothing more comes.
+    /// The [`extensions::QUESTION_MARK`] of those that have one, and its dialog.
+    marks: Vec<(String, String)>,
+    /// The backend's stdout closed, or it is gone: nothing more comes.
     ended: bool,
 }
 
@@ -114,6 +130,7 @@ impl Taps {
     fn close(&mut self, id: &str) -> bool {
         let before = self.open.len();
         self.open.retain(|(open, _, _)| open != id);
+        self.marks.retain(|(_, open)| open != id);
         self.open.len() < before
     }
 
@@ -202,15 +219,38 @@ impl PiProcess {
                 .name("pi-rpc-stderr".into())
                 .spawn(move || read_stderr(stderr, &tx))?;
         }
+        let (reading, read) = std::sync::mpsc::channel::<()>();
         {
             let pending = pending.clone();
             let traffic = traffic.clone();
-            let child = child.clone();
             let taps = taps.clone();
+            let tx = tx.clone();
             std::thread::Builder::new()
                 .name("pi-rpc-stdout".into())
                 .spawn(move || {
                     read_records(stdout, &pending, &traffic, &taps, &tx);
+                    drop(reading);
+                })?;
+        }
+        {
+            let pending = pending.clone();
+            let child = child.clone();
+            let taps = taps.clone();
+            let traffic = traffic.clone();
+            std::thread::Builder::new()
+                .name("pi-rpc-exit".into())
+                .spawn(move || {
+                    // What had been read when it was seen gone, or later.
+                    let mut last = None;
+                    while read.recv_timeout(HELD) == Err(RecvTimeoutError::Timeout) {
+                        let so_far = Some(traffic.bytes.load(Ordering::Relaxed));
+                        if last == so_far {
+                            break;
+                        }
+                        if !matches!(child.lock().unwrap().try_wait(), Ok(None)) {
+                            last = so_far;
+                        }
+                    }
                     {
                         let mut taps = taps.lock().unwrap();
                         taps.ended = true;
@@ -286,23 +326,29 @@ impl PiProcess {
     /// error once `deadline` passes without one (the response, if it comes
     /// later, is dropped).
     pub fn request_blocking(&self, command: Value, deadline: Duration) -> Result<Response> {
-        let rx = self.send(command)?;
-        let (tx, waited) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(rx.recv_blocking());
-        });
-        let response = waited
+        self.ask(command)?
             .recv_timeout(deadline)
             .map_err(|_| anyhow!("gentle-shell did not answer within {deadline:?}"))?
-            .map_err(|_| anyhow!("gentle-shell exited before answering"))?;
-        if response.success {
-            Ok(response)
-        } else {
-            Err(anyhow!(
-                "{}",
-                response.error.unwrap_or_else(|| "command failed".into())
-            ))
-        }
+    }
+
+    /// [`Self::request`] for a thread that does something else meanwhile:
+    /// the command is written now, and what `request` resolves to comes in
+    /// the receiver.
+    pub fn ask(&self, command: Value) -> Result<std::sync::mpsc::Receiver<Result<Response>>> {
+        let rx = self.send(command)?;
+        let (tx, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let response = match rx.recv_blocking() {
+                Ok(response) if response.success => Ok(response),
+                Ok(response) => Err(anyhow!(
+                    "{}",
+                    response.error.unwrap_or_else(|| "command failed".into())
+                )),
+                Err(_) => Err(anyhow!("gentle-shell exited before answering")),
+            };
+            let _ = tx.send(response);
+        });
+        Ok(answer)
     }
 
     /// Give `command` a fresh `id`, which it returns.
@@ -320,7 +366,12 @@ impl PiProcess {
         let id = self.stamp(&mut command)?;
         let (tx, rx) = async_channel::bounded(1);
         self.pending.lock().unwrap().insert(id.clone(), tx);
-        if let Err(error) = self.write(&command) {
+        // Looked at once it is there: its end fails all it finds.
+        let written = match self.ended() {
+            true => Err(anyhow!("the backend ended")),
+            false => self.write(&command),
+        };
+        if let Err(error) = written {
             self.pending.lock().unwrap().remove(&id);
             return Err(error);
         }
@@ -345,9 +396,11 @@ impl PiProcess {
     /// the responses to [`Self::relay`] requests, and each
     /// `extension_ui_response` [`Self::respond_ui`] writes. A dialog that
     /// ends unanswered comes as a cancel too, as Pi resolves it: when its
-    /// `timeout` passes ([`Self::expire_ui`], or noticed here first), and
-    /// when a run is aborted (an `agent_settled` with `aborted`: Pi writes
-    /// nothing for the dialog itself). That last is a deliberate
+    /// `timeout` passes ([`Self::expire_ui`], or noticed here first), when
+    /// the backend writes that cancel itself (our agents do) or `run_agent`
+    /// clears its question's mark, and when a run is aborted (an
+    /// `agent_settled` with `aborted`: Pi writes nothing for the dialog
+    /// itself). That last is a deliberate
     /// approximation: the record does not tell whether a dialog was asked
     /// with the run's abort signal, so every dialog open then is taken as
     /// ended. One asked without it still waits in Pi: the tab keeps it and
@@ -376,6 +429,20 @@ impl PiProcess {
     /// Whether the backend's output has ended: no record comes any more.
     pub fn ended(&self) -> bool {
         self.taps.lock().unwrap().ended
+    }
+
+    /// Whether the backend itself exited, though something it left may still
+    /// hold its output open. [`Self::ended`] can also come before: its output
+    /// is no longer read once nobody takes what it says. Never waits: while it
+    /// is being killed, it hasn't yet.
+    pub fn exited(&self) -> bool {
+        use std::sync::TryLockError;
+        let mut child = match self.child.try_lock() {
+            Ok(child) => child,
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Poisoned(child)) => child.into_inner(),
+        };
+        !matches!(child.try_wait(), Ok(None))
     }
 
     /// The dialog `id`'s `timeout` passed unanswered: Pi resolved it as a
@@ -516,6 +583,7 @@ fn read_records(
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::with_capacity(4096);
+    let mut asked = None;
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
@@ -527,7 +595,41 @@ fn read_records(
                 traffic.bytes.fetch_add(n as u64, Ordering::Relaxed);
             }
         }
-        let incoming = match parse_record(&line) {
+        if taps.lock().unwrap().ended {
+            // It is gone: this is of what it left running, which would fail
+            // if nobody read it.
+            continue;
+        }
+        let mut record = parse_record(&line);
+        // The dialog written right before this record.
+        let before = asked.take();
+        if let Ok(Record::Ui(request)) = &record {
+            if request.method.is_dialog() {
+                asked = Some(request.id.clone());
+            }
+            if let UiMethod::SetWidget { key, lines, .. } = &request.method
+                && key.starts_with(extensions::QUESTION_MARK)
+            {
+                let mut taps = taps.lock().unwrap();
+                if lines.is_some() {
+                    // Not one answered already.
+                    if let Some(id) = before
+                        && taps.open.iter().any(|(open, _, _)| *open == id)
+                    {
+                        taps.marks.push((key.clone(), id));
+                    }
+                    continue;
+                }
+                let Some((_, id)) = taps.marks.iter().find(|(mark, _)| mark == key) else {
+                    continue;
+                };
+                // As a backend that closes its own dialog.
+                record = Ok(Record::Event(
+                    json!({"type": "extension_ui_response", "id": id, "cancelled": true}),
+                ));
+            }
+        }
+        let incoming = match record {
             Ok(Record::Response(response)) => {
                 let sender = response
                     .id
@@ -575,7 +677,11 @@ fn read_records(
             }
             Ok(Record::Event(event)) => {
                 let mut taps = taps.lock().unwrap();
-                if !taps.sinks.is_empty() {
+                // One we wrote never comes this way: the backend closes a
+                // dialog of its own. The taps hear each end once.
+                let ended_before = event["type"] == "extension_ui_response"
+                    && !event["id"].as_str().is_some_and(|id| taps.close(id));
+                if !taps.sinks.is_empty() && !ended_before {
                     taps.publish(&event);
                 }
                 // Taken as ending every open dialog, though one asked
@@ -692,7 +798,7 @@ mod tests {
     /// A stand-in backend: `ask` raises dialog `q1` and an event,
     /// `ask_timed` dialog `q2` with a 50 ms timeout, `fail` also writes a
     /// failed response nobody asked for, `abort` writes the aborted run's
-    /// `agent_settled`; every command but an
+    /// `agent_settled`, `close` closes `q1` itself; every command but an
     /// `extension_ui_response` is answered with success.
     #[cfg(unix)]
     fn stand_in() -> (Arc<PiProcess>, async_channel::Receiver<Incoming>) {
@@ -703,10 +809,16 @@ mod tests {
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"q1","method":"confirm","title":"Go?"}\n{"type":"tick"}\n' ;;
     *'"type":"ask_timed"'*) printf '{"type":"extension_ui_request","id":"q2","method":"confirm","title":"Go?","timeout":50}\n' ;;
     *'"type":"fail"'*) printf '{"type":"response","id":"nobody","command":"fail","success":false,"error":"no"}\n' ;;
+    *'"type":"close"'*) printf '{"type":"extension_ui_response","id":"q1","cancelled":true}\n' ;;
     *'"type":"abort"'*) printf '{"type":"agent_settled","aborted":true}\n' ;;
   esac
   printf '{"type":"response","id":"%s","command":"x","success":true,"data":{}}\n' "$id"
 done"#;
+        sh(script)
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> (Arc<PiProcess>, async_channel::Receiver<Incoming>) {
         let spec = LaunchSpec {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
@@ -801,6 +913,124 @@ done"#;
         process.shutdown(Duration::ZERO);
     }
 
+    /// A backend can close its own dialog. The taps get that once, and a
+    /// later tap doesn't get the dialog. An answer we write does the same, and
+    /// what the backend closes after it reaches no tap.
+    #[cfg(unix)]
+    #[test]
+    fn a_dialog_ends_when_the_backend_closes_it_or_we_answer_it() {
+        let closed = json!({"type": "extension_ui_response", "id": "q1", "cancelled": true});
+        for answered in [false, true] {
+            let (process, rx) = stand_in();
+            let (sink, tapped) = async_channel::bounded(16);
+            process.tap(sink);
+            pollster::block_on(process.request(json!({"type": "ask"}))).unwrap();
+            assert_eq!(next(&tapped)["id"], "q1");
+            assert_eq!(next(&tapped)["type"], "tick");
+            if answered {
+                process.respond_ui("q1", UiAnswer::Confirmed(true)).unwrap();
+                assert_eq!(next(&tapped)["confirmed"], true);
+            }
+            pollster::block_on(process.request(json!({"type": "close"}))).unwrap();
+            if !answered {
+                assert_eq!(next(&tapped), closed);
+            }
+            let (later, late) = async_channel::bounded(16);
+            process.tap(later);
+            let id = process.relay(json!({"type": "noop"})).unwrap();
+            assert_eq!(next(&late)["id"], id, "answered: {answered}");
+            assert_eq!(next(&tapped)["id"], id, "answered: {answered}");
+            // The tab's own stream has all the backend wrote.
+            let tab = std::iter::from_fn(|| rx.try_recv().ok());
+            let told = |item| matches!(item, Incoming::Event(event) if event == closed);
+            assert_eq!(tab.map(told).filter(|told| *told).count(), 1);
+            process.shutdown(Duration::ZERO);
+        }
+    }
+
+    /// What the tab and a tap hear of `records`.
+    fn hear(taps: &Mutex<Taps>, records: &[Value]) -> (Vec<Value>, Vec<Value>) {
+        let (sink, tapped) = async_channel::unbounded();
+        taps.lock().unwrap().sinks = vec![sink];
+        let (tx, rx) = async_channel::unbounded();
+        let lines: String = records.iter().map(|record| format!("{record}\n")).collect();
+        read_records(
+            lines.as_bytes(),
+            &Pending::default(),
+            &Traffic::default(),
+            taps,
+            &tx,
+        );
+        let tab = std::iter::from_fn(|| rx.try_recv().ok()).map(|item| match item {
+            Incoming::Ui(request) => json!(request.id),
+            Incoming::Event(event) => event,
+            other => panic!("{other:?}"),
+        });
+        let tap = std::iter::from_fn(|| tapped.try_recv().ok()).map(|record| {
+            match record["type"] == "extension_ui_request" {
+                true => record["id"].clone(),
+                false => record,
+            }
+        });
+        (tab.collect(), tap.collect())
+    }
+
+    fn question(id: &str) -> Value {
+        json!({"type": "extension_ui_request", "id": id, "method": "select",
+            "title": "reviewer: Go?", "options": ["Yes"]})
+    }
+
+    /// What `run-agent.mjs` writes after its question `of`, and once the
+    /// engine closes it.
+    fn mark(of: &str, open: bool) -> Value {
+        let mut mark = json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
+            "widgetKey": format!("{}{of}", extensions::QUESTION_MARK)});
+        if open {
+            mark["widgetLines"] = json!([]);
+        }
+        mark
+    }
+
+    /// Pi writes nothing for a question of a stopped role, so what marks it
+    /// ends it: once, that one and not another with the same text.
+    #[test]
+    fn a_question_its_role_no_longer_asks_ends_for_the_tab_and_the_taps() {
+        let taps = Mutex::default();
+        let closed = json!({"type": "extension_ui_response", "id": "q1", "cancelled": true});
+        let (tab, tap) = hear(
+            &taps,
+            &[
+                question("q1"),
+                mark("a", true),
+                question("q2"),
+                mark("b", true),
+                question("q3"),
+                mark("a", false),
+                mark("a", false),
+            ],
+        );
+        assert_eq!(tab, [json!("q1"), json!("q2"), json!("q3"), closed]);
+        assert_eq!(tap, tab);
+        let taps = taps.into_inner().unwrap();
+        let open: Vec<_> = taps.open.iter().map(|open| open.0.as_str()).collect();
+        assert_eq!(open, ["q2", "q3"], "what a later tap gets");
+    }
+
+    #[test]
+    fn a_question_that_ended_before_is_not_ended_again_nor_another_for_it() {
+        let taps = Mutex::default();
+        hear(&taps, &[question("q0"), question("q1"), mark("a", true)]);
+        assert!(taps.lock().unwrap().close("q1"), "answered");
+        let nothing = (vec![], vec![]);
+        assert_eq!(hear(&taps, &[mark("a", false)]), nothing);
+        // Its dialog was answered before the mark was read, or never written.
+        assert_eq!(hear(&taps, &[mark("b", true), mark("b", false)]), nothing);
+        // The aborted run ended it.
+        let settled = json!({"type": "agent_settled", "aborted": true});
+        hear(&taps, &[question("q2"), mark("c", true), settled]);
+        assert_eq!(hear(&taps, &[mark("c", false)]), nothing);
+    }
+
     /// The next record a tap gets within 10 s, or `Null`.
     #[cfg(unix)]
     fn next(tapped: &async_channel::Receiver<Value>) -> Value {
@@ -885,5 +1115,56 @@ done"#;
         assert!(first >= sent);
         assert_eq!(process.traffic().0, 1);
         process.shutdown(Duration::from_secs(1));
+    }
+
+    /// What a backend left running holds its output open: its end is told all
+    /// the same, after all it said, and nothing said later is its own.
+    #[cfg(unix)]
+    #[test]
+    fn one_that_exits_is_over_whatever_it_left_running() {
+        let (_process, incoming) =
+            sh(r#"(sleep 3; echo '{"type":"late"}') & echo '{"type":"tick"}'; exit 7"#);
+        let told: Vec<_> = std::iter::from_fn(|| incoming.recv_blocking().ok()).collect();
+        assert!(
+            matches!(&told[..], [Incoming::Event(event), Incoming::Exited(Some(7))]
+                if event["type"] == "tick"),
+            "{told:?}"
+        );
+    }
+
+    /// Nobody answers it any more, though what it left running takes it.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_asked_after_its_end_fails() {
+        let (process, incoming) = sh("exec 3<&0; sleep 3 <&3 & exit 1");
+        assert!(matches!(
+            incoming.recv_blocking(),
+            Ok(Incoming::Exited(Some(1)))
+        ));
+        assert!(process.ask(json!({"type": "get_state"})).is_err());
+    }
+
+    /// The next one on a conversation waits for the process, not its output.
+    #[cfg(unix)]
+    #[test]
+    fn one_nobody_reads_is_not_gone_while_it_runs() {
+        let (process, incoming) = sh(
+            r#"trap 'sleep 1; exit 0' TERM; read -r line; echo '{"type":"agent_start"}'; while :; do sleep 0.1; done"#,
+        );
+        drop(incoming);
+        process.relay(serde_json::json!({"type": "x"})).unwrap();
+        let until = |is: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !is() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until(&|| process.ended());
+        assert!(!process.exited());
+        process.shutdown(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!process.exited(), "it is still closing");
+        until(&|| process.exited());
     }
 }

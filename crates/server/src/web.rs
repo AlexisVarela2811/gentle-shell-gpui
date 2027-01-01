@@ -43,7 +43,10 @@
 //!   connected machines that have the desktop app.
 //! - `GET /api/themes`: `{themes,animated}`, the ones a phone can choose
 //!   instead, alike; the animated ones have a scene behind the page.
-//! - `POST /api/open` `{machine,cwd}`: `{session}`.
+//! - `GET /api/agents?machine=<id>`: `{agents}`, those that machine has
+//!   besides Gentle Shell (`claude`, `antigravity`); 501 when its server is
+//!   too old to run them.
+//! - `POST /api/open` `{machine,cwd}`: `{session}`, on `agent` when given.
 //! - `POST /api/restart` `{machine,session}`: start that idle session's agent
 //!   again, with its conversation, folder and launch settings; `{ok:true}`,
 //!   or `{error}`.
@@ -134,12 +137,15 @@ const COMMAND_DEADLINE: Duration = Duration::from_secs(120);
 const LARGE_BODIES: usize = 2;
 static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
 
-/// The Desktop requests the phone may make of a session: what it reads, and
+/// The Desktop requests the phone may make of a session: what it answers
+/// (`capabilities`), so it is asked for nothing else, what it reads, and
 /// the few changes the composer offers (cancel a subagent or a job, refresh
 /// the subscription usage, save a profile's edits, apply one to the session,
-/// resume a conversation of its project). Settings, telemetry, other
+/// choose the session's permission mode, resume a conversation of its
+/// project). Settings, the mode new sessions begin in, telemetry, other
 /// projects' conversations and credentials stay with the computer.
-const DESKTOP_METHODS: [&str; 18] = [
+const DESKTOP_METHODS: [&str; 21] = [
+    "capabilities",
     "get_subscription_usage",
     "refresh_subscription_usage",
     "get_usage_stats",
@@ -153,6 +159,8 @@ const DESKTOP_METHODS: [&str; 18] = [
     "get_config",
     "list_agent_definitions",
     "get_profile_binding",
+    "get_permission_mode",
+    "set_permission_mode",
     "save_profile",
     "apply_profile",
     "get_status",
@@ -278,6 +286,9 @@ fn localized_index(template: &[u8]) -> &[u8] {
                     key.starts_with("phone.bots.")
                         || key.starts_with("phone.ui.")
                         || key.starts_with("bots.status.")
+                        || key.starts_with("session.permission.")
+                        || key.starts_with("session.permissions.mode_")
+                        || key.starts_with("session.trust.")
                         || matches!(
                             key.as_str(),
                             "bots.title"
@@ -1036,6 +1047,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", "/api/theme") => theme(hub, &request),
         ("GET", "/api/machine-themes") => Ok(json!({"machines": hub.themes()})),
         ("GET", "/api/themes") => Ok(crate::theme::presets()),
+        ("GET", "/api/agents") => agents(hub, &request),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
         ("POST", "/api/approve") => approve(hub, &request),
@@ -1056,7 +1068,8 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/bot-create"
             | "/api/theme"
             | "/api/machine-themes"
-            | "/api/themes",
+            | "/api/themes"
+            | "/api/agents",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
         | (_, "/api/session-details")
@@ -1467,7 +1480,12 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
         // With a `draft`, applying to a session may write profiles.json.
         "apply_profile" => &["profile", "mode"],
         "save_profile" => &["profile", "draft", "base"],
-        "list_agent_definitions" | "get_profile_binding" => &[],
+        "capabilities"
+        | "list_agent_definitions"
+        | "get_profile_binding"
+        | "get_permission_mode" => &[],
+        // With `persist`, new sessions would begin in it too.
+        "set_permission_mode" => &["mode"],
         "list_sessions" => &["scope", "limit", "cursor"],
         "switch_session" => &["scope", "id"],
         _ => return Ok(()),
@@ -1537,9 +1555,24 @@ fn theme(hub: &Hub, request: &Request) -> Answer {
     }
 }
 
+/// The agents `machine` has besides Gentle Shell.
+fn agents(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    match hub.agents(machine) {
+        Ok(agents) => {
+            let agents: Vec<_> = agents.iter().map(|agent| agent.as_str()).collect();
+            Ok(json!({"agents": agents}))
+        }
+        Err(failure) => failed(failure),
+    }
+}
+
 fn open(hub: &Hub, request: &Request) -> Answer {
     let body = body(request)?;
-    match hub.open(text(&body, "machine")?, text(&body, "cwd")?) {
+    let agent = wire::agent(&body).map_err(|why| (400, why))?;
+    match hub.open(text(&body, "machine")?, text(&body, "cwd")?, agent) {
         Ok(session) => Ok(json!({"session": session})),
         Err(failure) => failed(failure),
     }
@@ -1601,14 +1634,18 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
     let ended = |stream: &mut TcpStream, reason: &str| {
         let _ = event(stream, "ended", &json!({"reason": reason}));
     };
+    // Its server is gone, not the session: the page follows it again once
+    // its machine lists it.
+    let lost = |stream: &mut TcpStream, reason: &str| {
+        let _ = event(stream, "ended", &json!({"reason": reason, "lost": true}));
+    };
     let watching = match hub.view(machine, session) {
         Ok(watching) => watching,
-        Err(
-            Failure::Unknown(why)
-            | Failure::Unreachable(why)
-            | Failure::Refused(why)
-            | Failure::Unsupported(why),
-        ) => {
+        Err(Failure::Unreachable(why)) => {
+            lost(&mut stream, &why);
+            return;
+        }
+        Err(Failure::Unknown(why) | Failure::Refused(why) | Failure::Unsupported(why)) => {
             ended(&mut stream, &why);
             return;
         }
@@ -1621,8 +1658,13 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
             Ok(message) => match message["type"].as_str() {
                 // The session hibernated and woke: another agent answers.
                 Some("snapshot") => snapshot(&mut stream, &message),
-                Some("event") => event(&mut stream, "record", &message["record"]),
+                // A `response` is what came of a choice of model that took long.
+                Some("event" | "response") => event(&mut stream, "record", &message["record"]),
                 Some("resolved") => event(&mut stream, "resolved", &json!({"id": message["id"]})),
+                Some("detached") if message["reason"] == wire::SERVER_STOPPED => {
+                    lost(&mut stream, wire::SERVER_STOPPED);
+                    return;
+                }
                 Some("detached") => {
                     ended(
                         &mut stream,
@@ -1647,7 +1689,7 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
                 return;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                ended(&mut stream, "the connection to the machine closed");
+                lost(&mut stream, "the connection to the machine closed");
                 return;
             }
         };
@@ -1663,6 +1705,9 @@ fn snapshot(stream: &mut TcpStream, snapshot: &Value) -> std::io::Result<()> {
         "questions": snapshot["questions"]});
     if snapshot["historyBefore"].is_string() {
         data["historyBefore"] = snapshot["historyBefore"].clone();
+    }
+    if snapshot["interrupted"] == true {
+        data["interrupted"] = json!(true);
     }
     event(stream, "snapshot", &data)
 }
@@ -2528,6 +2573,7 @@ mod tests {
     #[test]
     fn the_phone_makes_only_the_desktop_requests_offered_to_it() {
         for method in [
+            "capabilities",
             "list_subagents",
             "list_jobs",
             "get_changes",
@@ -2547,6 +2593,11 @@ mod tests {
         );
         for (method, params) in [
             ("set_config", json!({})),
+            ("set_config", json!({"store": "pins", "data": {}})),
+            (
+                "set_config",
+                json!({"store": "profile_fallbacks", "data": {}}),
+            ),
             ("set_telemetry", json!({})),
             ("reload_credentials", json!({})),
             ("switch_session", json!({})),
@@ -2566,7 +2617,6 @@ mod tests {
                 json!({"profile": "deep", "draft": {"config": {}}, "base": {"config": {}}, "confirmation": "9b07"}),
             ),
             ("clear_profile_binding", json!({})),
-            ("capabilities", json!({})),
         ] {
             assert_eq!(
                 desktop_allowed(method, &params).map_err(|(status, _)| status),
@@ -2591,6 +2641,7 @@ mod tests {
             ("list_agent_definitions", json!({})),
             ("list_agent_definitions", Value::Null),
             ("get_profile_binding", json!({})),
+            ("get_permission_mode", json!({})),
         ] {
             assert_eq!(desktop_allowed(method, &params), Ok(()), "{method}");
         }
@@ -2622,12 +2673,24 @@ mod tests {
             ("save_profile", Value::Null),
             ("list_agent_definitions", json!({"path": "/x"})),
             ("get_profile_binding", json!({"session": "other"})),
+            ("get_permission_mode", json!({"mode": "yolo"})),
         ] {
             assert_eq!(
                 desktop_allowed(method, &params).map_err(|(status, _)| status),
                 Err(400),
                 "{method} {params}"
             );
+        }
+    }
+
+    #[test]
+    fn the_phone_chooses_the_permission_mode_of_its_session_only() {
+        let allowed = |params| desktop_allowed("set_permission_mode", &params);
+        assert_eq!(allowed(json!({"mode": "yolo"})), Ok(()));
+        // The one new sessions begin in is chosen on the computer.
+        for persist in [true, false] {
+            let refused = allowed(json!({"mode": "yolo", "persist": persist}));
+            assert_eq!(refused.map_err(|(status, _)| status), Err(400));
         }
     }
 

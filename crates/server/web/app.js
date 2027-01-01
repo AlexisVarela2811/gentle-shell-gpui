@@ -6,7 +6,7 @@
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
-import { markdown, setCopyLabels } from './rich.js';
+import { codeBlock, markdown, setCopyLabels } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
 import * as rules from './profiles.js';
 
@@ -22,15 +22,21 @@ export function useShell(root, bar) {
 // The phone's own words come from the catalog the host puts in the page
 // (crates/core/locales, `phone.ui.*`); a text the catalog lacks reads as its key.
 let words = null;
-export function useTexts(catalog) {
+let english = null; // the words the agents ask their cards in
+export function useTexts(catalog, wire = catalog) {
   words = catalog;
+  english = wire;
   setCopyLabels({ copy: ui('copy_code'), copied: ui('copied') });
 }
 function ui(name, vars = {}) {
   const text = (words || botTexts)?.[`phone.ui.${name}`] ?? name;
   // In one pass: what a value says is never taken for a place or a pattern.
-  return text.replace(/\{(\w+)\}/g, (all, k) => (k in vars ? String(vars[k]) : all));
+  return fill(text, vars);
 }
+// The permission modes, from the one that asks the most, in the app's words.
+const MODES = ['normal', 'auto', 'yolo', 'super-yolo'];
+const modeText = (mode, what = '') => (words || botTexts)?.[`session.permissions.mode_${mode.replace('-', '_')}${what}`] ?? mode;
+const fill = (text, vars) => text.replace(/\{(\w+)\}/g, (all, k) => (k in vars ? String(vars[k]) : all));
 
 // ---------------------------------------------------------------------------
 // Formatting
@@ -56,6 +62,13 @@ function sizeText(bytes) {
   const kb = (bytes / 1024).toFixed(1);
   return kb < 1024 ? `${kb} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
+
+// The providers as people know them, by Gentle Shell's ids. The ones of a
+// subscription say so: the same company can be there by API key too.
+const PROVIDER_NAMES = { anthropic: 'Claude', 'claude-code': 'Anthropic', openai: 'OpenAI', 'openai-codex': 'ChatGPT (Codex)', google: 'Gemini', antigravity: 'Gemini', 'google-gemini-cli': 'Gemini CLI', 'github-copilot': 'GitHub Copilot', xai: 'Grok' };
+const providerName = (id) => (rules.SUBSCRIPTIONS.includes(id) ? ui('provider_subscription', { name: PROVIDER_NAMES[id] }) : PROVIDER_NAMES[id] || id);
+// `text` with the subscriptions' `provider/model` as people know them.
+const withNames = (text) => String(text).replace(/\b(claude-code|antigravity)\/(?=\S)/g, (_, id) => `${providerName(id)} · `);
 
 function plural(n, one, many = `${one}s`) {
   return `${n.toLocaleString()} ${n === 1 ? one : many}`;
@@ -244,6 +257,11 @@ function stream(url, handlers, onLink) {
   return {
     revive,
     reopen: open,
+    // Closed until `reopen`, or `revive` as the page comes back.
+    pause() {
+      clearTimeout(timer);
+      source?.close();
+    },
     close() {
       stopped = true;
       clearTimeout(timer);
@@ -338,6 +356,10 @@ function showBanner() {
 // ---------------------------------------------------------------------------
 // POSTs and GETs, with the host's refusal as the error
 
+// `why` something failed, with what to do when the session couldn't start in
+// its permission mode: it doesn't run, so it takes none from here.
+const withMode = (why) => (/\bit was put to sleep again:/.test(why) ? `${sentence(why)} ${ui('mode_refused')}` : why);
+
 async function request(url, body) {
   let response;
   try {
@@ -355,7 +377,7 @@ async function request(url, body) {
   }
   if (!response.ok || data?.success === false || data?.error || data?.type === 'error') {
     // An extension's refusal is an object, the host's a text.
-    const error = new Error(data?.error?.message || data?.error?.code || data?.error || data?.message || `${hostName()} answered ${response.status} ${response.statusText}`.trim());
+    const error = new Error(withMode(data?.error?.message || data?.error?.code || data?.error || data?.message || `${hostName()} answered ${response.status} ${response.statusText}`.trim()));
     error.status = response.status;
     error.code = data?.error?.code;
     error.refused = response.ok && typeof data?.error === 'string';
@@ -370,6 +392,12 @@ async function desktop(machine, session, method, params = {}) {
   const answer = await request('api/desktop', { machine, session, method, params });
   if (answer?.ok === false) throw new Error(answer.error?.message || answer.error?.code || `${method} failed`);
   return answer?.data ?? null;
+}
+// What a session announces it answers to `desktop`: nothing else is asked of
+// it, whichever agent it runs.
+async function announcedBy(machine, session) {
+  const data = await desktop(machine, session, 'capabilities');
+  return new Set(Array.isArray(data?.methods) ? data.methods : []);
 }
 // Whether a request that failed was answered, by the extension or the host: a
 // lost answer doesn't say whether what it asked for happened.
@@ -486,12 +514,17 @@ function magnifier() {
 // as they go, and the count says how many are left in words. `groups` is
 // [{label, rows}] where a row is {text, node}: a group keeps its header while
 // one of its rows is shown, and a query that matches nothing is its own state.
-function searchable({ search, noun, headline, every, groups, say = {
+// One with `about` ({text, node}) has that instead of rows: it is searched too,
+// and isn't counted.
+// `more` says beside the count that others are on their way.
+// `kept` holds what is typed ({text}), for a list drawn again.
+function searchable({ search, noun, headline, every, groups, more = false, kept = { text: '' }, say = {
   clear: 'Clear the search',
   asked: (text) => `Nothing here is called “${text}”.`,
   count: (shown, total, text) => (text ? `${shown} of ${total} ${noun} · matching “${text}”` : `${total} ${noun}`),
 } }) {
-  const input = h('input', { type: 'search', placeholder: search, 'aria-label': search, autocomplete: 'off' });
+  const input = h('input', { type: 'search', placeholder: search, 'aria-label': search, autocomplete: 'off', 'data-key': 'search' });
+  input.value = kept.text;
   const clear = h('button', { class: 'iconbtn', type: 'button', 'aria-label': say.clear, hidden: true, onclick: reset }, icon('x'));
   const count = h('p', { class: 'count', role: 'status', 'aria-live': 'polite' });
   const asked = h('p', {});
@@ -499,15 +532,17 @@ function searchable({ search, noun, headline, every, groups, say = {
     h('button', { class: 'btn', type: 'button', onclick: reset }, every));
   const blocks = groups.map((group) => {
     const list = h('ul', { class: 'opts' }, group.rows.map((row) => row.node));
-    return { rows: group.rows, block: group.label ? h('div', { class: 'grp' }, h('h3', { class: 'eyebrow' }, group.label), list) : list };
+    return { rows: group.rows, about: group.about, block: group.label ? h('div', { class: 'grp' }, h('h3', { class: 'eyebrow' }, group.label), group.note ? h('p', { class: 'hint' }, group.note) : null, group.about ? group.about.node : list) : list };
   });
   const total = groups.reduce((sum, group) => sum + group.rows.length, 0);
 
   function draw() {
+    kept.text = input.value;
     const text = input.value.trim();
     const needle = text.toLowerCase();
     let shown = 0;
-    for (const { block, rows } of blocks) {
+    let told = false;
+    for (const { block, rows, about } of blocks) {
       let here = 0;
       for (const row of rows) {
         const hit = !needle || row.text.toLowerCase().includes(needle);
@@ -515,12 +550,14 @@ function searchable({ search, noun, headline, every, groups, say = {
         if (hit) here += 1;
       }
       shown += here;
-      block.hidden = !here;
+      const tells = !!about && about.text.toLowerCase().includes(needle);
+      told ||= tells;
+      block.hidden = !here && !tells;
     }
-    empty.hidden = !(needle && !shown);
+    empty.hidden = !(needle && !shown && !told);
     clear.hidden = !text;
     asked.textContent = say.asked(text);
-    count.textContent = say.count(shown, total, text);
+    count.textContent = [say.count(shown, total, text), more && ui('models_loading')].filter(Boolean).join(' · ');
   }
 
   function reset() {
@@ -647,7 +684,7 @@ function joined(texts) {
 }
 
 // Whether a subagent or a background process is still going.
-const isLiveAgent = (a) => /run|queue|start|active/i.test(String(a?.status || ''));
+const isLiveAgent = (a) => /run|queue|start|active|wait/i.test(String(a?.status || ''));
 const isLiveJob = (j) => /run/i.test(String(j?.status || ''));
 
 const percentText = (p) => (typeof p === 'number' && Number.isFinite(p) ? `${Math.round(p)}%` : '—');
@@ -668,7 +705,7 @@ const NOTE_TONES = { warning: 'warn', error: 'bad' };
 
 // What the open Profiles sheet shows, null while none is open. A save or an apply
 // may end after its sheet was closed and another opened: it is told here.
-let library = null; // {machine, session, store, using, show}
+let library = null; // {machine, session, store, using, show, modelsChanged}
 // How many saves and applies were done: a read one of them overtook may be older
 // than it, so it is made again.
 let landed = 0;
@@ -680,7 +717,7 @@ async function latest(read) {
   }
 }
 
-function profilesSheet({ machine, session, ask, readModels, readProfile, applied, edited, closed }) {
+function profilesSheet({ machine, session, ask, readModels, loadingMore, readProfile, applied, edited, closed }) {
   const place = { machine: machine.name || ui('its_machine') };
   const title = ui('profiles_on', place);
   const loading = () => h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('profiles_loading', place));
@@ -689,7 +726,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
     closed();
   } });
   // `store` is null until it is read; `using` is the session's profile.
-  const view = { machine: machine.id, session, store: null, using: null, show };
+  const view = { machine: machine.id, session, store: null, using: null, show, modelsChanged };
   library = view;
   const readStore = async () => {
     const answer = await ask('get_config', { store: 'profiles' });
@@ -705,9 +742,16 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
   };
   const names = () => view.store.profiles.map(([name]) => name);
   // What editing needs, null for what can't be read: the models, the agents,
-  // and whether this Gentle Shell saves a profile. `save_profile` with nothing
+  // and whether Gentle Shell there saves a profile. `save_profile` with nothing
   // to save writes nothing; one that has it says the parameters are invalid.
   let details;
+  let remodel = null; // gives the profile on screen the models read again
+  async function modelsChanged() {
+    const models = await readModels().catch(() => null);
+    if (!models || !details) return;
+    details = details.then(([, ...rest]) => [models, ...rest]);
+    remodel?.(models);
+  }
 
   async function load() {
     refill(sheet.body, loading());
@@ -820,6 +864,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
   function showList(from) {
     shown = null;
     redraw = null;
+    remodel = null;
     drawList();
     sheet.turn(title, [view.store.profiles.length ? [h('div', { class: 'find', role: 'search' }, h('label', {}, magnifier(), input), clear), chips, count] : null, rows]);
     if (!from) return;
@@ -872,10 +917,25 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
     const edit = editOf(name);
     shown = edit;
     redraw = null;
+    remodel = null;
     const back = { label: ui('profiles_back_list'), go: () => showList(name) };
     sheet.turn(name, loading(), { back });
-    const [models, reported, editable] = await details;
+    let models;
+    let reported;
+    let editable;
+    let read;
+    do {
+      read = details;
+      [models, reported, editable] = await read;
+    } while (read !== details); // the models were read again meanwhile
     if (shown !== edit) return;
+    let reroute = null; // draws the open job again with other models
+    remodel = (read) => {
+      models = read;
+      if (reroute) reroute();
+      else redraw?.();
+      sheet.hold();
+    };
     const agents = rules.agentJobs(rules.assignmentNames(reported ?? Object.keys(edit.base.config).filter((agent) => agent !== rules.ORCHESTRATOR)));
     const everyone = agents.flatMap(([, keys]) => keys);
     const levels = (model) => rules.supportedLevels(models || [], model);
@@ -908,17 +968,30 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         rules.fastState(config, everyone, offers) ? ui('profiles_fast') : '',
       ].filter(Boolean).join(' · ');
     };
-    const routeRow = ({ id, name: label, many, value, note, go }) => h('li', {}, h(editable ? 'button' : 'div', { class: 'opt compact', type: editable ? 'button' : null, 'data-key': id, onclick: editable ? go : null },
-      h('span', { class: 'ol' }, h('b', {}, label, many ? h('span', { class: 'count' }, many) : null), h('span', { class: 'd mono' }, value), note ? h('span', { class: 'd' }, note) : null),
+    // Why something of the agents `keys` won't work as they are, or null.
+    const troubleOf = (keys) => {
+      const { config } = edit.draft;
+      if (keys.includes(rules.ORCHESTRATOR) && rules.skipsRdd(config)) return ui('profiles_no_rdd');
+      return rules.hasBrokenReview(config, keys) ? ui('profiles_reviews_own') : null;
+    };
+    const routeRow = ({ id, name: label, many, value, note, trouble, go }) => h('li', {}, h(editable ? 'button' : 'div', { class: 'opt compact', type: editable ? 'button' : null, 'data-key': id, onclick: editable ? go : null },
+      h('span', { class: 'ol' }, h('b', {}, label, many ? h('span', { class: 'count' }, many) : null), h('span', { class: 'd mono' }, value), note ? h('span', { class: 'd' }, note) : null, trouble ? h('span', { class: 'd warn' }, trouble) : null),
       editable ? icon('chev', 'go') : null));
     const switchRow = (symbol, label, note, on, flip) => h('div', { class: 'sgroup' }, h('button', { class: 'srow', type: 'button', role: 'switch', 'aria-checked': String(on), 'data-key': label, onclick: flip },
       h('span', { class: 'ci' }, icon(symbol)), h('b', {}, label), h('span', { class: 'd' }, note), h('span', { class: `toggle${on ? ' on' : ''}`, 'aria-hidden': 'true' })));
 
     // -- a job, one agent or all of them: effort, Fast and model
 
-    function openRoute({ id, name: label, hint, keys, all, inside, back: from }) {
+    function openRoute({ id, name: label, hint, keys, all, inside, back: from }, kept = { text: '' }) {
       const agent = keys.length > 1 ? null : keys[0];
       const page = { id, name: label, hint, keys, all, inside, back: from };
+      reroute = () => {
+        const typing = document.activeElement?.type === 'search';
+        const { scrollTop } = sheet.body;
+        openRoute(page, kept);
+        if (typing) focusOn('search');
+        sheet.body.scrollTop = scrollTop;
+      };
       const now = () => {
         const { config } = edit.draft;
         return all ? { model: rules.sharedModel(config, keys), thinking: rules.sharedThinking(config, keys) } : rules.jobRoute(config, keys).entry;
@@ -938,9 +1011,9 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         const { config } = edit.draft;
         const { model, thinking } = now();
         const drawn = [];
+        if (keys.includes(rules.ORCHESTRATOR) && rules.skipsRdd(config)) drawn.push(h('p', { class: 'line warn' }, ui('profiles_no_rdd')));
         if (keys.some((name) => rules.takesEffort(config, name))) {
-          const some = keys.map((name) => levels(rules.jobRoute(config, [name]).entry.model));
-          const offered = rules.THINKING_LEVELS.filter((level) => some.some((takes) => !takes || takes.includes(level)));
+          const offered = rules.offeredLevels(config, edit.base.config, keys, levels);
           const takes = model === rules.MIXED ? null : levels(model);
           const level = takes && thinking && thinking !== rules.MIXED ? rules.clampLevel(thinking, takes) : thinking ?? null;
           const choice = (value, text) => h('button', { type: 'button', 'aria-pressed': String(value === level), 'data-key': `effort ${value}`, onclick: () => set(rules.setThinking(edit.draft.config, keys, value, levels)) }, text);
@@ -957,7 +1030,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         }
         if (!all && !inside && (keys.length > 1 || id === 'other')) {
           drawn.push(h('h3', { class: 'eyebrow' }, ui('profiles_one_agent')), h('ul', { class: 'opts' }, keys.map((name) => routeRow({
-            id: name, name, value: routeText(rules.jobRoute(config, [name]).entry, name),
+            id: name, name, value: routeText(rules.jobRoute(config, [name]).entry, name), trouble: troubleOf([name]),
             go: () => openRoute({ id: name, name, hint: ui('profiles_agent_hint', { job: label }), keys: [name], inside: true, back: { label: ui('profiles_back_to', { name: label }), go: () => {
               openRoute(page);
               focusOn(name);
@@ -967,9 +1040,9 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         refill(choices, drawn);
       }
 
-      const modelRow = (route, text, detail) => {
+      const modelRow = (route, text, detail, disabled = false) => {
         const check = h('span', { class: 'go' }, icon('check'));
-        const button = h('button', { type: 'button', onclick: () => set(rules.setModel(edit.draft.config, keys, route, levels)) },
+        const button = h('button', { type: 'button', disabled, onclick: () => set(rules.setModel(edit.draft.config, keys, route, levels)) },
           h('span', { class: 'ol' }, h('b', {}, text), detail ? h('span', { class: 'd mono' }, detail) : null), check);
         const mark = () => {
           const on = (now().model ?? null) === route;
@@ -979,18 +1052,24 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         };
         mark();
         marks.push(mark);
-        return { text: [text, route].filter(Boolean).join(' '), node: h('li', {}, button) };
+        return { text: [text, detail].filter(Boolean).join(' '), node: h('li', {}, button) };
       };
       const catalog = (models || []).map((model) => ({ ...model, route: `${model.provider}/${model.id}` })).filter((model) => rules.isRoute(model.route));
-      const here = [...new Set(Object.values(edit.draft.config).map((entry) => entry?.model).filter(Boolean))];
+      const offered = catalog.filter(({ route }) => rules.canTake(keys, route));
+      const used = [...new Set(Object.values(edit.draft.config).map((entry) => entry?.model).filter(Boolean))];
+      const here = used.filter((route) => rules.canTake(keys, route));
+      // Those that none of these agents can have: shown, but not to be chosen.
+      const barred = [...new Set([...catalog.map(({ route }) => route), ...used])].filter((route) => !rules.canTake(keys, route));
+      const reviewsKeep = keys.some(rules.isReview) && [...offered.map(({ route }) => route), ...here].some((route) => !rules.canReview(route));
       const nameOf = (route) => catalog.find((model) => model.route === route)?.name || rules.shortModel(route);
       const groups = [
         { rows: [modelRow(null, all ? ui('profiles_inherit') : inheritedModel(agent))] },
-        { label: ui('profiles_models_here'), rows: here.map((route) => modelRow(route, nameOf(route), route)) },
-        ...[...new Set(catalog.map((model) => model.provider))].map((provider) => ({
-          label: PROVIDER_NAMES[provider] || provider,
-          rows: catalog.filter((model) => model.provider === provider && !here.includes(model.route)).map((model) => modelRow(model.route, model.name || model.id, model.route)),
+        { label: ui('profiles_models_here'), rows: here.map((route) => modelRow(route, nameOf(route), withNames(route))) },
+        ...[...new Set(offered.map((model) => model.provider))].map((provider) => ({
+          label: providerName(provider),
+          rows: offered.filter((model) => model.provider === provider && !here.includes(model.route)).map((model) => modelRow(model.route, model.name || model.id, withNames(model.route))),
         })),
+        { label: barred[0] && providerName(barred[0].split('/')[0]), note: ui('profiles_reviews_own'), rows: barred.map((route) => modelRow(route, nameOf(route), withNames(route), true)) },
       ].filter((group) => group.rows.length);
       drawChoices();
       redraw = drawRoute;
@@ -999,8 +1078,9 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         choices,
         h('h3', { class: 'eyebrow' }, ui('profiles_model')),
         models ? null : h('p', { class: 'line warn' }, ui('profiles_models_failed', place)),
+        reviewsKeep ? h('p', { class: 'hint' }, ui('profiles_reviews_own')) : null,
         searchable({
-          search: ui('profiles_search_models'), headline: ui('profiles_no_model'), every: ui('profiles_every_model'), groups,
+          search: ui('profiles_search_models'), headline: ui('profiles_no_model'), every: ui('profiles_every_model'), groups, more: loadingMore(), kept,
           say: {
             clear: ui('profiles_search_clear'),
             asked: (text) => ui('profiles_no_model_asked', { text }),
@@ -1015,6 +1095,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
     const main = h('div', { class: 'part' });
     const foot = h('div', { class: 'foot' });
     const showProfile = (from) => {
+      reroute = null;
       redraw = (outcome) => {
         draw();
         if (outcome) sheet.body.scrollTop = 0;
@@ -1051,7 +1132,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
           const { entry, differ } = rules.jobRoute(config, keys);
           const label = ui(`profiles_job_${job}`);
           return routeRow({ id: job, name: label, many: keys.length > 1 ? ui('profiles_agents', { n: keys.length }) : null, value: routeText(entry, keys.length > 1 ? null : keys[0]),
-            note: differ ? ui(differ === 1 ? 'profiles_differ_one' : 'profiles_differ', { n: differ }) : null,
+            note: differ ? ui(differ === 1 ? 'profiles_differ_one' : 'profiles_differ', { n: differ }) : null, trouble: troubleOf(keys),
             go: () => openJob({ id: job, name: label, hint: ui(`profiles_job_${job}_hint`), keys }) });
         })),
         h('h3', { class: 'eyebrow' }, ui('profiles_mode')),
@@ -1157,7 +1238,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
     let note;
     try {
       const result = await ask('apply_profile', { profile, mode: 'session' });
-      const notes = (result?.notes || []).map(({ level, text }) => ({ text, tone: NOTE_TONES[level] || '' }));
+      const notes = (result?.notes || []).map(({ level, text }) => ({ text: withNames(text), tone: NOTE_TONES[level] || '' }));
       if (result?.status === 'applied') {
         landed += 1;
         uses(profile);
@@ -2277,6 +2358,7 @@ function stateMark(group, off) {
 
 function actionLine(machine, session) {
   if (session.state === 'error' && session.error) return firstLine(session.error, 160);
+  if (session.state === 'idle' && session.interrupted) return ui('session_interrupted');
   const latest = state.latest.get(key(machine.id, session.id));
   if (latest) return [plainLine(latest.lead), latest.lead && latest.code ? ' ' : '', latest.code ? h('code', {}, latest.code) : ''];
   if (session.state === 'idle' && session.restored) return ui('session_restored');
@@ -3075,8 +3157,8 @@ export function center(was) {
     show(to, [chosen, name, at?.root, machineName(at?.machine)], () => (chosen
       ? [h('span', { class: 'center-name' }, name),
         h('button', { class: 'iconbtn', type: 'button', 'data-key': 'close', 'aria-label': ui('center_close'), onclick: () => choose(null) }, icon('x'))]
-      : h('button', { class: 'ghost center-pick', type: 'button', 'data-key': 'pick', 'aria-haspopup': 'dialog', onclick: pickPlace },
-        icon('plus', 'm'), h('span', {}, at ? ui('center_new_in', { folder: basename(at.root), machine: machineName(at.machine) }) : ui('center_pick')), icon('down', 'm'))));
+      : [h('button', { class: 'ghost center-pick', type: 'button', 'data-key': 'pick', 'aria-haspopup': 'dialog', onclick: pickPlace },
+        icon('plus', 'm'), h('span', {}, at ? ui('center_new_in', { folder: basename(at.root), machine: machineName(at.machine) }) : ui('center_pick')), icon('down', 'm'))]));
   }
 
   const reason = (session) => session.failed || (session.error ? firstLine(session.error, 200) : '');
@@ -3206,7 +3288,7 @@ export function center(was) {
     if (!q?.req.here) {
       const reading = q && online(machine) && unread(q);
       const told = q && details?.data?.dialog?.id === q.req.id;
-      return h('div', { class: 'ask' }, about?.of > 1 && h('p', { class: 'qh' }, ui('center_question_of', about)), h('p', { class: 'q' }, q ? q.req.title : ui('center_unsaid')), aboutQuestion(about), about?.descriptions && h('ul', { class: 'ask-options' }, Object.entries(about.descriptions).map(([label, text]) => h('li', {}, h('b', {}, label), text && ` ${text}`))),
+      return h('div', { class: 'ask' }, about?.of > 1 && h('p', { class: 'qh' }, ui('center_question_of', about)), h('p', { class: 'q' }, q ? shownCard(q.req).title : ui('center_unsaid')), aboutQuestion(about), about?.descriptions && h('ul', { class: 'ask-options' }, Object.entries(about.descriptions).map(([label, text]) => h('li', {}, h('b', {}, label), text && ` ${text}`))),
         q && h('p', { class: 'msg', role: 'status' }, reading ? ui('center_subagent_reading') : [online(machine) && !told && `${ui('center_subagent_unread')} `, ui('center_in_session')]));
     }
     const target = chosen;
@@ -3289,7 +3371,8 @@ export function center(was) {
   function sessionButton(x, { question = false, why = false } = {}) {
     const { machine, session } = x;
     const [group, word] = CENTER_STATES[stateOf(session)];
-    const { asked, title } = session.question || {};
+    const { asked } = session.question || {};
+    const { title } = shownCard(session.question || {});
     const k = key(machine.id, session.id);
     const kind = question ? 'ask' : why ? 'failed' : 'row';
     const todo = kind === 'row' && todoOf(session);
@@ -3320,7 +3403,7 @@ export function center(was) {
     return h('li', {}, sessionButton(x, options), crew && crewList(x, crew.shown, crew.more));
   }));
   const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), project(session), session.cwd, sinceText({ machine, session }),
-    todoOf(session), crewOf(session), wroteOf(machine, session), session.error, session.restored, state.latest.get(key(machine.id, session.id))];
+    todoOf(session), crewOf(session), wroteOf(machine, session), session.error, session.restored, session.interrupted, state.latest.get(key(machine.id, session.id))];
 
   function drawForYou() {
     const need = needing();
@@ -3457,6 +3540,50 @@ function planList(tasks) {
     h('span', { class: 'ps' }, ui(`plan_${x.status}`)))));
 }
 
+const splitOnce = (text, by) => {
+  const at = text.indexOf(by);
+  return at < 0 ? [] : [text.slice(0, at), text.slice(at + by.length)];
+};
+
+// A question as the reader sees it: the permission and trust cards of the
+// Claude and Antigravity agents, which ask in English, in the phone's language;
+// any other as it came. The app's own rule (`select_labels`,
+// session/view/dialogs.rs) over the same catalog. Only to show: an answer
+// carries the option as it came.
+function shownCard({ title, options }) {
+  const card = Array.isArray(options) && title && (trustCard(title, options) || permissionCard(title, options));
+  return card || { title, options };
+}
+const wireText = (name) => english?.[`session.${name}`] ?? '';
+const cardText = (name, vars = {}) => fill((words || botTexts)?.[`session.${name}`] || wireText(name), vars);
+
+function permissionCard(title, options) {
+  const [before, after] = splitOnce(wireText('permission.ask'), '{tool}');
+  if (!before || !after) return null; // an older page, without these texts
+  const [role, rest] = splitOnce(title, before);
+  const [tool, subject] = splitOnce(rest ?? '', after);
+  // A role's name can come before it.
+  if (!tool || tool.includes('\n') || (role && !role.endsWith(': ')) || (subject && !subject.startsWith(' '))) return null;
+  const names = options.length === 2 ? ['once', 'deny']
+    : options.length === 3 ? ['once', options[1] === wireText('permission.edits') ? 'edits' : 'session', 'deny'] : [];
+  const found = options.map((option) => names.find((name) => wireText(`permission.${name}`) === option));
+  if (!names.length || !names.every((name) => found.includes(name))) return null;
+  return { title: `${role}${cardText('permission.ask', { tool })}${subject}`, options: found.map((name) => cardText(`permission.${name}`)) };
+}
+
+function trustCard(title, options) {
+  const names = [['yes', 'no'], ['open', 'do_not_open']]
+    .find((pair) => options.length === 2 && pair.every((name, i) => wireText(`trust.${name}`) === options[i]));
+  const [before, after] = splitOnce(wireText('trust.asks'), '{agent}');
+  const [heading, folder] = splitOnce(title, '\n');
+  if (!names || !before || !after || folder == null) return null;
+  const [role, rest] = splitOnce(heading, before);
+  const [agent, more] = splitOnce(rest ?? '', after);
+  if (agent == null || (more && more !== ` ${fill(wireText('trust.only'), { agent })}`)) return null;
+  const says = [cardText('trust.asks', { agent }), more && cardText('trust.only', { agent })].filter(Boolean).join(' ');
+  return { title: `${role}${says}\n${folder}`, options: names.map((name) => cardText(`trust.${name}`)) };
+}
+
 // A question the agent waits on: `answer` gets what is chosen. With `field`
 // false the words are written elsewhere, beside what says whose question it is.
 // `about` is what the agent said of it, when it came (api/session-details).
@@ -3467,6 +3594,7 @@ function askCard(q, { machine, session, answer, field: written = true, about = n
   const r = q.req;
   const id = `ask-${r.id}`;
   const disabled = q.busy || q.done || off || sending;
+  const shown = shownCard(r);
   let body;
   if (r.method === 'confirm') {
     body = [
@@ -3485,8 +3613,9 @@ function askCard(q, { machine, session, answer, field: written = true, about = n
       marks ? h('div', { class: 'acts' }, r.options.filter((option, i) => !r.marks[i] && option !== r.own).map((option, i) => h('button', { class: 'btn primary', type: 'button', disabled, 'data-key': `${id}-end-${i}`, onclick: () => answer({ value: option }) }, option)))
       : h('div', { class: 'choices' }, (r.options || []).filter((option) => option !== r.own).map((option, i) => {
         const label = typeof option === 'string' ? option : option?.label ?? String(option);
+        const read = shown.options === r.options ? label : shown.options[i];
         return h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-${i}`, onclick: () => answer({ value: label }) },
-        about?.descriptions?.[label] ? h('span', { class: 'described' }, label, h('small', {}, about.descriptions[label])) : label, icon('chev', 'go'));
+        about?.descriptions?.[label] ? h('span', { class: 'described' }, read, h('small', {}, about.descriptions[label])) : read, icon('chev', 'go'));
       })),
       h('button', { class: 'ghost dismiss', type: 'button', disabled, 'data-key': `${id}-x`, onclick: () => answer({ cancelled: true }) }, ui('ask_dismiss')),
     ];
@@ -3511,7 +3640,7 @@ function askCard(q, { machine, session, answer, field: written = true, about = n
   }
   return h('article', { class: 'ask', 'aria-labelledby': `${id}-q` },
     h('p', { class: 'qh' }, icon('error', 'm'), [about?.of > 1 ? ui('center_question_of', about) : ui('question'), ...(written ? [basename(session?.cwd), machine?.name] : [])].filter(Boolean).join(' · ')),
-    h('h2', { class: 'q', id: `${id}-q` }, r.title || ui(r.method === 'confirm' ? 'ask_allow' : 'ask_untitled')),
+    h('h2', { class: 'q', id: `${id}-q` }, shown.title || ui(r.method === 'confirm' ? 'ask_allow' : 'ask_untitled')),
     aboutQuestion(about),
     body,
     h('p', { class: 'outcome', role: 'status' }, q.busy || sending ? ui('ask_sending') : q.done ? ui('ask_answered') : ''),
@@ -3528,6 +3657,7 @@ const AGENT_WAKE = '[System-generated Gentle Agents notification, not written by
 const PATH_TOOLS = new Set(['edit', 'write', 'read', 'ls']);
 const OUTPUT_LINES = 400;
 const GONE_AFTER = 3; // refused session streams before asking whether it still exists
+const LOST_TRIES = 5; // times a lost session is asked for again while its machine says it is connected
 
 function toolTitle(name) {
   if (TOOL_TITLES[name]) return TOOL_TITLES[name];
@@ -4011,6 +4141,9 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
   }
 }
 
+// What only this page shows: no snapshot has it.
+const PAGE_ONLY = new Set(['notice', 'trail', 'worked']);
+
 // A session transcript, built from its snapshot and live records. The
 // conversation screen renders `items` (re-rendering those in `dirty`, or all
 // of them after `reset`); `session()` is its entry in the list and `onLatest(latest)`
@@ -4020,8 +4153,10 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     items: [],
     tools: new Map(),
     streamIx: null,
+    loadedAnswer: null, // the `timestamp` of the snapshot's newest answer, until another one comes
     questions: new Map(), // id -> {req, busy, error, done, draft}
     working: false,
+    interrupted: false, // its server's stop cut the last turn, and it hasn't run since
     startedAt: null,
     loaded: false,
     start: '', // the snapshot's conversation, and where it starts (`historyBefore`)
@@ -4058,6 +4193,13 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.streamIx = null;
   }
 
+  // An answer being written, `blocks` so far: the records that follow go to it.
+  function startAnswer(blocks, sent) {
+    push({ kind: 'assistant', sent, id: sayId(), blocks, streaming: true, error: null });
+    c.streamIx = c.items.length - 1;
+    c.loadedAnswer = null;
+  }
+
   function settleTools() {
     for (const tool of c.tools.values()) {
       if (tool.status === 'running') {
@@ -4071,10 +4213,10 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     if (latest) onLatest(latest);
   }
 
-  // What a finished call changes beyond its own line: a surface drawn or
-  // updated, the plan.
+  // What a call changes beyond its own line: a surface drawn or updated, also
+  // while it waits for the user's decisions, and the plan once it is done.
   function noteTool(tool) {
-    if (tool.status !== 'done') return;
+    if (tool.status === 'failed') return;
     if (tool.name === 'gentle_ui') {
       const snap = snapshotOf(tool.details);
       if (snap) {
@@ -4088,7 +4230,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         }
       }
     }
-    const tasks = todoTasks(tool);
+    const tasks = tool.status === 'done' && todoTasks(tool);
     if (tasks) c.todo = tasks;
   }
 
@@ -4101,7 +4243,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   // Its place in the history names it, the same in every snapshot, counted
   // from the snapshot's first item: those of earlier pages are below 0.
   function customItem(m) {
-    return { kind: 'custom', id: `custom-${c.items.length - c.prepended}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
+    return { kind: 'custom', sent: m.timestamp, id: `custom-${c.items.length - c.prepended}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
   }
 
   // The agent's messages are named too, for the thoughts the reader opens in
@@ -4143,11 +4285,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       switch (m?.role) {
         case 'user': {
           const text = userText(m);
-          if (text != null) items.push({ kind: 'user', text, images: imagesOf(m.content) });
+          if (text != null) items.push({ kind: 'user', sent: m.timestamp, text, images: imagesOf(m.content) });
           break;
         }
         case 'assistant': {
-          items.push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
+          items.push({ kind: 'assistant', sent: m.timestamp, blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
           for (const block of Array.isArray(m.content) ? m.content : []) {
             if (block?.type !== 'toolCall') continue;
             const result = results.get(block.id);
@@ -4163,7 +4305,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'bashExecution':
-          items.push({ kind: 'shell', command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
+          items.push({ kind: 'shell', sent: m.timestamp, command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
           break;
         case 'custom':
           if (m.display !== false && textOf(m.content).trim()) items.push(customItem(m));
@@ -4209,9 +4351,27 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.page = null;
   }
 
+  // What names a message or a call in every snapshot; null when nothing does.
+  const placeOf = (item) => (item.kind === 'tool' ? item.id : item.sent ? `${item.kind}-${item.sent}` : null);
+
+  // The lines only this page shows, by the item each one follows, '' for those
+  // before the first. The session tells the profile's again itself.
+  function pageLines() {
+    const lines = new Map();
+    let after = '';
+    for (const item of c.items) {
+      if (!PAGE_ONLY.has(item.kind)) after = placeOf(item);
+      else if (after != null && !item.retold) lines.set(after, [...lines.get(after) || [], item]);
+    }
+    return lines;
+  }
+
   function loadSnapshot(snap) {
+    const file = snap?.state?.sessionFile;
+    const lines = file && file === c.state?.sessionFile ? pageLines() : new Map();
+    const { start } = c;
     c.items = [];
-    c.start = `${snap?.state?.sessionFile || ''}-${snap?.historyBefore || ''}`;
+    c.start = `${file || ''}-${snap?.historyBefore || ''}`;
     c.before = snap?.historyBefore || null;
     c.page = null;
     c.older = [];
@@ -4226,12 +4386,17 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     const messages = Array.isArray(snap?.messages) ? snap.messages : [];
     // A call with no result yet is still running while the agent streams.
     const streaming = Boolean(snap?.state?.isStreaming);
+    if (c.start === start) lines.get('')?.forEach(push);
+    c.loadedAnswer = messages.findLast((m) => m?.role === 'assistant')?.timestamp ?? null;
     for (const item of itemsOf(messages, streaming, 0)) {
       push(item);
-      if (item.kind !== 'tool') continue;
-      c.tools.set(item.id, item);
-      noteTool(item);
+      if (item.kind === 'tool') {
+        c.tools.set(item.id, item);
+        noteTool(item);
+      }
+      lines.get(placeOf(item))?.forEach(push);
     }
+    c.interrupted = Boolean(snap?.interrupted);
     c.working = streaming;
     // The host says how many wait, not which: none left is all it can tell.
     if (snap?.state?.pendingMessageCount === 0) {
@@ -4263,7 +4428,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       }
     }
     const open = [...c.questions.values()].at(-1);
-    if (open) remember({ lead: open.req.title || open.req.message || 'Asks a question' });
+    if (open) remember({ lead: shownCard(open.req).title || open.req.message || 'Asks a question' });
   }
 
   // A question the reader answered leaves its decision in the transcript:
@@ -4271,13 +4436,15 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   function answered(q, payload, at = Date.now()) {
     const r = q.req;
     const verb = payload?.cancelled ? 'dismissed' : r.method === 'confirm' ? (payload?.confirmed ? 'approved' : 'denied') : 'answered';
-    const subject = r.method === 'confirm' ? r.message || r.title : payload?.value;
+    const picked = r.options?.indexOf(payload?.value) ?? -1;
+    const subject = r.method === 'confirm' ? r.message || r.title : picked < 0 ? payload?.value : shownCard(r).options[picked];
     return push({ kind: 'trail', verb, at, subject: subject ? firstLine(subject, 80) : '' });
   }
 
   function applyRecord(r) {
     switch (r?.type) {
       case 'agent_start':
+        c.interrupted = false;
         c.working = true;
         if (c.startedAt == null) c.startedAt = Date.now();
         break;
@@ -4295,21 +4462,17 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const m = r.message || {};
         if (m.role === 'user') {
           const text = userText(m);
-          if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
+          if (text != null) push({ kind: 'user', sent: m.timestamp, text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
-          push({ kind: 'assistant', id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
-          c.streamIx = c.items.length - 1;
+          startAnswer(blocksOf(m.content), m.timestamp);
         }
         break;
       }
       case 'message_update': {
         const update = r.assistantMessageEvent || {};
-        if (c.streamIx == null) {
-          // Attached mid-message: the snapshot didn't hold it yet.
-          push({ kind: 'assistant', id: sayId(), blocks: [], streaming: true, error: null });
-          c.streamIx = c.items.length - 1;
-        }
+        // Attached mid-message: the snapshot didn't hold it yet.
+        if (c.streamIx == null) startAnswer([]);
         const item = c.items[c.streamIx];
         const at = Number(update.contentIndex) || 0;
         // Blocks before this one that the stream hasn't described yet.
@@ -4337,8 +4500,15 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const m = r.message || {};
         if (m.role === 'custom') {
           if (m.display !== false && textOf(m.content).trim()) push(customItem(m));
-        } else if (m.role === 'assistant' && c.streamIx != null) {
+        } else if (m.role === 'assistant') {
+          // Pi adds the finished answer to its messages before it writes this
+          // record: a snapshot taken in between already holds it.
+          const loaded = c.loadedAnswer;
+          c.loadedAnswer = null;
+          if (loaded != null && loaded === m.timestamp) break;
+          if (c.streamIx == null) startAnswer([]);
           const item = c.items[c.streamIx];
+          item.sent = m.timestamp;
           item.blocks = blocksOf(m.content);
           item.streaming = false;
           item.error = assistantError(m);
@@ -4365,7 +4535,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const tool = c.tools.get(r.toolCallId);
         if (tool) {
           tool.output = textOf(r.partialResult?.content);
+          tool.details = r.partialResult?.details || null;
           touch(tool);
+          noteTool(tool);
         }
         break;
       }
@@ -4388,9 +4560,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       case 'extension_ui_request':
         if (DIALOGS.has(r.method)) {
           addQuestion(r);
-          remember({ lead: r.title || r.message || 'Asks a question' });
+          remember({ lead: shownCard(r).title || r.message || 'Asks a question' });
         } else if (r.method === 'notify' && r.message) {
-          push({ kind: 'notice', text: r.message, tone: r.notifyType === 'error' ? 'bad' : r.notifyType === 'warning' ? 'warn' : '' });
+          push({ kind: 'notice', retold: r.id === 'profile', text: r.id === 'profile' ? withNames(r.message) : r.message, tone: r.notifyType === 'error' ? 'bad' : r.notifyType === 'warning' ? 'warn' : '' });
         }
         break;
       case 'queue_update':
@@ -4448,6 +4620,9 @@ export function conversation(machineId, sessionId) {
     sending: false,
     reloading: false, // `/reload` is restarting its agent
     switching: false, // `/resume` asked for another conversation
+    lost: false, // why its server stopped sending it: `seek` looks for it
+    seeking: 0, // the timer of its next look
+    tries: 0, // looks since its machine was last away, or it last came
     replaced: null, // and the one on screen may not be the session's any more: 'waiting' for its snapshot, or 'loaded' and not drawn yet
     refusals: 0, // the host refused the stream this many times in a row
     gone: false, // and lists no such session
@@ -4461,9 +4636,8 @@ export function conversation(machineId, sessionId) {
   const expanded = new Set(); // the tool calls and thoughts the reader opened, by id
   const collapsedTools = new Set(); // the runs of calls the reader folded, by their first
   // The composer bar: what the agent runs with, and what the session's
-  // Gentle Shell extension reports (null: not asked yet; `desktop` false:
-  // the session has no extension that answers).
-  const bar = { model: null, thinking: null, levels: null, percent: null, stats: null, agents: null, jobs: null, changes: null, profile: null };
+  // extension reports (null: not asked yet).
+  const bar = { model: null, thinking: null, percent: null, stats: null, agents: null, jobs: null, changes: null, profile: null, mode: null };
   const images = []; // {type, mimeType, data, url} waiting to be sent
   const files = []; // {name, size, blob, path} waiting too; `path` once the session's machine has it
   let sending = []; // those of them on their way
@@ -4481,8 +4655,40 @@ export function conversation(machineId, sessionId) {
       expand: (title, build) => openSheet(title, build(), { full: true }),
     }),
   };
-  const command = (cmd) => request('api/command', { machine: machineId, session: sessionId, command: cmd });
-  const ask = (method, params) => desktop(machineId, sessionId, method, params);
+  // The commands this session said it doesn't know: their controls go.
+  const unknown = new Set();
+  const command = async (cmd) => {
+    try {
+      return await request('api/command', { machine: machineId, session: sessionId, command: cmd });
+    } catch (error) {
+      if (/^Unknown command\b/i.test(error.message)) {
+        unknown.add(cmd.type);
+        drawBar();
+      }
+      throw error;
+    }
+  };
+  // What its agent announces (`announcedBy`): `methods` once it said so. Asked
+  // again when that fails, and of the agent a new snapshot is of.
+  let methods = null;
+  let announcing = null;
+  function announced() {
+    if (!announcing) {
+      const now = announcing = announcedBy(machineId, sessionId);
+      now.then((said) => {
+        if (announcing !== now) return;
+        methods = said;
+        drawBar();
+      }, () => { if (announcing === now) announcing = null; });
+    }
+    return announcing;
+  }
+  // Until it says so its controls stay, as they were.
+  const offers = (method) => !methods || methods.has(method);
+  const ask = async (method, params) => {
+    if (!(await announced()).has(method)) throw new Error(`${method} is not offered by this session`);
+    return desktop(machineId, sessionId, method, params);
+  };
 
   const title = h('h1', { tabindex: '-1' });
   const machineChip = h('span', { class: 'chip mac' });
@@ -4492,6 +4698,7 @@ export function conversation(machineId, sessionId) {
   const earlier = h('div', { class: 'earlier' });
   earlier.dataset.mark = '';
   const ended = h('section', { class: 'ended', role: 'status', hidden: true });
+  const cut = h('p', { class: 'cut line warn', role: 'status', hidden: true });
   const asks = h('section', { class: 'asks', 'aria-label': 'Questions from the agent' });
   // The working strip: only its words are a live region; the clock ticks outside it.
   const stripIcon = h('span', { 'aria-hidden': 'true' });
@@ -4538,7 +4745,7 @@ export function conversation(machineId, sessionId) {
     h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
     strip,
     h('main', {},
-      tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
+      tx, cut, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
   // At the transcript's end while its conversation is on its way: the first
   // one, or the one `/resume` chose.
@@ -4559,7 +4766,7 @@ export function conversation(machineId, sessionId) {
   let seen = 0; // its content's height when gap was last measured
   let pending = false; // gap was kept while the box was too tall to show it
   let resizedAt = -Infinity; // when the transcript's box last changed size
-  let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
+  let touched = true; // the reader put a finger, wheel or key on it, or lifted it, since that resize
   let dragging = false; // a finger or pointer is on it right now
   let scrolledAt = -Infinity; // when it last scrolled
   const fromEnd = () => tx.scrollHeight - tx.scrollTop - tx.clientHeight;
@@ -4680,7 +4887,8 @@ export function conversation(machineId, sessionId) {
   // (to its very start, #1338), and reading that as the reader scrolling up
   // would stop it following its end. Such a scroll puts the transcript back.
   // A drag that began before the resize is still the reader's, and so is the
-  // momentum after the finger lifts (touchedAt moves to the lift). A finger's
+  // momentum after the finger lifts (the lift counts as touching it). Which
+  // came last is told by their order: both can share a millisecond. A finger's
   // drag lasts from touchstart to touchend: the browser cancels its pointer
   // (pointercancel) as soon as the native pan takes over, with the finger still
   // down, so pointer events only track a mouse or a pen.
@@ -4691,7 +4899,7 @@ export function conversation(machineId, sessionId) {
     if (dragPointer === null || e.pointerId !== dragPointer) return;
     dragPointer = null;
     dragging = false;
-    touchedAt = Date.now();
+    touched = true;
   };
   document.addEventListener('pointerup', release, true);
   document.addEventListener('pointercancel', release, true);
@@ -4700,7 +4908,7 @@ export function conversation(machineId, sessionId) {
     const up = name.endsWith('end') || name.endsWith('up') || name.endsWith('cancel');
     const pointer = name.startsWith('pointer');
     tx.addEventListener(name, (e) => {
-      touchedAt = Date.now();
+      touched = true;
       if (pointer && e?.pointerType === 'touch') return;
       if (down) {
         dragging = true;
@@ -4718,7 +4926,7 @@ export function conversation(machineId, sessionId) {
   });
   tx.addEventListener('scroll', () => {
     scrolledAt = Date.now();
-    const noInput = !dragging && touchedAt < resizedAt;
+    const noInput = !dragging && !touched;
     const settling = Date.now() - resizedAt < 500 && noInput;
     if (!boxed() || settling) return hold();
     // A late event at the clamped top is not a new reader position.
@@ -4735,6 +4943,7 @@ export function conversation(machineId, sessionId) {
   // A question card, the keyboard or the composer growing resizes the transcript.
   const resized = new ResizeObserver(() => {
     resizedAt = Date.now();
+    touched = false;
     hold();
     edge();
     nearTop();
@@ -4816,6 +5025,7 @@ export function conversation(machineId, sessionId) {
   // -- view
 
   let frame = 0;
+  let drawnFile = null; // the conversation on screen
   function schedule() {
     if (!left && !frame) frame = requestAnimationFrame(flush);
   }
@@ -4855,17 +5065,33 @@ export function conversation(machineId, sessionId) {
     }
   }
 
+  // Said until there is a message: a notice isn't one.
+  function drawFirst() {
+    const empty = c.loaded && !c.ended && !c.before && c.items.every((item) => PAGE_ONLY.has(item.kind));
+    const line = tx.querySelector(':scope > .line.first');
+    if (!empty) line?.remove();
+    else if (!line) tx.insertBefore(h('p', { class: 'line first' }, 'No messages yet. Write the first one below.'), tx.children[0] ?? null);
+  }
+
   function flush() {
     frame = 0;
+    if (c.gone) return; // what says so stays
     if (c.reset) {
-      c.stick = true;
+      const file = c.state?.sessionFile;
+      if (!file || file !== drawnFile) c.stick = true;
+      drawnFile = file;
+      const end = tx.scrollHeight - tx.scrollTop;
       const focused = focusedThought(tx);
       tx.replaceChildren();
       for (const item of c.items) tx.append((item.el = renderItem(item, expanded, rctx)));
       focusThought(tx, focused);
-      if (c.loaded && !c.items.length && !c.ended && !c.before) tx.append(h('p', { class: 'line first' }, 'No messages yet. Write the first one below.'));
+      drawFirst();
       c.reset = false;
       drawEarlier();
+      if (!c.stick) {
+        tx.scrollTop = tx.scrollHeight - end;
+        seen = tx.scrollHeight;
+      }
     } else {
       if (c.older.length || earlier.dataset.mark !== earlierMark()) {
         keepPlace(() => {
@@ -4875,7 +5101,7 @@ export function conversation(machineId, sessionId) {
           groupTools();
         });
       }
-      tx.querySelector(':scope > .line.first')?.remove();
+      drawFirst();
       for (const item of c.dirty) {
         const node = renderItem(item, expanded, rctx);
         if (item.el?.isConnected) {
@@ -4954,6 +5180,9 @@ export function conversation(machineId, sessionId) {
 
   function drawChrome() {
     if (left) return;
+    const says = c.interrupted && !c.gone ? ui('turn_interrupted') : '';
+    cut.hidden = !says;
+    if (cut.textContent !== says) cut.textContent = says;
     drawHeader();
     const { machine } = meta();
     const off = machine?.status === 'unreachable';
@@ -5070,7 +5299,7 @@ export function conversation(machineId, sessionId) {
     const attached = images.length > 0 || files.length > 0;
     if ((!text && !attached) || c.sending || c.switching || c.replaced || c.editing || c.stopping || input.disabled) return;
     // Alone, as on the desktop; with anything more it is a message.
-    if (!attached && text === '/resume') return showResume();
+    if (!attached && text === '/resume' && offers('list_sessions')) return showResume();
     if (!attached && text === '/reload') return reload();
     // Those of a send that failed and those added meanwhile.
     if (tooMuch(files)) {
@@ -5403,7 +5632,9 @@ export function conversation(machineId, sessionId) {
       h('div', { class: 'kvs' },
         row(ui('details_machine'), machine?.name),
         row(ui('details_folder'), session?.cwd ? pathView(session.cwd) : ''),
-        row(ui('details_model'), model ? model.name || model.id : '')),
+        row(ui('details_model'), model ? modelName(model) : ''),
+        row(ui('details_next'), session?.nextModel ? listedName(session.nextModel) || withNames(session.nextModel) : ''),
+        row(ui('details_permissions'), bar.mode && modeText(bar.mode))),
       c.ended || c.gone ? null
         : h('button', { class: 'btn sec warn', type: 'button', onclick: () => {
           sheet.close();
@@ -5483,22 +5714,73 @@ export function conversation(machineId, sessionId) {
       h('span', { class: 'pill' }, icon(iconName), h('span', {}, text)));
   }
 
+  // The agents of `run_agent`: Gentle Shell doesn't list them, their widget
+  // does (`pi_rpc::extensions`).
+  let runAgents = [];
+  let agentsChanged = null; // draws the open list of agents again
+  function hearRunAgents(r) {
+    const states = (list) => list.map((a) => `${a.id} ${a.status}`).join();
+    const before = states(runAgents);
+    try {
+      runAgents = r.widgetLines ? JSON.parse(r.widgetLines[1]).data.agents : [];
+    } catch {
+      return; // not understood: the last ones stand
+    }
+    if (states(runAgents) === before) return;
+    drawBar();
+    agentsChanged?.();
+  }
+
+  // What the session's extension tells by itself: its profile or its
+  // permission mode changed, from here or anywhere.
+  function hearDesktop(r) {
+    let said;
+    try {
+      said = JSON.parse(r.widgetLines[0]);
+    } catch {
+      return;
+    }
+    if (said?.event === 'profile_binding_changed') readProfile();
+    else if (said?.event === 'profile_applied') refreshAgent();
+    else if (said?.event === 'permission_mode_changed') {
+      bar.mode = said.data?.mode || null;
+      bar.modeSaid = said;
+      drawBar();
+    }
+  }
+
   let profileChip = null;
   function drawBar() {
     const model = bar.model || c.state?.model;
     const thinking = bar.thinking ?? c.state?.thinkingLevel;
     const items = [];
-    if (model) items.push(chip('brain', model.name || model.id, `Model: ${model.name || model.id}. Change it`, showModels));
-    if (thinking) items.push(chip('gauge', thinking, `Effort: ${thinking}. Change it`, showLevels));
-    items.push(chip('gauge', percentText(bar.percent), `Context used: ${percentText(bar.percent)}. Session stats`, showStats, bar.percent >= 80 ? 'warn' : ''));
-    {
+    if (model && !unknown.has('get_available_models') && !unknown.has('set_model')) {
+      const name = modelName(model);
+      const { nextModel } = meta().session || {};
+      // The list says it a moment more once it arrived.
+      const next = nextModel && nextModel !== `${model.provider}/${model.id}` && nameOf(nextModel);
+      if (next && !models.length) naming ??= readModels().then(drawBar, () => {});
+      items.push(next ? chip('brain', `${name} → ${next}`, ui('model_next', { model: name, next }), showModels, 'next') : chip('brain', name, `Model: ${name}. Change it`, showModels));
+    }
+    if (thinking && !unknown.has('set_thinking_level')) items.push(chip('gauge', thinking, `Effort: ${thinking}. Change it`, showLevels));
+    if (bar.mode && offers('set_permission_mode')) items.push(chip('shield', modeText(bar.mode), ui('mode_chip', { mode: modeText(bar.mode) }), showModes, bar.mode === 'super-yolo' ? 'warn' : ''));
+    if (!unknown.has('get_session_stats')) items.push(chip('gauge', percentText(bar.percent), `Context used: ${percentText(bar.percent)}. Session stats`, showStats, bar.percent >= 80 ? 'warn' : ''));
+    profileChip = null;
+    if (offers('get_config')) {
       const unsaved = unsavedProfiles(machineId).length > 0;
       profileChip = chip('profile', bar.profile || ui('profiles_chip'), ui(unsaved ? 'profiles_chip_unsaved' : 'profiles_title'), showProfiles, unsaved ? 'warn' : '');
       items.push(profileChip);
-      const running = (bar.agents || []).filter(isLiveAgent).length;
-      items.push(chip('agents', bar.agents ? `${running || bar.agents.length}` : '…', `Subagents: ${bar.agents ? bar.agents.length : 'loading'}`, showAgents, running ? 'live' : ''));
+    }
+    if (offers('list_subagents')) {
+      const agents = [...bar.agents || [], ...runAgents];
+      const running = agents.filter(isLiveAgent).length;
+      items.push(chip('agents', bar.agents ? `${running || agents.length}` : '…', `Subagents: ${bar.agents ? agents.length : 'loading'}`, showAgents, running ? 'live' : ''));
+    }
+    if (offers('list_jobs')) {
       const jobsRunning = (bar.jobs || []).filter(isLiveJob).length;
       items.push(chip('jobs', bar.jobs ? `${jobsRunning || bar.jobs.length}` : '…', `Background processes: ${bar.jobs ? bar.jobs.length : 'loading'}`, showJobs, jobsRunning ? 'live' : ''));
+    }
+    if (offers('get_changes')) {
       const files = bar.changes?.files || [];
       const added = files.reduce((a, f) => a + (Number(f.added) || 0), 0);
       const deleted = files.reduce((a, f) => a + (Number(f.deleted) || 0), 0);
@@ -5529,8 +5811,13 @@ export function conversation(machineId, sessionId) {
   // A read that fails keeps what was last read: the chip stays, and its
   // sheet says why when opened.
   let desktopBusy = false;
+  let desktopAgain = false; // asked for while it was being read
   async function refreshDesktop() {
-    if (desktopBusy || c.ended || c.gone) return;
+    if (c.ended || c.gone) return;
+    if (desktopBusy) {
+      desktopAgain = true;
+      return;
+    }
     desktopBusy = true;
     const read = (method, params) => ask(method, params).catch(() => undefined);
     const agents = await read('list_subagents');
@@ -5539,8 +5826,13 @@ export function conversation(machineId, sessionId) {
     if (jobs !== undefined) bar.jobs = Array.isArray(jobs?.jobs) ? jobs.jobs : [];
     const changes = await read('get_changes');
     if (changes !== undefined) bar.changes = changes || { files: [], roots: [] };
+    const permissions = await read('get_permission_mode');
+    if (permissions !== undefined) bar.mode = permissions?.mode || null;
     await readProfile(); // it draws the bar
     desktopBusy = false;
+    if (!desktopAgain) return;
+    desktopAgain = false;
+    await refreshDesktop();
   }
 
   // The profile this session uses, never the default for new ones. One that
@@ -5557,54 +5849,105 @@ export function conversation(machineId, sessionId) {
     refreshDesktop();
   }
 
-  async function showModels() {
-    const sheet = openSheet('Model', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading models…'));
+  // -- the model: one of another provider can wait for the session's work
+
+  let models = []; // as last read
+  let missing = []; // the providers it has none of, {provider, why, command}; none from an older server
+  let loadingMore = false; // its server still asks other agents for theirs; an older one doesn't say it
+  let naming = null; // the read for the name of one that waits, only once
+  const readModels = async () => {
+    const data = (await command({ type: 'get_available_models' }))?.data;
+    missing = data?.unavailable || [];
+    loadingMore = data?.loading === true;
+    return (models = data?.models || []);
+  };
+  const listedName = (route) => models.find((m) => `${m.provider}/${m.id}` === route)?.name;
+  const nameOf = (route) => listedName(route) || rules.shortModel(route);
+  // An agent that starts says only the id.
+  const modelName = (m) => listedName(`${m.provider}/${m.id}`) || m.name || m.id;
+  let modelsChanged = null; // draws the open list of models again
+  let choosing = null; // the model asked for, and its sheet: {route, sheet}
+
+  // The server's word for a choice whose place another one took: the bar says
+  // that one.
+  const REPLACED = 'Another model was chosen instead';
+  function modelFailed(why) {
+    if (why !== REPLACED) sendError.textContent = ui('model_failed', { error: withNames(why) });
+  }
+
+  async function chooseModel(m, sheet) {
+    choosing = { route: `${m.provider}/${m.id}`, sheet };
     try {
-      const models = (await command({ type: 'get_available_models' }))?.data?.models || [];
+      const answer = await command({ type: 'set_model', provider: m.provider, modelId: m.id });
+      if (!answer?.data?.waits) bar.model = m;
+      sheet.close();
+      refreshAgent();
+    } catch (error) {
+      if (sheet.body.isConnected) refill(sheet.body, h('p', { class: 'err' }, withNames(error.message)));
+      // A lost answer isn't a failure: the bar and the records say what came of it.
+      else if (wasAnswered(error)) modelFailed(error.message);
+    }
+  }
+
+  async function showModels() {
+    const kept = { text: '' };
+    const sheet = openSheet('Model', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading models…'), { onClose: () => { modelsChanged = null; } });
+    const draw = async () => {
+      await readModels();
+      if (!sheet.body.isConnected) return;
       const current = bar.model || c.state?.model;
       const providers = [...new Set(models.map((m) => m.provider))];
       const row = (m) => {
         const on = current?.id === m.id && current?.provider === m.provider;
         return {
-          // The search reads all three: what it is called, its id and its provider.
-          text: [m.name, m.id, m.provider].filter(Boolean).join(' '),
+          // The search reads all: what it is called, its id and its provider.
+          text: [m.name, m.id, m.provider, providerName(m.provider)].filter(Boolean).join(' '),
           node: h('li', {}, h('button', {
             class: `opt compact${on ? ' on' : ''}`, type: 'button',
             onclick: async (e) => {
               e.currentTarget.disabled = true;
-              try {
-                await command({ type: 'set_model', provider: m.provider, modelId: m.id });
-                bar.model = m;
-                sheet.close();
-                refreshAgent();
-              } catch (error) {
-                refill(sheet.body, h('p', { class: 'err' }, error.message));
-              }
+              await chooseModel(m, sheet);
             },
           }, h('span', { class: 'ol' }, h('b', {}, m.name || m.id), h('span', { class: 'd' }, [m.contextWindow ? `${Math.round(m.contextWindow / 1000)}k context` : '', m.reasoning ? 'reasoning' : '', Array.isArray(m.input) && m.input.includes('image') ? 'images' : ''].filter(Boolean).join(' · '))),
           on ? icon('check', 'go') : null)),
         };
       };
-      refill(sheet.body, models.length ? searchable({
-        search: 'Search models', noun: 'models', headline: 'No model matches', every: 'Show every model',
-        groups: providers.map((provider) => ({
-          label: PROVIDER_NAMES[provider] || models.find((m) => m.provider === provider)?.providerName || provider,
+      const { scrollTop } = sheet.body;
+      // An older server only gives the command that signs in.
+      const why = (gone) => h('p', { class: 'hint' }, gone.signIn || gone.command
+        ? ui('model_sign_in', { machine: meta().machine?.name || '' })
+        : ui('model_not_listed', { why: gone.why }));
+      refill(sheet.body, models.length || missing.length || loadingMore ? searchable({
+        search: 'Search models', noun: 'models', headline: 'No model matches', every: 'Show every model', more: loadingMore, kept,
+        groups: [...providers.map((provider) => ({
+          label: PROVIDER_NAMES[provider] ? providerName(provider) : models.find((m) => m.provider === provider)?.providerName || provider,
           rows: models.filter((m) => m.provider === provider).map(row),
-        })),
+        })), ...missing.map((gone) => ({
+          label: providerName(gone.provider),
+          rows: [],
+          about: { text: `${gone.provider} ${providerName(gone.provider)}`, node: why(gone) },
+        }))],
       }) : []);
+      sheet.body.scrollTop = scrollTop;
+    };
+    // A read that fails later leaves the list there is.
+    modelsChanged = () => draw().catch(() => {});
+    try {
+      await draw();
     } catch (error) {
       refill(sheet.body, h('p', { class: 'err' }, error.message));
     }
   }
 
   async function showLevels() {
-    let levels = bar.levels;
-    if (!levels) {
-      try {
-        levels = (await command({ type: 'get_available_thinking_levels' }))?.data?.levels;
-      } catch { /* the defaults */ }
-      levels = Array.isArray(levels) && levels.length ? levels : ['off', 'minimal', 'low', 'medium', 'high'];
-      bar.levels = levels;
+    let levels;
+    try {
+      levels = (await command({ type: 'get_available_thinking_levels' }))?.data?.levels;
+    } catch { /* the defaults */ }
+    if (!Array.isArray(levels) || !levels.length) {
+      const model = bar.model || c.state?.model;
+      const theirs = rules.SUBSCRIPTIONS.includes(model?.provider);
+      levels = theirs ? rules.supportedLevels([model], `${model.provider}/${model.id}`) : ['off', 'minimal', 'low', 'medium', 'high'];
     }
     const current = bar.thinking ?? c.state?.thinkingLevel;
     const sheet = openSheet('Effort', h('div', { class: 'levels', role: 'group', 'aria-label': 'Effort' }, levels.map((level) => h('button', {
@@ -5620,6 +5963,31 @@ export function conversation(machineId, sessionId) {
         }
       },
     }, level))));
+  }
+
+  function showModes() {
+    const antigravity = (bar.model || c.state?.model)?.provider === 'antigravity';
+    const sheet = openSheet(ui('details_permissions'), [
+      h('div', { class: 'opts', role: 'radiogroup', 'aria-label': ui('details_permissions') }, MODES.map((mode) => {
+        const lacks = antigravity && mode === 'super-yolo';
+        return h('button', {
+          class: 'opt compact', type: 'button', role: 'radio', 'aria-checked': String(mode === bar.mode), disabled: lacks,
+          onclick: async () => {
+            try {
+              const said = bar.modeSaid;
+              await ask('set_permission_mode', { mode });
+              if (bar.modeSaid === said) bar.mode = mode; // else it was told, or a newer one
+              sheet.close();
+              drawBar();
+            } catch (error) {
+              sheet.body.append(h('p', { class: 'err' }, withNames(error.message)));
+            }
+          },
+        }, h('span', { class: 'ol' }, h('b', {}, modeText(mode)), h('span', { class: 'd' }, modeText(mode, lacks ? '_lacks' : '_description'))),
+        mode === bar.mode ? icon('check', 'go') : null);
+      })),
+      h('p', { class: 'hint' }, ui('mode_hint')),
+    ]);
   }
 
   async function showStats() {
@@ -5638,7 +6006,7 @@ export function conversation(machineId, sessionId) {
         row('Cost', money(st.cost)),
         row('Messages', st.totalMessages != null ? count(st.totalMessages) : ''),
         row('Tool calls', st.toolCalls != null ? count(st.toolCalls) : '')),
-      h('button', { class: 'btn sec', type: 'button', onclick: async (e) => {
+      unknown.has('compact') ? null : h('button', { class: 'btn sec', type: 'button', onclick: async (e) => {
         e.currentTarget.disabled = true;
         e.currentTarget.textContent = 'Compacting…';
         try {
@@ -5666,7 +6034,8 @@ export function conversation(machineId, sessionId) {
       machine: meta().machine || { id: machineId },
       session: sessionId,
       ask,
-      readModels: async () => (await command({ type: 'get_available_models' })).data.models,
+      readModels,
+      loadingMore: () => loadingMore,
       readProfile: () => again().readProfile(),
       applied: (name) => again().usesProfile(name),
       edited: () => onScreen(view?.machine === machineId).drawBar(),
@@ -5682,8 +6051,8 @@ export function conversation(machineId, sessionId) {
         // Their tasks come from its server, as in the Command center; an older
         // one doesn't say them.
         const details = request(`api/session-details?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`).catch(() => null);
-        const agents = (await ask('list_subagents'))?.agents || [];
-        bar.agents = agents;
+        bar.agents = (await ask('list_subagents'))?.agents || [];
+        const agents = [...bar.agents, ...runAgents];
         drawBar();
         const does = new Map(); // by id, the line under each one's task
         refill(sheet.body, agents.length ? h('ul', { class: 'runs' }, agents.map((a) => {
@@ -5692,10 +6061,17 @@ export function conversation(machineId, sessionId) {
           return h('li', { class: live ? 'live' : '' },
             h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
             does.get(a.id),
-            h('p', { class: 'meta' }, [a.model, a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '', money(a.usage?.cost)].filter(Boolean).join(' · ')),
-            live ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
+            h('p', { class: 'meta' }, [a.model && withNames(a.model), a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '',
+              // 0 while it works is one not known yet, as in the app.
+              live && !a.usage?.cost ? '' : money(a.usage?.cost)].filter(Boolean).join(' · ')),
+            live && offers('cancel_subagent') ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
               e.currentTarget.disabled = true;
               try {
+                if (runAgents.some(({ id }) => id === a.id)) {
+                  // Its widget says when it stopped.
+                  await command({ type: 'prompt', message: `${STOP_RUN_AGENT} ${a.id}` });
+                  return;
+                }
                 await ask('cancel_subagent', { id: a.id });
               } catch (error) {
                 sheet.body.append(h('p', { class: 'err' }, error.message));
@@ -5708,6 +6084,7 @@ export function conversation(machineId, sessionId) {
         refill(sheet.body, h('p', { class: 'err' }, error.message));
       }
     };
+    agentsChanged = () => (sheet.body.isConnected ? draw() : null);
     draw();
   }
 
@@ -5806,14 +6183,36 @@ export function conversation(machineId, sessionId) {
     {
       snapshot(snap) {
         if (c.replaced) c.replaced = 'loaded';
+        found();
+        c.tries = 0;
         loadSnapshot(snap);
         schedule();
+        // Another agent may answer now, with its own model and permissions.
+        announcing = null;
+        bar.model = null;
+        bar.thinking = null;
+        bar.mode = null;
+        unknown.clear();
+        runAgents = []; // told again right after, when there are
         refreshAll();
       },
       record(r) {
+        // These are no part of the transcript.
+        if (r?.type === 'available_models_changed') {
+          modelsChanged?.();
+          if (library?.session === sessionId) library.modelsChanged();
+          return;
+        }
+        if (r?.type === 'response') {
+          if (r.success === false) modelFailed(r.error);
+          refreshAgent();
+          return;
+        }
         if (!c.loaded) return;
         applyRecord(r);
         schedule();
+        if (r?.widgetKey === 'gentle-run-agents') hearRunAgents(r);
+        if (r?.widgetKey === 'gentle-desktop-rpc') hearDesktop(r);
         if (r?.type === 'agent_settled' || r?.type === 'compaction_end') refreshAll();
         else if (r?.type === 'tool_execution_end' && /^(subagent|job|bash)/.test(c.tools.get(r.toolCallId)?.name || '')) refreshDesktop();
       },
@@ -5824,15 +6223,24 @@ export function conversation(machineId, sessionId) {
       ended(data) {
         // The browser reconnects by itself if the restart then fails.
         if (c.reloading) return;
-        c.ended = data?.reason || true;
+        found();
         c.working = false;
-        c.replaced = null;
-        live.close();
-        c.linked = true;
+        if (data?.lost) {
+          // Its server stopped, and brings the session back when it returns.
+          c.lost = data.reason || true;
+          c.linked = false;
+          live.pause();
+          seek(true);
+        } else {
+          c.ended = withMode(data?.reason) || true;
+          c.replaced = null;
+          live.close();
+          c.linked = true;
+        }
         showBanner();
         // The host may end a stream before any conversation came: nothing is
         // loading any more, the card above the composer says why.
-        if (!c.loaded) {
+        if (c.ended && !c.loaded) {
           c.loaded = true;
           c.reset = true;
         }
@@ -5848,12 +6256,56 @@ export function conversation(machineId, sessionId) {
     },
   );
 
-  // The host keeps refusing this session's stream and its machine, connected,
-  // doesn't list it: say so instead of loading forever.
+  // Not looking for a lost session any more.
+  function found() {
+    c.lost = false;
+    clearTimeout(c.seeking);
+    c.seeking = 0;
+  }
+
+  // What becomes of a lost session. The list and its stream come in any order,
+  // so each time either speaks it is decided from what both say now:
+  // - its machine isn't connected, or the list is old: wait for the list. The
+  //   tries start over, also while one is under way, and one said to be over
+  //   for having none left is looked for again;
+  // - it is, and lists the session: follow it, later if it was `just` lost, as
+  //   the list may not have noticed the stop yet; with no tries left, over;
+  // - it is, and has listed all it has without it: over (`checkGone`).
+  function seek(just = false) {
+    const { machine, session } = meta();
+    if (!state.linked || machine?.status !== 'connected') {
+      clearTimeout(c.seeking);
+      c.seeking = 0;
+      c.tries = 0;
+      if (c.lost && c.ended) {
+        c.ended = null;
+        c.linked = false;
+        showBanner();
+      }
+    } else if (c.lost && !c.ended && session && !c.seeking) {
+      const again = () => {
+        found();
+        c.tries++;
+        live.reopen();
+      };
+      if (c.tries >= LOST_TRIES) {
+        c.ended = c.lost;
+        c.replaced = null;
+        c.linked = true;
+      } else if (just) c.seeking = setTimeout(again, 1000 * 2 ** c.tries);
+      else again();
+    }
+    checkGone();
+  }
+
+  // Its machine, connected, doesn't list this session, which was lost or whose
+  // stream the host keeps refusing: say so instead of loading forever.
   function checkGone() {
-    if (c.gone || c.ended || c.refusals < GONE_AFTER || !state.linked || !state.machines) return;
+    if (c.gone || c.ended || !(c.lost || c.refusals >= GONE_AFTER) || !state.linked || !state.machines) return;
     const { machine, session } = meta();
     if (session || (machine && machine.status !== 'connected')) return;
+    if (c.lost && machine && !sessionsKnown(machine, false)) return;
+    found();
     live.close();
     c.linked = true;
     c.replaced = null;
@@ -5882,6 +6334,12 @@ export function conversation(machineId, sessionId) {
   });
   return {
     machines() {
+      // It waits for the session's work: the bar says so.
+      if (choosing && meta().session?.nextModel === choosing.route) {
+        choosing.sheet.close();
+        choosing = null;
+      }
+      seek();
       drawChrome();
       checkGone();
     },
@@ -5896,6 +6354,7 @@ export function conversation(machineId, sessionId) {
       left = true;
       // Not the text on its way: it comes back only if it is refused.
       keepUnsent(input.value.trim() === c.sendingText ? '' : input.value, files.filter((file) => !sending.includes(file)));
+      found();
       live.close();
       stopTick();
       stopPoll();
@@ -6140,6 +6599,7 @@ const botTexts = (() => {
   const catalogs = JSON.parse(source.textContent);
   const language = navigator.language.toLowerCase().split('-')[0];
   if (catalogs[language]) botLang = language;
+  english = catalogs.en;
   return { ...catalogs.en, ...catalogs[language] };
 })();
 
@@ -7129,7 +7589,8 @@ export function usageRows(data) {
   }));
 }
 
-const PROVIDER_NAMES = { anthropic: 'Claude', openai: 'OpenAI', 'openai-codex': 'ChatGPT (Codex)', google: 'Gemini', 'google-gemini-cli': 'Gemini CLI', 'github-copilot': 'GitHub Copilot', xai: 'Grok' };
+// The command that stops an agent of run_agent, which its extension has.
+const STOP_RUN_AGENT = '/gentle-run-agents:stop';
 
 function statsScreen() {
   const body = h('div', { class: 'scroll grid2' });
@@ -7138,17 +7599,37 @@ function statsScreen() {
   screen.replaceChildren(navbar('Stats'), h('main', {}, body));
 
   async function load(machine, refresh = false) {
-    const session = (machine.sessions || []).find((x) => x.state === 'working') || (machine.sessions || [])[0];
-    if (!session) return;
-    const entry = { loading: true, error: '', usage: asked.get(machine.id)?.usage || null, stats: asked.get(machine.id)?.stats || null, session: session.id };
+    const working = (machine.sessions || []).find((x) => x.state === 'working');
+    const sessions = [...new Set([working, ...(machine.sessions || [])])].filter(Boolean);
+    if (!sessions.length) return;
+    const entry = { loading: true, error: '', usage: asked.get(machine.id)?.usage || null, stats: asked.get(machine.id)?.stats || null, session: null };
     asked.set(machine.id, entry);
     draw();
-    try {
-      if (refresh) await desktop(machine.id, session.id, 'refresh_subscription_usage', {});
-      entry.usage = usageRows(await desktop(machine.id, session.id, 'get_subscription_usage', {}));
-      entry.stats = await desktop(machine.id, session.id, 'get_usage_stats', {}).catch(() => null);
-    } catch (error) {
-      entry.error = error.message;
+    // The first whose agent says it.
+    let failed = null;
+    let without = false;
+    for (const { id } of sessions) {
+      try {
+        const offered = await announcedBy(machine.id, id);
+        if (!offered.has('get_subscription_usage')) {
+          without = true;
+          continue;
+        }
+        entry.session = id;
+        const read = (method) => desktop(machine.id, id, method, {});
+        if (refresh && offered.has('refresh_subscription_usage')) await read('refresh_subscription_usage');
+        entry.usage = usageRows(await read('get_subscription_usage'));
+        entry.stats = offered.has('get_usage_stats') ? await read('get_usage_stats').catch(() => null) : null;
+        entry.loading = false;
+        break;
+      } catch (error) {
+        failed ??= error;
+      }
+    }
+    // None gave it. One that has it and fails isn't one without it.
+    if (entry.loading) {
+      if (failed && (entry.session || !without)) entry.error = failed.message;
+      else [entry.usage, entry.stats] = [[], null];
     }
     entry.loading = false;
     if (!left) draw();
@@ -7156,10 +7637,10 @@ function statsScreen() {
 
   function usageCard(p) {
     return h('section', { class: 'usage' },
-      h('h3', {}, PROVIDER_NAMES[p.provider] || p.provider, p.plan ? h('span', { class: 'tag' }, p.plan) : null),
+      h('h3', {}, providerName(p.provider), p.plan ? h('span', { class: 'tag' }, p.plan) : null),
       p.status && !/^(ok|ready|fresh)$/i.test(p.status) ? h('p', { class: 'line warn' }, p.status) : null,
       p.limits.map((l) => h('div', { class: 'limit' },
-        (l.name && l.name !== (PROVIDER_NAMES[p.provider] || p.provider)) || l.reached
+        (l.name && l.name !== providerName(p.provider)) || l.reached
           ? h('p', { class: 'lname' }, l.name, l.reached ? h('span', { class: 'tag bad' }, 'Limit reached') : null) : null,
         l.windows.map((w) => h('div', { class: 'win' },
           h('div', { class: 'wl' }, h('span', {}, w.label), h('b', {}, `${Math.round(w.percent)}% used`)),

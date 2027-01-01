@@ -206,6 +206,7 @@ fn one_of_an_unbuilt_split_waits_until_it_is_loaded(cx: &mut TestAppContext) {
                 session: None,
                 title: Some(title.into()),
                 served: None,
+                agent: None,
             }))
         };
         let layout = PaneTree::Split {

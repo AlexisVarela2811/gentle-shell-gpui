@@ -25,7 +25,7 @@ use crate::shared::{language, ui};
 impl ProfilesView {
     /// An `apply_profile` hasn't been answered yet.
     fn applying(&self) -> bool {
-        self.remote().is_some_and(|remote| remote.applying())
+        self.asked.is_some() || self.remote().is_some_and(|remote| remote.applying())
     }
 
     /// Select `name` to apply it. Whether it can go as saved: with unsaved

@@ -27,17 +27,26 @@ const STOP_DEADLINE: Duration = Duration::from_secs(60);
 /// The most of the bridge's stderr kept to say why it failed.
 const STDERR_LIMIT: usize = 8 * 1024;
 
+/// How long the server program may take to say its version.
+const VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Connect to this machine's server through `program stdio`, with `env`
 /// added to its environment (its state folder, for an isolated app), with
 /// the server's `hello`. A server older than `version`, or one this app
-/// would start without RedirectionGuard ([`replace`]), is replaced first.
+/// would start without RedirectionGuard ([`replace`]), is replaced first,
+/// unless `program` is no newer than it.
 pub fn connect(
     program: &Path,
     env: &[(String, OsString)],
     version: &str,
 ) -> Result<(Connection, Value)> {
     let (connection, hello) = attempt(program, env)?;
-    if !replace(&hello, version, crate::redirection_guard()) {
+    let guarded = crate::redirection_guard();
+    // What would start is `program`: left by an update that couldn't replace
+    // it, it may be no newer, and the agents would stop for nothing.
+    if !replace(&hello, version, guarded)
+        || program_version(program).is_some_and(|its| !replace(&hello, &its, guarded))
+    {
         return Ok((connection, hello));
     }
     // Its agents stop and the next one brings them back (`sessions.json`).
@@ -66,9 +75,23 @@ fn replace(hello: &Value, version: &str, guarded: bool) -> bool {
     older(running, version) || (redirection_guarded(hello) && !guarded)
 }
 
+/// Whether the server `program` is of a version before `version`: an update
+/// brought the app and could not replace it.
+pub fn older_program(program: &Path, version: &str) -> bool {
+    program_version(program).is_some_and(|its| older(&its, version))
+}
+
+/// The version `program version` prints; none when it can't be read.
+fn program_version(program: &Path) -> Option<String> {
+    let mut command = crate::command(program);
+    command.arg("version").stdin(Stdio::null());
+    let (_, said) = crate::output_within(&mut command, VERSION_TIMEOUT)?;
+    said.split_whitespace().last().map(str::to_string)
+}
+
 /// Whether version `running` comes before `ours` (dotted numbers; one that
 /// isn't is never older, so two apps don't replace each other's server).
-fn older(running: &str, ours: &str) -> bool {
+pub fn older(running: &str, ours: &str) -> bool {
     let parse = |version: &str| -> Option<Vec<u64>> {
         version
             .split(['.', '-', '+'])
@@ -148,6 +171,55 @@ fn attempt(program: &Path, env: &[(String, OsString)]) -> Result<(Connection, Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for the server program of version `version`, in front of a
+    /// running server that says `running` until it is asked to stop, and the
+    /// program's version from then on: `stops` in its folder says it was.
+    #[cfg(unix)]
+    fn stand_in(name: &str, version: &str, running: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("gsg-local-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("running"), running).unwrap();
+        let program = dir.join("gentle-shell-server");
+        let script = format!(
+            r#"#!/bin/sh
+cd "$(dirname "$0")"
+if [ "$1" = version ]; then echo "gentle-shell-server {version}"; exit; fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"hello"'*) printf '{{"type":"hello","version":1,"server":"%s"}}\n' "$(cat running)" ;;
+    *stop_server*) echo {version} > running; echo stop >> stops; exit ;;
+  esac
+done
+"#
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    /// #703: an update that couldn't replace the server's file leaves a
+    /// program that would bring the same old server back: the one running,
+    /// and the turns of its agents, are left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_is_stopped_only_for_a_program_that_is_newer() {
+        for (name, program, running, now, stops) in [
+            ("updated", "0.1.41", "0.1.40", "0.1.41", true),
+            ("left", "0.1.40", "0.1.40", "0.1.40", false),
+            ("current", "0.1.41", "0.1.41", "0.1.41", false),
+        ] {
+            let program = stand_in(name, program, running);
+            let (_connection, hello) = connect(&program, &[], "0.1.41").unwrap();
+            assert_eq!(hello["server"], now, "{name}");
+            let dir = program.parent().unwrap();
+            assert_eq!(dir.join("stops").exists(), stops, "{name}");
+            assert_eq!(older_program(&program, "0.1.41"), name == "left");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 
     #[test]
     fn a_guarded_server_gives_way_only_to_an_app_without_the_guard() {

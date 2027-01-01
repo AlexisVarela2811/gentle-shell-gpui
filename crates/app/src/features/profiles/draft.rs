@@ -1,15 +1,83 @@
 //! Draft edits to the shown profile's routes (`RoutingTablePanel`
 //! `setModel` / `setThinking` / `toggleTier`): nothing is written until Save.
 
-use gentle_core::profiles::{self, normalize_model_id};
+use gentle_core::profiles::{self, Job, is_of_run_agent, normalize_model_id, parse_model_ref};
 use gpui_kit::*;
 
 use super::{ProfilesView, Tone, supported_levels};
 use crate::shared::language;
 
+fn on_antigravity(model: &str) -> bool {
+    model.starts_with("antigravity/")
+}
+
+/// Whether `model` can do a review, which has no tools: Antigravity can't start
+/// without its own.
+pub(super) fn can_review(model: &str) -> bool {
+    !on_antigravity(model)
+}
+
 impl ProfilesView {
+    /// Whether `agent` is one of the reviews.
+    fn is_review(&self, agent: &str) -> bool {
+        let jobs = self.jobs();
+        let reviews = jobs.iter().find(|(job, _)| *job == Job::Review);
+        reviews.is_some_and(|(_, agents)| agents.iter().any(|name| name == agent))
+    }
+
+    /// Whether row `key` is only of reviews.
+    pub(super) fn only_reviews(&self, key: &str) -> bool {
+        self.target_keys(key).iter().all(|key| self.is_review(key))
+    }
+
+    /// Whether a review among `agents` has a model that can't do it.
+    pub(super) fn has_broken_review(&self, agents: &[String]) -> bool {
+        agents.iter().any(|agent| {
+            let model = self.draft.get(agent).and_then(|e| e.model.as_deref());
+            self.is_review(agent) && model.is_some_and(|model| !can_review(model))
+        })
+    }
+
+    /// Whether the native reviews (RDD) don't run in a session with this
+    /// profile: none starts from an orchestrator on Antigravity.
+    pub(super) fn skips_rdd(&self) -> bool {
+        let orchestrator = self.draft.orchestrator();
+        let model = orchestrator.and_then(|e| e.model.as_deref());
+        model.is_some_and(on_antigravity)
+    }
+
+    /// Whether the tab's session, which says its models, has none of
+    /// `model`'s provider.
+    fn is_not_here(&self, model: &str) -> bool {
+        let provider = |id: &str| id.split_once('/').map(|(provider, _)| provider.to_string());
+        let of = provider(model);
+        self.session.is_some()
+            && !self.models.is_empty()
+            && !self.models.iter().any(|m| Some(&m.provider) == of.as_ref())
+    }
+
     pub(super) fn set_model(&mut self, key: &str, model: Option<String>, cx: &mut Context<Self>) {
-        let keys = self.target_keys(key);
+        let mut keys = self.target_keys(key);
+        let mut trouble = None;
+        if let Some(model) = model.as_deref().filter(|model| is_of_run_agent(model)) {
+            let all = keys.len();
+            keys.retain(|key| can_review(model) || !self.is_review(key));
+            if keys.is_empty() {
+                self.say(
+                    language::text(cx, "profiles.say.reviews_refused"),
+                    Tone::Bad,
+                );
+                cx.notify();
+                return;
+            }
+            trouble = if self.is_not_here(model) {
+                Some("profiles.say.not_here_note")
+            } else if keys.len() < all {
+                Some("profiles.say.reviews_keep_note")
+            } else {
+                None
+            };
+        }
         let models = self.models.clone();
         let levels = |model: Option<&str>| supported_levels(&models, model);
         profiles::set_model(&mut self.draft, &keys, model.as_deref(), &levels);
@@ -17,13 +85,18 @@ impl ProfilesView {
         let selected = self.selected.clone().unwrap_or_default();
         self.say(
             format!(
-                "{}{}{}{}{selected}.",
+                "{}{}{}{}{selected}.{}",
                 Self::row_label(key, cx),
                 language::text(cx, "profiles.say.model_mid"),
                 label,
                 language::text(cx, "profiles.say.kept_suffix"),
+                trouble.map_or_else(String::new, |note| language::text(cx, note)),
             ),
-            Tone::Info,
+            if trouble.is_some() {
+                Tone::Warn
+            } else {
+                Tone::Info
+            },
         );
         cx.notify();
     }
@@ -121,7 +194,10 @@ impl ProfilesView {
             .update(cx, |s, cx| s.set_value("", window, cx));
         if answer.is_empty() {
             self.say(language::text(cx, "profiles.say.no_custom"), Tone::Info);
-        } else if let Some(model) = normalize_model_id(&answer) {
+        } else if let Some(model) = normalize_model_id(&answer)
+            // One of theirs written only up to its provider is no model.
+            && (!is_of_run_agent(&model) || parse_model_ref(&model).is_some())
+        {
             self.set_model(&key, Some(model), cx);
         } else {
             self.say(language::text(cx, "profiles.say.custom_invalid"), Tone::Bad);

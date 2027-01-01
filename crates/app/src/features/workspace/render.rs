@@ -181,8 +181,8 @@ impl Workspace {
         }
         let scale = f32::from(window.rem_size()) / 16.;
         let x = event.event.position.x;
-        let left_rail = self.layout_profiles.current().has(ToolPlacement::Left);
-        let right_rail = self.layout_profiles.current().has(ToolPlacement::Right);
+        let left_rail = self.rail_shown(ToolPlacement::Left);
+        let right_rail = self.rail_shown(ToolPlacement::Right);
         let (distance, open, revision) = match drag.side {
             Side::Tabs if self.sidebar_compact => return,
             Side::Tabs => (
@@ -261,6 +261,7 @@ impl Render for Workspace {
         // Tabs opened since the last frame get their opening stamp.
         self.sync_tab_stamps();
         self.expire_tab_anchor();
+        self.sync_welcomes(cx);
         // A workspace restored with no tabs has no pane to take the keyboard and
         // never passes through `activate`, so the window is left with nothing
         // focused: the leader's guide opens (it is a window-level interceptor)
@@ -298,8 +299,6 @@ impl Render for Workspace {
         let profile = self.layout_profiles.current();
         let vertical_tabs = profile.vertical_tabs();
         let horizontal_tabs = profile.horizontal_tabs();
-        let left_rail = profile.has(ToolPlacement::Left);
-        let right_rail = profile.has(ToolPlacement::Right);
         let title_utilities = profile.title_utilities;
         let original_controls = profile.original_controls;
         let profile_has_title = profile.has(ToolPlacement::Title);
@@ -320,7 +319,11 @@ impl Render for Workspace {
         let now = std::time::Instant::now();
         let tabs_moving = self.tabs_sidebar_motion.advance(now, cx.reduce_motion());
         let files_moving = self.files_sidebar_motion.advance(now, cx.reduce_motion());
-        if tabs_moving || (files_moving && has_right_panel) {
+        let rails_moving = self.rails_motion.advance(now, cx.reduce_motion());
+        let left_went = self.rail(ToolPlacement::Left, now);
+        let right_went = self.rail(ToolPlacement::Right, now);
+        let (left_rail, right_rail) = (left_went > 0., right_went > 0.);
+        if tabs_moving || rails_moving || (files_moving && has_right_panel) {
             ui::request_animation_frame(window);
         }
         let plan = self.responsive_plan(window_px_at_100, scale, now, cx);
@@ -352,9 +355,8 @@ impl Render for Workspace {
             self.refocus_after_sidebar_hide(window, cx);
         }
         let rail_width = responsive::ROW_GAP + right_sidebar::ACTIVITY_BAR_WIDTH;
-        let floating_left =
-            responsive::ROW_GAP + if left_rail { rail_width } else { 0. } + tabs_width + tabs_gap;
-        let floating_right = responsive::ROW_GAP + if right_rail { rail_width } else { 0. };
+        let floating_left = responsive::ROW_GAP + rail_width * left_went + tabs_width + tabs_gap;
+        let floating_right = responsive::ROW_GAP + rail_width * right_went;
         let floating_width = (window_px_at_100 - floating_left - floating_right).max(0.);
         self.apply_responsive_docks(
             plan,
@@ -374,6 +376,11 @@ impl Render for Workspace {
             self.sidebar_agents_active && (files_sidebar.is_some() || floating_sidebar.is_some()),
             cx,
         );
+        if let Some((memory, _)) = &self.sidebar_memory {
+            // Closing counts at once, not when its animation ends.
+            let shown = self.sidebar_memory_active && self.right_tool_shown();
+            memory.update(cx, |memory, cx| memory.set_shown(shown, cx));
+        }
         let overlay_width = self.files_sidebar_width.min(floating_width);
         // Native web views hide under a screen or a dialog opened over them,
         // and would swallow the pointer while a pane is dragged over them;
@@ -609,6 +616,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_workspaces))
             .on_action(cx.listener(Self::on_open_explorer))
             .on_action(cx.listener(Self::on_close_overlay))
+            .capture_action(cx.listener(Self::close_bot_sheet_before_abort))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_left)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_right)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_up)))
@@ -722,6 +730,9 @@ impl Render for Workspace {
                                             },
                                             cx,
                                         ))
+                                    })
+                                    .when(vertical_tabs, |row| {
+                                        row.child(self.tabs_sidebar_button(cx))
                                     })
                                     .child(self.render_workspace_chip(cx))
                                     // New tabs sit at the sidebar's foot (Agent,
@@ -889,21 +900,7 @@ impl Render for Workspace {
                                                 )
                                             })),
                                     )
-                                    .child(
-                                        ActionButton::new("open-palette")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(IconName::Command))
-                                            .action_tooltip(
-                                                language::text(cx, "workspace.palette.commands"),
-                                                &OpenPalette,
-                                                None,
-                                                cx,
-                                            )
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.on_open_palette(&OpenPalette, window, cx)
-                                            })),
-                                    )
+                                    .child(self.palette_button(window, cx))
                                     // The screens behind one menu; it's lit while
                                     // one of them is open.
                                     .when(original_controls, |d| {
@@ -962,15 +959,8 @@ impl Render for Workspace {
                         },
                     ))
                     .when(left_rail, |row| {
-                        if workspace_modal {
-                            row.child(
-                                div()
-                                    .w(rems(right_sidebar::ACTIVITY_BAR_WIDTH / 16.))
-                                    .flex_none(),
-                            )
-                        } else {
-                            row.child(self.render_activity_bar(ToolPlacement::Left, cx))
-                        }
+                        let side = ToolPlacement::Left;
+                        row.child(self.render_rail(side, left_went, workspace_modal, cx))
                     })
                     // The vertical tab navigator remains independent of the Files panel.
                     .when(vertical_tabs && tabs_width > 0., |row| {
@@ -1052,15 +1042,8 @@ impl Render for Workspace {
                         )
                     })
                     .when(right_rail, |row| {
-                        if workspace_modal {
-                            row.child(
-                                div()
-                                    .w(rems(right_sidebar::ACTIVITY_BAR_WIDTH / 16.))
-                                    .flex_none(),
-                            )
-                        } else {
-                            row.child(self.render_activity_bar(ToolPlacement::Right, cx))
-                        }
+                        let side = ToolPlacement::Right;
+                        row.child(self.render_rail(side, right_went, workspace_modal, cx))
                     }),
             )
             .children(floating_stages)
@@ -1095,9 +1078,7 @@ impl Render for Workspace {
                         .absolute()
                         .top(rems((TITLE_BAR_HEIGHT + responsive::ROW_GAP) / 16.))
                         .bottom(rems(responsive::ROW_GAP / 16.))
-                        .right(rems(
-                            (responsive::ROW_GAP + if right_rail { rail_width } else { 0. }) / 16.,
-                        ))
+                        .right(rems(floating_right / 16.))
                         .w(rems(overlay_width / 16.))
                         .min_w_0()
                         .occlude()
@@ -1385,6 +1366,7 @@ pub(super) mod tests {
                         session: None,
                         title: Some(format!("A terminal tab with a long title {id}")),
                         served: None,
+                        agent: None,
                     }),
                     pinned: false,
                     focused: 0,

@@ -127,16 +127,16 @@ impl Workspace {
     }
 
     /// The folder and the conversation file of session `at`, as this
-    /// computer's server lists it; none for another machine's.
+    /// computer's server lists it, by whichever address; none for another
+    /// machine's.
     pub(super) fn listed_place(
         &self,
         at: &crate::features::remote::SessionRef,
         cx: &App,
     ) -> (Option<String>, Option<String>) {
-        let here = at.machine == gentle_core::remote_machines::THIS_MACHINE;
+        let here = crate::features::remote::is_this_computer(&at.machine, cx);
         let listed = here.then(|| {
-            let mut machines = crate::features::remote::get(cx)?.machines().iter();
-            let machine = machines.find(|m| m.saved.is_this_machine())?;
+            let machine = all_sessions::lists(&at.machine, cx)?;
             let listed = machine.sessions.iter().find(|s| s.id == at.session)?;
             Some((listed.cwd.clone(), listed.session_file.clone()))
         });
@@ -931,6 +931,7 @@ impl Workspace {
             Some((Overlay::Welcome(view), _)) => view.read(cx).usable(cx),
             _ => false,
         };
+        self.recheck_welcome(cx);
         self.overlay = None;
         self.no_folder_chosen(cx);
         if retry {
@@ -1284,6 +1285,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            agent: None,
         };
         let space = Space::new("A".into(), std::env::temp_dir());
         let (workspace, mut cx) = drawn_workspaces(cx, vec![space], 0, 1000., 1.);

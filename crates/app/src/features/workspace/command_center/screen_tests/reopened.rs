@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use gentle_core::remote_machines::THIS_MACHINE;
 use gpui_kit::{AppContext as _, WindowOptions};
 use pi_rpc::remote::relay::{self, Activity};
 
@@ -514,6 +515,33 @@ fn with_its_recipient_gone_it_goes_to_nobody(cx: &mut TestAppContext) {
             home = home.reopens(None);
         }
     }
+}
+
+/// Written for a session of this computer that no tab had, and that one has
+/// when the app opens again: it is for that one, which didn't close.
+#[gpui::test]
+fn one_whose_session_has_a_tab_again_is_for_it(cx: &mut TestAppContext) {
+    in_its_own_app!("one_whose_session_has_a_tab_again_is_for_it");
+    let mut home = Home::saving(cx);
+    let two = home.agents[TWO].clone();
+    home.cx
+        .update(|_, cx| two.update(cx, |two, _| two.follow_served(Some("kept".into()))));
+    home.types("go on");
+    act(&home.workspace, &mut home.cx, |ws, _, cx| ws.save_now(cx));
+    let file = crate::shared::data_dir::app().unwrap();
+    let file = file.join("workspaces.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    saved["command_center"][0]["to"] =
+        json!({"session": {"machine": THIS_MACHINE, "session": "kept"}});
+    std::fs::write(&file, saved.to_string()).unwrap();
+
+    let mut home = home.opens_again(None);
+    assert_eq!(home.message(), "go on");
+    assert!(home.talks_to().starts_with("Two"), "{}", home.talks_to());
+    home.nothing_opened();
+    home.keys("enter");
+    assert_eq!(home.built(), [vec![false, true], vec![false]]);
+    assert_eq!((home.started.get(), home.message()), (1, String::new()));
 }
 
 /// A session of another machine, with a tab here or without one, waits for

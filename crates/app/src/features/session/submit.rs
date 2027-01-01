@@ -67,12 +67,24 @@ pub(super) fn shell_command(text: &str) -> Option<(&str, bool)> {
 }
 
 impl SessionView {
+    /// Why nothing can be sent for now, while the tab goes to another
+    /// conversation: a message would stay in the one it leaves.
+    fn moving(&self, cx: &App) -> Option<String> {
+        let why = if self.fork_pending {
+            "session.submit.fork_pending"
+        } else if self.going_to().is_some() {
+            "session.submit.resume_pending"
+        } else {
+            return None;
+        };
+        Some(language::text(cx, why))
+    }
+
     /// Enter, and the strip's send button: what the composer would send. The
     /// user's own attachments are judged first, then the disk (off the UI
     /// thread), then the backend.
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.fork_pending {
-            let waiting = language::text(cx, "session.submit.fork_pending");
+        if let Some(waiting) = self.moving(cx) {
             self.note(waiting, cx);
             return;
         }
@@ -115,12 +127,14 @@ impl SessionView {
         if alone
             && let Some((name, _)) = builtins::split_command(&typed)
             && matches!(name, "bug" | "gentle:music")
+            && self.runs_command(name)
         {
             self.open_screen_command(typed.trim_start_matches('/'), window, cx);
             return;
         }
         if alone
             && let Some((name, "")) = builtins::split_command(&typed)
+            && self.runs_command(name)
             && matches!(
                 name,
                 "model"
@@ -428,8 +442,7 @@ impl SessionView {
     /// Run a slash command the way typing it would: built-ins and natively
     /// shown commands run here, the rest goes to Pi.
     pub fn run_prompt(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.fork_pending {
-            let waiting = language::text(cx, "session.submit.fork_pending");
+        if let Some(waiting) = self.moving(cx) {
             self.note(waiting, cx);
             return;
         }
@@ -449,6 +462,11 @@ impl SessionView {
             let refusal = no_arguments(name, cx);
             self.note(refusal, cx);
             return true;
+        }
+        if let Some((name, _)) = builtins::split_command(text)
+            && !self.runs_command(name)
+        {
+            return self.refuse_command(name, cx);
         }
         match builtins::classify(text) {
             builtins::Submit::Builtin(builtin) => {
@@ -473,6 +491,41 @@ impl SessionView {
             }
             builtins::Submit::Prompt => self.intercept_pi_builtin(text, cx),
         }
+    }
+
+    /// Whether the app runs its own command `name` in this tab: with another
+    /// agent, only those that don't need Gentle Shell.
+    fn runs_command(&self, name: &str) -> bool {
+        self.agent.is_none() || gentle_core::commands::works_with_any_agent(name)
+    }
+
+    /// `/name` in another agent's tab, which the app doesn't run there: false
+    /// sends it to the agent, for its own commands and those nobody knows. One
+    /// of Gentle Shell's never goes as a prompt: the tab says it isn't here. But
+    /// Gentle Design runs beside the agent too, and answers its own command.
+    fn refuse_command(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        // Any agent starts another conversation, by its own RPC.
+        if name == "new" {
+            self.replace_session(json!({"type": "new_session"}), cx);
+            return true;
+        }
+        if name == "gentle:design" {
+            return false;
+        }
+        let gentle = name.starts_with("gentle:");
+        let own = self.commands.iter().any(|(command, _)| command == name);
+        let known = gentle
+            || name == "clone"
+            || builtins::description_key(name).is_some()
+            || gentle_core::commands::route(name).is_some();
+        let Some(agent) = self.agent.filter(|_| known && (gentle || !own)) else {
+            return false;
+        };
+        let says = language::text(cx, "session.agent.no_command")
+            .replace("{command}", &format!("/{name}"))
+            .replace("{agent}", &language::provider_name(cx, agent.provider()));
+        self.note(says, cx);
+        true
     }
 
     /// A Pi built-in the session feed lists (none on a Shell without it):

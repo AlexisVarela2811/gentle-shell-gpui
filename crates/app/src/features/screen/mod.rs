@@ -24,10 +24,23 @@
 //!   Accessibility elements, for `gentle_core::screen::elements`, and
 //!   `owner(id)`, whose window it is even while it's off screen. `numbers`
 //!   keeps the elements' numbers between commands.
+//! - `waiting`: which launches still wait for their window.
 //! - Windows only: `close(pid)`, what `quit` does there (Unix signals it).
 
 pub mod cli;
+
+/// A background browser action may be visible even when the app lacks focus.
+#[cfg(target_os = "macos")]
+pub(crate) fn visible_at(id: u64, x: f64, y: f64) -> bool {
+    native::windows().is_ok_and(|windows| {
+        windows
+            .iter()
+            .find(|w| (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y))
+            .is_some_and(|w| w.id == id)
+    })
+}
 mod numbers;
+mod waiting;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const FOCUS_FAILED: &str = "couldn't bring the launched app to the front; no input was sent. Retry only when its window is in front";

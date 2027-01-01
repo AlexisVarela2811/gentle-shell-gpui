@@ -68,6 +68,7 @@ impl UsageView {
                 empty,
             } => (cards, others, empty),
         };
+        let others = self.without_usage(cards, others, cx);
         let now = now_ms();
         v_flex()
             .gap_3()
