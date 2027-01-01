@@ -247,6 +247,12 @@ const NOT_OWNER_LOGIN: &str = "only this machine's owner may sign in to its prov
 /// How long an agent has to say which conversation file it writes.
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
 
+/// The same, for a bot session's agent when the server starts: the other
+/// saved sessions start with it, and often Engram too. Nobody is told of a
+/// failure, and nothing tries again until the next start. Clients wait
+/// meanwhile, so it has an end.
+const RESTORE_FILE_DEADLINE: Duration = Duration::from_secs(20);
+
 const DEFAULT_IDLE_TIMEOUT: u64 = 30 * 60;
 const IDLE_SWEEP_STEP: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT_FILE: &str = "idle-timeout.json";
@@ -4338,7 +4344,7 @@ impl Server {
             Some(bot_id) => {
                 retry_failed_login_path();
                 bot_backend(&cwd).and_then(|spec| {
-                    self.spawn_bot(&spec, &bot_id, resume.as_deref())
+                    self.spawn_bot(&spec, &bot_id, resume.as_deref(), FILE_DEADLINE)
                         .map(|(process, incoming, file)| (process, incoming, Some(file)))
                 })
             }
@@ -4992,7 +4998,7 @@ impl Server {
             assignments::save_run(history, assignment_id, run)
         };
         let launch = || {
-            let (process, incoming, file) = self.spawn_bot(&spec, bot_id, None)?;
+            let (process, incoming, file) = self.spawn_bot(&spec, bot_id, None, FILE_DEADLINE)?;
             let start = Start {
                 id: session_id,
                 title: bot.spec.name,
@@ -5102,12 +5108,14 @@ impl Server {
 
     /// Start the agent from `spec`, the account's ordinary launch, in the
     /// permission mode any session of the account starts in, and check its
-    /// conversation file before exposing it or sending any assignment text.
+    /// conversation file, which it has `deadline` to say, before exposing it
+    /// or sending any assignment text.
     fn spawn_bot(
         &self,
         spec: &LaunchSpec,
         bot_id: &str,
         resume: Option<&str>,
+        deadline: Duration,
     ) -> Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>, String), String> {
         let legacy = resume.and_then(|_| self.legacy_bot_sessions(bot_id));
         let mut spec = spec.clone();
@@ -5124,7 +5132,7 @@ impl Server {
         let file_error =
             "the bot session did not report a conversation in this account's sessions folder";
         let state = process
-            .request_blocking(json!({"type":"get_state"}), FILE_DEADLINE)
+            .request_blocking(json!({"type":"get_state"}), deadline)
             .map_err(|_| file_error)?;
         let file = state.data["sessionFile"]
             .as_str()
@@ -5242,13 +5250,17 @@ impl Server {
     }
 
     /// Start a session's agent as `start` says, then list and save it and
-    /// follow its agent.
+    /// follow its agent. A bot's only comes here when the server starts.
     fn start(self: &Arc<Self>, mut start: Start) -> Result<(), String> {
         let (process, incoming) = if let Some(bot_id) = &start.bot_id {
             retry_failed_login_path();
             let spec = bot_backend(&start.cwd)?;
-            let (process, incoming, file) =
-                self.spawn_bot(&spec, bot_id, start.resume.as_deref())?;
+            let (process, incoming, file) = self.spawn_bot(
+                &spec,
+                bot_id,
+                start.resume.as_deref(),
+                RESTORE_FILE_DEADLINE,
+            )?;
             start.resume = Some(file);
             (process, incoming)
         } else {
@@ -5503,7 +5515,7 @@ impl Server {
         engines::stop_and_wait(old);
         let spawned = match bot {
             Some((spec, bot_id)) => self
-                .spawn_bot(&spec, &bot_id, resume.as_deref())
+                .spawn_bot(&spec, &bot_id, resume.as_deref(), FILE_DEADLINE)
                 .map(|(process, incoming, _)| (process, incoming)),
             None => self.spawn_agent(&cwd, launch.as_ref(), agent, resume.as_deref(), None),
         };

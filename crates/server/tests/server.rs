@@ -235,6 +235,7 @@ if [ "$#" -gt 2 ]; then
   printf 'resume\n' >> bot-launches
 fi
 [ ! -f wrong-home ] || file="$PWD/outside.jsonl"
+[ ! -f slow-start ] || sleep 12
 while IFS= read -r line; do
   case "$line" in
     *'"type":"extension_ui_response"'*) printf '%s\n' "$line" >> bot-answers; continue ;;
@@ -952,6 +953,44 @@ fn bot_run_cold_restore_keeps_the_identity_when_the_conversation_is_unavailable(
     assert_eq!(
         std::fs::read_to_string(project.join("bot-prompts")).unwrap(),
         prompt
+    );
+}
+
+/// Right after the machine or the server starts, an agent may take longer
+/// than usual to say its conversation: the session comes back anyway.
+#[test]
+fn a_bot_session_whose_agent_is_slow_to_start_comes_back_after_a_server_restart() {
+    let scratch = Scratch::new("br-slow");
+    let project = scratch.0.join("project");
+    let (client, bot, assignment) = prepare_bot_run(&scratch);
+    let started = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    assert_eq!(started["state"], "delivered");
+    let prompts = std::fs::read_to_string(project.join("bot-prompts")).unwrap();
+    stop_server(&scratch, client);
+    std::fs::write(project.join("slow-start"), "").unwrap();
+    assert!(scratch.command("start").output().unwrap().status.success());
+    // Clients are answered once it is back: a command given meanwhile waits.
+    let shown = scratch.command("status").output().unwrap();
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(
+        shown.starts_with("running") && shown.contains("; 1 session(s)"),
+        "{shown}"
+    );
+    let client = scratch.client();
+    let status = run_request(
+        &client,
+        &bot_run("bot_assignment_status", &bot, &assignment),
+    );
+    assert_eq!(status["state"], "delivered");
+    assert_eq!(status["sessionAvailable"], true, "{status}");
+    assert_eq!(status["sessionId"], started["sessionId"]);
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-launches")).unwrap(),
+        "launch\nlaunch\nresume\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-prompts")).unwrap(),
+        prompts
     );
 }
 
