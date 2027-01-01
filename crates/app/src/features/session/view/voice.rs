@@ -1,6 +1,6 @@
 //! The composer's mic toggle and the install confirmation it opens on first
-//! use. Only on a Shell that offers the voice domain and whose first status
-//! arrived; older ones show nothing here. The states are the machine's:
+//! use. Native chats can use another session's voice; older Shells show
+//! nothing here. The states are the machine's:
 //! idle mic, listening mic, transcribing spinner, installing progress.
 
 use std::rc::Rc;
@@ -30,10 +30,17 @@ impl SessionView {
     /// Nothing without the voice domain.
     pub(super) fn render_voice_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let weak = cx.entity().downgrade();
-        let toggle = move |_: &mut Window, cx: &mut App| {
-            let _ = weak.update(cx, |this, cx| this.toggle_voice(cx));
+        let toggle = move |window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| {
+                this.toggle_voice(cx);
+                if this.borrowed.is_some() {
+                    this.focus_composer(window, cx);
+                }
+            });
         };
-        self.voice_button("session.voice.hold_tooltip", |button, _| button, toggle, cx)
+        let peer = self.voice_provider(cx);
+        let source = peer.as_ref().map_or(self, |peer| peer.read(cx));
+        source.voice_button("session.voice.hold_tooltip", |button, _| button, toggle, cx)
     }
 
     /// That button for any input, which `toggle`s its own dictation. `idle`
@@ -175,7 +182,12 @@ impl SessionView {
     /// The app's own confirmation before the model download: it names the
     /// size and that everything stays local, before anything is sent.
     pub(super) fn render_voice_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.desktop.voice().confirming() || self.voice_lent {
+        let confirms = self
+            .borrowed
+            .as_ref()
+            .and_then(|v| v.lender.upgrade())
+            .is_some_and(|peer| peer.read(cx).lent_voice_confirms());
+        if !confirms && (!self.desktop.voice().confirming() || self.voice_lent.is_some()) {
             return None;
         }
         let weak = cx.entity().downgrade();

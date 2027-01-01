@@ -420,6 +420,8 @@ Under the slider, **Thinking in the chat** shows or hides the model's thinking i
 
 ### Dictation — Talk instead of typing
 
+In native Claude Code and Antigravity chats, you can dictate when another open session on this computer offers voice and is free. The microphone uses that session, but your words go only to the draft where you started. Esc cancels the recording and keeps what you typed.
+
 The composer's microphone button, or Ctrl+Shift+Space, writes what you say in your draft; nothing is sent on its own, and the speech is recognized on your computer. **Configuration → Devices → Dictation** chooses the microphone (the system's default otherwise), tests it with a live level that saves nothing, and keeps up to 100 names and terms to write exactly as you list them. If the microphone you chose is not connected, dictation says so instead of recording from another one. The page needs a Gentle Shell that offers these settings.
 
 ---

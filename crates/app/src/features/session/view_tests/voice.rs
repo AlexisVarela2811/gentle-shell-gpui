@@ -522,6 +522,32 @@ fn releasing_before_the_mic_opened_leaves_it_closed(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn queued_dictation_does_not_follow_a_composer_into_another_conversation(cx: &mut TestAppContext) {
+    use crate::features::session::voice::{Borrower, Dictated};
+
+    let (view, cx) = rooted_tab(cx);
+    type_text(&view, cx, "draft");
+    view.update(cx, |view, cx| {
+        let told = Dictated {
+            to: Borrower::Composer(cx.entity_id()),
+            report: None,
+            error: None,
+            keeps: false,
+            partial: None,
+            transcript: Some(gentle_core::voice::VoiceTranscript {
+                text: "old conversation".into(),
+                truncated: false,
+            }),
+            over: true,
+        };
+        view.apply_dictated(&told, cx);
+        view.reset_desktop_channel(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
+#[gpui::test]
 fn the_toggle_round_trip_inserts_the_transcript_without_sending(cx: &mut TestAppContext) {
     let (view, cx) = voice_tab(true, cx);
     view.read_with(cx, |view, _| {

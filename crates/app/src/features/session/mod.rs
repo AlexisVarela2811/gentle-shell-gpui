@@ -356,9 +356,10 @@ pub struct SessionView {
     /// Voice is writing the composer right now: its own Change events must
     /// not detach the provisional region.
     voice_writing: bool,
-    /// Voice was last asked for by the Command center, for its own input
-    /// ([`Self::lend_voice`]): nothing it hears is for this composer.
-    voice_lent: bool,
+    /// A lent microphone never writes here.
+    voice_lent: Option<voice::Borrower>,
+    voice_peers: Option<voice::Peers>,
+    borrowed: Option<voice::Borrowed>,
     /// The dictation keys went down and haven't come up (see
     /// [`voice::VoiceKeys`]).
     voice_keys: Option<voice::VoiceKeys>,
@@ -553,6 +554,7 @@ impl SessionView {
         });
         // GPUI keeps decoded images until told to drop them.
         cx.on_release(|this, cx| {
+            this.return_voice(cx);
             this.close_lent_voice();
             this.image_cache.release_all(cx);
             for attachment in this.attachments.drain(..) {
@@ -729,7 +731,9 @@ impl SessionView {
             voice_provisional: Default::default(),
             voice_send_pending: false,
             voice_writing: false,
-            voice_lent: false,
+            voice_lent: None,
+            voice_peers: None,
+            borrowed: None,
             voice_keys: None,
             composer_pulse: None,
             kisses: Vec::new(),
@@ -1023,6 +1027,7 @@ impl SessionView {
     pub fn close_agent(&mut self, cx: &mut App) {
         // Before the close: with another client on the session, it only lets
         // go of this one, whose cancel its server then refuses.
+        self.return_voice(cx);
         self.close_lent_voice();
         if self.keep_running {
             return;

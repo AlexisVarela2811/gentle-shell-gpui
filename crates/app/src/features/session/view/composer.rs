@@ -576,6 +576,7 @@ impl SessionView {
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .into_any_element(),
             _ => Button::new("send")
+                .debug_selector(|| "send".into())
                 .small()
                 .primary()
                 .rounded(px(999.))
@@ -607,7 +608,7 @@ impl SessionView {
             .tooltip(language::text(cx, "session.composer.attach_tooltip"))
             .disabled(!ready)
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
-        // The mic toggle beside send, only on a Shell with the voice domain.
+        // The mic toggle beside send, when a microphone is available.
         let voice = self.render_voice_button(cx);
         let plan = self.render_plan_limits_chip(legacy_chips_shown, narrow, cx);
         // Claude reports its windows with a response, not at process startup:
