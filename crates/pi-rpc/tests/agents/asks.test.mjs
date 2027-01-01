@@ -112,6 +112,45 @@ test('anything but a yes is a no', async () => {
     assert.equal(await call('normal', tmpdir(), 'bash', { command: 'ls' }, select), 'no');
 });
 
+test('a tool allowed for the session stops asking, and only that one', async (t) => {
+  const dir = folder(t);
+  const work = join(dir, 'work');
+  process.env.GENTLE_SHELL_CHILD_MODE = 'yolo';
+  // One role's run: the same extension answers every call it makes.
+  const role = (reply) => {
+    let hook;
+    asks({ on: (event, run) => { if (event === 'tool_call') hook = run; } });
+    const asked = [];
+    const run = async (toolName, input) => {
+      const result = await hook({ toolName, input }, {
+        cwd: work,
+        ui: { select: (title, options) => { asked.push({ title, options }); return reply(title); } },
+      });
+      return result ? 'no' : 'goes on';
+    };
+    return { run, asked };
+  };
+  const allowBash = role((title) => (title.startsWith('Allow bash_background?') ? 'Deny' : 'Allow for this session'));
+  assert.equal(await allowBash.run('bash', { command: 'npm test' }), 'goes on');
+  assert.deepEqual(allowBash.asked, [
+    { title: 'Allow bash? npm test', options: ['Allow once', 'Allow for this session', 'Deny'] },
+  ]);
+  // Every command after it, in this run, goes on without a question.
+  assert.equal(await allowBash.run('bash', { command: 'npm run build' }), 'goes on');
+  assert.equal(await allowBash.run('bash', { command: 'npm run lint' }), 'goes on');
+  assert.equal(allowBash.asked.length, 1);
+  // Another tool of the same run still asks, and a no still blocks it.
+  assert.equal(await allowBash.run('bash_background', { command: 'npm run dev' }), 'no');
+  assert.equal(allowBash.asked.length, 2);
+  const denyWrites = role((title) => (title.startsWith('Allow write?') ? 'Deny' : 'Allow for this session'));
+  assert.equal(await denyWrites.run('write', { path: '/etc/hosts' }), 'no');
+  assert.equal(denyWrites.asked.length, 1);
+  // The session is one role's run: another one asks again.
+  const next = role(() => 'Allow once');
+  assert.equal(await next.run('bash', { command: 'npm test' }), 'goes on');
+  assert.equal(next.asked.length, 1);
+});
+
 // ── The real Gentle Shell ─────────────────────────────────────────────────
 
 /** A model that calls what the user's message says, then ends. */
