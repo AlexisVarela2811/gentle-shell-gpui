@@ -27,6 +27,35 @@ impl Home {
         home
     }
 
+    /// The agent that floats in a new canvas, shown.
+    pub(super) fn floats_in_a_canvas(&mut self) -> Entity<SessionView> {
+        use gpui_kit::{AppContext as _, Focusable as _};
+
+        use crate::features::canvas::CanvasView;
+        use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
+        let path = self.dir.0.join("canvas.json");
+        act(&self.workspace, &mut self.cx, |ws, window, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.canvas = Some(Rc::new(|path, window, cx| {
+                let view = cx.new(|cx| CanvasView::open(path, window, cx));
+                PaneItem {
+                    kind: PaneKind::Canvas,
+                    focus: view.focus_handle(cx),
+                    view: view.into(),
+                    title: Rc::new(|_| "canvas".into()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+            ws.leave_command_center(window, cx);
+            ws.open_tab(PaneKind::Canvas, path, None, None, window, cx)
+        });
+        self.click("canvas-agent");
+        self.workspace.read_with(&self.cx, |ws, cx| {
+            ws.pane_agent(ws.focused_pane().unwrap(), cx).unwrap()
+        })
+    }
+
     /// The notices of the bell nobody read.
     fn unread(&self) -> usize {
         self.workspace
@@ -566,32 +595,8 @@ fn a_page_to_pick_on_comes_out_from_under_a_zoomed_one(cx: &mut TestAppContext) 
 /// It hides under the link's menu of the agent that floats in a canvas too.
 #[gpui::test]
 fn a_page_hides_under_a_canvas_agents_menu(cx: &mut TestAppContext) {
-    use gpui_kit::{AppContext as _, Focusable as _};
-
-    use crate::features::canvas::CanvasView;
-    use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
     let mut home = Home::docked(cx);
-    let path = home.dir.0.join("canvas.json");
-    act(&home.workspace, &mut home.cx, |ws, window, cx| {
-        let mut factories = PaneFactories::get(cx);
-        factories.canvas = Some(Rc::new(|path, window, cx| {
-            let view = cx.new(|cx| CanvasView::open(path, window, cx));
-            PaneItem {
-                kind: PaneKind::Canvas,
-                focus: view.focus_handle(cx),
-                view: view.into(),
-                title: Rc::new(|_| "canvas".into()),
-                unsaved: None,
-            }
-        }));
-        cx.set_global(factories);
-        ws.leave_command_center(window, cx);
-        ws.open_tab(PaneKind::Canvas, path, None, None, window, cx)
-    });
-    home.click("canvas-agent");
-    let agent = home.workspace.read_with(&home.cx, |ws, cx| {
-        ws.pane_agent(ws.focused_pane().unwrap(), cx).unwrap()
-    });
+    let agent = home.floats_in_a_canvas();
     home.agents.push(agent);
     home.said(3, &format!("[Read the guide]({GUIDE}) first"));
     home.open_page("about:blank#one", true);

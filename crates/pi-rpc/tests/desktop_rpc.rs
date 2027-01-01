@@ -1346,7 +1346,7 @@ fn full_agent() -> DesktopAgent {
         active_tool: None,
         usage: DesktopAgentUsage {
             total: 15234,
-            cost: 0.0421,
+            cost: Some(0.0421),
             input: Some(12000),
             output: Some(3234),
             cache: Some(5000),
@@ -1534,6 +1534,30 @@ fn agent_entries_decode_model_usage_cost_and_breakdown() {
         "usage": { "total": 0, "cost": 0.0 },
     }));
     assert_eq!(no_model.model, None);
+}
+
+/// `null` is a cost nobody knows; one that is missing or wrong is refused.
+#[test]
+fn an_agents_cost_can_be_unknown() {
+    let list = |usage: Value| {
+        let agent = json!({ "id": "a1", "agent": "explore", "status": "completed",
+            "lastStep": "completed", "usage": usage });
+        let line = response_line("desktop-1", json!({ "agents": [agent] }));
+        record_response(decode_widget(&widget(&line)).unwrap().unwrap()).list_subagents()
+    };
+    let known = list(json!({ "total": 1, "cost": null })).unwrap();
+    assert_eq!(known.agents[0].usage.cost, None);
+    for wrong in [
+        json!({ "total": 1 }),
+        json!({ "total": 1, "cost": -0.5 }),
+        json!({ "total": 1, "cost": "cheap" }),
+    ] {
+        let refused = list(wrong.clone());
+        assert!(
+            matches!(refused, Err(DesktopRpcError::MalformedPayload(_))),
+            "{wrong}"
+        );
+    }
 }
 
 #[test]
@@ -6374,6 +6398,18 @@ fn snapshot_decodes_the_spec_session_sections() {
         .snapshot()
         .unwrap();
     assert_eq!(unbound.session, None);
+}
+
+/// The lists Claude and Antigravity left before 0.2.1 have no ids: Gentle Shell
+/// says them so when it goes on with the conversation.
+#[test]
+fn a_task_without_an_id_leaves_the_snapshot_readable() {
+    let mut sections = live_session_sections();
+    sections["todo"]["items"] = json!([{ "title": "Ship it", "state": "pending", "note": null }]);
+    let data = json!({ "schema": SCHEMA, "sequence": 4, "state": { "session": sections } });
+    let snapshot = ok_response(data).snapshot().unwrap();
+    let items = snapshot.session.unwrap().todo.unwrap().items;
+    assert_eq!(items[0].title, "Ship it");
 }
 
 #[test]

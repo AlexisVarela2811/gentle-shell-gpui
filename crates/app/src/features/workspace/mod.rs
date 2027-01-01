@@ -17,6 +17,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use pi_rpc::remote::relay::Agent;
 
 use crate::features::canvas::{CanvasEvent, CanvasView};
 use crate::features::docs::{DocsEvent, DocsView};
@@ -28,7 +29,7 @@ use crate::features::onboarding::{OnboardingEvent, OnboardingView, Probe};
 use crate::features::palette::{
     Activity, Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
 };
-use crate::features::profiles::{ProfilesEvent, ProfilesView, session_models};
+use crate::features::profiles::{ModelChoice, ProfilesEvent, ProfilesView, session_models};
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, ForkEvent, ForkView, SessionEvent, SessionView};
@@ -63,15 +64,20 @@ pub(crate) mod last_tab;
 mod layout;
 mod leader;
 mod menu;
+#[cfg(test)]
+mod other_agents_tests;
 mod overlays;
 mod panes;
 mod persistence;
+#[cfg(all(test, unix))]
+mod picked_session_tests;
 mod quit;
 pub(crate) mod remote_close;
 mod render;
 mod responsive;
 mod right_sidebar;
 mod shell_watch;
+mod side_panels;
 mod sidebar_motion;
 pub mod sidebars;
 mod spaces;
@@ -80,6 +86,7 @@ pub(crate) mod tab_order;
 mod tab_panel;
 mod tabs;
 mod view;
+mod welcomes;
 mod which_key;
 
 pub(crate) use all_sessions::SessionKey;
@@ -645,6 +652,15 @@ pub struct Workspace {
     /// When the Command center went on screen, while it is there
     /// ([`Self::show_command_center`]). Never saved: every launch shows it.
     home: Option<std::time::Instant>,
+    /// Whether the Command center welcomed when the window was last drawn.
+    welcomed: welcomes::Welcomes,
+    /// The last read of the default model it says: a new one drops it.
+    default_model_read: Option<(PathBuf, Task<()>)>,
+    /// The look at the machine that begins with the app hasn't ended: the
+    /// setup screen may open.
+    checking_setup: bool,
+    /// The tool rails go and come with that.
+    rails_motion: sidebar_motion::SidebarMotion,
     /// Its screen, made the first time it shows and kept: what is chosen and
     /// written there outlives leaving it.
     command_center: Option<(
@@ -758,6 +774,9 @@ pub struct Workspace {
     /// machine's key then the folder's (`remote_machines::Folder::key`):
     /// open by default, and kept for as long as the app runs.
     remote_closed: std::collections::HashSet<String>,
+    /// The conversations picked on other machines whose session is still
+    /// starting there: the machine's key and the conversation's id.
+    resuming_there: Vec<(String, String)>,
     /// The which-key panel for a sequence GPUI holds pending (`gg`); the
     /// leader and pane mode draw their own.
     which_key: Option<which_key::WhichKey>,
@@ -961,6 +980,10 @@ impl Workspace {
             tab_stamps: HashMap::new(),
             last_stamp: 0,
             home: None,
+            welcomed: Default::default(),
+            default_model_read: None,
+            checking_setup: !crate::features::setup::first_run(),
+            rails_motion: Default::default(),
             command_center: None,
             overlay: None,
             floating_terminal: None,
@@ -1012,6 +1035,7 @@ impl Workspace {
             selected_machine: None,
             tab_remote_roots: HashMap::new(),
             remote_closed: Default::default(),
+            resuming_there: Vec::new(),
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),
@@ -1075,7 +1099,7 @@ impl Workspace {
         // at the machine itself while its banner writes in), so the chat
         // never flashes underneath. Later, something required missing: the
         // onboarding screen, once the checks (blocking; PATH probes) return.
-        if crate::features::setup::first_run() {
+        if !this.checking_setup {
             this.open_welcome(None, window, cx);
         } else {
             let words = crate::features::setup::Words::read(cx);
@@ -1112,15 +1136,10 @@ impl Workspace {
                     .background_executor()
                     .spawn(async move { Probe::run(&words) })
                     .await;
-                if !probe.needs_onboarding() {
-                    return;
-                }
                 let _ = this.update_in(cx, |this, window, cx| {
-                    // The explorer a launch without workspaces opened gives
-                    // way: its empty state reopens it.
-                    let asking = this.spaces.is_empty()
-                        && matches!(this.overlay, Some((Overlay::Explorer(_), _)));
-                    if this.overlay.is_none() || asking {
+                    this.checking_setup = false;
+                    cx.notify();
+                    if probe.needs_onboarding() && this.overlay.is_none() {
                         this.open_onboarding(Some(probe), window, cx);
                     }
                 });
@@ -1146,7 +1165,23 @@ impl Workspace {
             prompt,
             url,
             device,
+            by_agent,
         } = request;
+        // The session an agent opens shows in the Command center, and the
+        // user stays there.
+        if by_agent && self.home.is_some() && url.is_none() && device.is_none() {
+            let space = match folder {
+                None if !self.spaces.is_empty() => self.current,
+                folder => {
+                    let folder = folder.unwrap_or_else(|| self.root());
+                    self.workspace_at(folder, cx)
+                }
+            };
+            if prompt.is_some() {
+                self.open_session_behind(space, prompt, window, cx);
+            }
+            return;
+        }
         if let Some(folder) = folder {
             // Only a folder opens nothing to type in: `gsd` typed in the
             // floating terminal leaves the keyboard there.

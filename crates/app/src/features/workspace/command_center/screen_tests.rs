@@ -20,6 +20,7 @@ mod one_input;
 mod pages;
 mod picked;
 mod profile;
+mod profile_models;
 mod question;
 mod refused;
 mod reopened;
@@ -30,6 +31,7 @@ mod traffic;
 mod truth;
 mod unopened;
 mod voice;
+mod welcome;
 
 use std::cell::Cell;
 use std::path::PathBuf;

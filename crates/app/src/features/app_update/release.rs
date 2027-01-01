@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{BINARY, Problem, Words};
+use super::{BINARY, Problem, SUMS, Words};
 use gentle_core::version::{is_newer, stable_parts};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +105,28 @@ pub(super) fn parse_release(json: &str) -> Option<Release> {
                 name: a.name,
                 url: a.browser_download_url,
                 size: a.size,
+            })
+            .collect(),
+    })
+}
+
+/// The stable release tagged `tag` of `repo` (its page), for when the API
+/// can't be asked: this system's archive and the checksums are at known
+/// addresses, their sizes unknown.
+pub(super) fn release_tagged(repo: &str, tag: &str) -> Option<Release> {
+    let version = tag.strip_prefix('v')?;
+    stable_parts(version)?;
+    let archive = asset_name(version, std::env::consts::OS, std::env::consts::ARCH);
+    Some(Release {
+        version: version.to_string(),
+        notes_url: format!("{repo}/releases/tag/{tag}"),
+        assets: archive
+            .into_iter()
+            .chain([SUMS.to_string()])
+            .map(|name| Asset {
+                url: format!("{repo}/releases/download/{tag}/{name}"),
+                name,
+                size: 0,
             })
             .collect(),
     })
@@ -241,6 +263,22 @@ mod tests {
         assert_eq!(name("linux", "aarch64"), None);
         assert_eq!(name("windows", "aarch64"), None);
         assert_eq!(name("freebsd", "x86_64"), None);
+    }
+
+    /// What the API would have said, without it.
+    #[test]
+    fn a_tag_alone_gives_the_release_with_its_archive_and_checksums() {
+        let release = release_tagged("https://g/o/r", "v0.2.0").unwrap();
+        assert_eq!(release.version, "0.2.0");
+        assert_eq!(release.notes_url, "https://g/o/r/releases/tag/v0.2.0");
+        assert_eq!(
+            release.asset(SUMS).unwrap().url,
+            "https://g/o/r/releases/download/v0.2.0/SHA256SUMS"
+        );
+        let archive = asset_name("0.2.0", std::env::consts::OS, std::env::consts::ARCH);
+        assert_eq!(platform_asset(&release).map(|a| a.name.clone()), archive);
+        assert!(release_tagged("https://g/o/r", "v0.2.0-rc.1").is_none());
+        assert!(release_tagged("https://g/o/r", "server-0.2.0").is_none());
     }
 
     #[test]

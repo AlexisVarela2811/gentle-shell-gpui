@@ -30,7 +30,7 @@ use gentle_core::remote_host::RemoteHost;
 use gentle_core::remote_machines::TailnetAddress;
 use gpui_kit::*;
 use pi_rpc::remote::proxy::{Net, WebProxy};
-use pi_rpc::remote::relay::{self as wire, HostSetting, Hosting};
+use pi_rpc::remote::relay::{self as wire, Agent, HostSetting, Hosting};
 use pi_rpc::remote::{Device, PairingRequest};
 use serde_json::Value;
 
@@ -56,6 +56,8 @@ pub(crate) use login::{RemoteLogin, open_login};
 pub(crate) use machines::AddMachineError;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
+#[cfg(test)]
+pub(crate) use machines::set_this_machine;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
     SweepSetting, close_detached_terminal, create_bot, follow_shell_folders, login_target,
@@ -70,21 +72,28 @@ pub(crate) use machines::{
 pub use machines::{
     Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
     close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,
-    make_host, offers_close_undo, offers_engram, offers_exec, offers_files, open_session,
-    opening as opening_session, out_of_reach, remove as remove_machine, rename as rename_machine,
-    serves, session_cwd, session_folder, start_here, start_there, terminal_folder, this_machine,
+    make_host, next_model, offers_close_undo, offers_engram, offers_exec, offers_files,
+    open_session, opening as opening_session, out_of_reach, remove as remove_machine,
+    rename as rename_machine, serves, session_agent, session_cwd, session_folder, start_here,
+    start_there, terminal_folder, this_machine,
 };
 pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
-#[cfg(test)]
-pub(crate) use machines::{reconnect, serve_machine};
 #[cfg(all(test, unix))]
-pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
+pub(crate) use machines::{fail_terminal_list, run_over, serve_this_machine, set_machine_state};
+#[cfg(test)]
+pub(crate) use machines::{hear, reconnect, serve_machine};
 pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;
 pub(crate) use terminals::{
     RelayTerminal, StartTerminal, TerminalInfo, TerminalRecord, start_terminal,
 };
+
+/// The agent a saved conversation is `kind`'s, as its header says it: the
+/// word it is started with (`agent-rpc`), not the relay's.
+pub fn agent_of_file(kind: &str) -> Option<Agent> {
+    Agent::ALL.into_iter().find(|agent| agent.program() == kind)
+}
 
 /// One of a machine's sessions, as a tab follows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,7 +299,8 @@ impl Global for Remote {}
 /// (`GENTLE_SHELL_GPUI_DATA_DIR`) gets a server of its own, in its folder.
 /// Without it, an installed app downloads it beside itself from its own
 /// release, once per run (`app_update::repair_server`): an update by
-/// 0.1.31's updater brought only the app. Else how to get it: a
+/// 0.1.31's updater brought only the app. So it does with one older than
+/// itself. Else how to get it: a
 /// development build (the app's folder is Cargo's, which keeps its
 /// `.cargo-lock` there) builds it. Blocking: it runs on the thread that
 /// reaches this machine.
@@ -308,6 +318,14 @@ pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std
         .as_deref()
         .map(|dir| dir.join(name))
         .filter(|program| program.is_file());
+    // An update that couldn't replace the server left the one of the version
+    // before. Brought back the same way; until it can be, that one serves,
+    // and Configuration says it is older.
+    if let Some(program) = &beside
+        && pi_rpc::remote::local::older_program(program, env!("CARGO_PKG_VERSION"))
+    {
+        let _ = crate::features::app_update::repair_server();
+    }
     let program = match beside.or_else(|| pi_rpc::find_program("gentle-shell-server")) {
         Some(program) => program,
         None if folder
@@ -319,15 +337,20 @@ pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std
         None => crate::features::app_update::repair_server().map_err(anyhow::Error::msg)?,
     };
     let mut env = Vec::new();
-    if data_dir::overridden()
-        && let Some(dir) = data_dir::app()
-    {
-        env.push((
-            "GENTLE_SHELL_SERVER_DIR".to_string(),
-            dir.join("server").into_os_string(),
-        ));
+    if let Some(dir) = own_server_dir() {
+        env.push((SERVER_DIR.to_string(), dir.into_os_string()));
     }
     Ok((program, env))
+}
+
+/// The variable that says where the server keeps its state.
+pub(crate) const SERVER_DIR: &str = "GENTLE_SHELL_SERVER_DIR";
+
+/// Where an isolated app's own server keeps its state; `None` for the
+/// server every other app shares.
+pub(crate) fn own_server_dir() -> Option<PathBuf> {
+    let dir = data_dir::overridden().then(data_dir::app).flatten()?;
+    Some(dir.join("server"))
 }
 
 /// Read the saved setting and reach this machine's server, which hosts.
@@ -369,6 +392,15 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
 
 pub fn get(cx: &App) -> Option<&Remote> {
     cx.try_global::<Remote>()
+}
+
+/// Whether the machine whose key is `fingerprint` is this computer, by any
+/// of its addresses.
+pub(crate) fn is_this_computer(fingerprint: &str, cx: &App) -> bool {
+    get(cx).is_some_and(|remote| {
+        let mut machines = remote.machines().iter();
+        machines.any(|m| m.saved.fingerprint == fingerprint && m.is_this_computer())
+    })
 }
 
 /// Whether the machine whose key is `fingerprint` last listed session
@@ -512,6 +544,16 @@ impl Remote {
                 .list
                 .iter()
                 .any(|machine| machine.saved.fingerprint == fingerprint)
+    }
+
+    /// The machines that list under Machines: every one but this computer,
+    /// whose sessions list under Workspaces. The host's shared list names
+    /// this computer too, by the address the others reach it at, so they and
+    /// the phone find it; here that entry is this computer again.
+    pub fn other_machines(&self) -> impl Iterator<Item = &Machine> {
+        self.machines()
+            .iter()
+            .filter(|machine| !machine.is_this_computer())
     }
 
     /// Why the machine list could not be read or saved.

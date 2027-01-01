@@ -64,6 +64,47 @@ fn answer_paths_belong_only_to_local_transcripts(cx: &mut TestAppContext) {
     }
 }
 
+/// The versions of a surface that show nothing leave no gap either.
+#[gpui::test]
+fn older_versions_of_a_surface_leave_no_gap(cx: &mut TestAppContext) {
+    use gentle_core::transcript::ToolStatus;
+    use serde_json::json;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (dir, tab, cx) = conversation(cx, "versions", false);
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1000.), gpui_kit::px(3000.)));
+    let spec = json!({"files": [{"path": "src/auth.ts", "hunks": [{"id": "sig", "oldStart": 1,
+        "newStart": 1, "lines": ["-login", "+signIn"]}]}]});
+    let mut live_card_at = |versions: u64| {
+        let shown = |version: u64| Item::Tool {
+            call_id: format!("c{version}"),
+            name: "gentle_ui".into(),
+            args: json!({"action": "show", "kind": "review"}),
+            status: ToolStatus::Done,
+            output: String::new(),
+            images: Vec::new(),
+            details: json!({"id": "rv", "version": version, "kind": "review", "title": "Rename",
+                "spec": spec}),
+            duration_ms: None,
+        };
+        tab.update(cx, |tab, cx| {
+            tab.transcript.items = (1..=versions).map(shown).collect();
+            tab.transcript.touch_all();
+            tab.sync_view(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.debug_bounds("genui-hunk-bar-sig").unwrap().origin.y
+    };
+    let (one, two, four) = (live_card_at(1), live_card_at(2), live_card_at(4));
+    assert!(two > one, "the first says it is updated below");
+    assert_eq!(four, two);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn genui_refs_only_open_on_the_issuing_machine(cx: &mut TestAppContext) {
     use crate::features::genui::{DiagramEvent, Surface};

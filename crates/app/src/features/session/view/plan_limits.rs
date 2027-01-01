@@ -12,10 +12,11 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use gentle_core::usage::subscription::{
-    LimitTone, ProviderUsage, Text, UsageWindow, limit_tone, reset_clock_label, same_subscription,
-    scope_usage, updated_ago, window_display_label, windows_by_length,
+    LimitTone, ProviderUsage, Text, UsageLimit, UsageWindow, limit_tone, reset_clock_label,
+    same_subscription, scope_usage, updated_ago, window_display_label, windows_by_length,
 };
 use pi_rpc::desktop_rpc::{ProviderUsage as RpcProviderUsage, UsageStatus};
+use pi_rpc::remote::relay::Agent;
 
 use super::activity::{ChipHeaderAction, ChipPopoverOptions, chip_popover};
 use super::live::RateLimit;
@@ -144,6 +145,13 @@ pub(super) fn plan_chip(
         reset: reset_clock_label(window.reset_at, now, offset_secs, text),
         percent: percent(window),
     };
+    // Antigravity has the same windows for each group of models: a row says
+    // whose it is.
+    let has_groups = |usage: &ProviderUsage| usage.provider == Agent::Antigravity.provider();
+    let group_row = |limit: &UsageLimit, window: &UsageWindow| PlanRow {
+        label: format!("{} · {}", limit.name, window.label),
+        ..row(window)
+    };
     let status_line = |index: usize| match reported[index].status {
         UsageStatus::Ok => PlanStatus::Updated(updated_ago(usages[index].fetched_at, now, text)),
         UsageStatus::Pending => PlanStatus::Updating,
@@ -159,7 +167,16 @@ pub(super) fn plan_chip(
                 percent: percent(&only.most_used),
                 plan: core.plan.clone(),
                 status_line: Some(status_line(only.index)),
-                rows: windows_by_length(&core.limits).iter().map(row).collect(),
+                rows: if has_groups(core) {
+                    let rows = core.limits.iter().flat_map(|limit| {
+                        let windows = windows_by_length(std::slice::from_ref(limit));
+                        let rows = windows.iter().map(|window| group_row(limit, window));
+                        rows.collect::<Vec<_>>()
+                    });
+                    rows.collect()
+                } else {
+                    windows_by_length(&core.limits).iter().map(row).collect()
+                },
                 fallback_line: None,
                 providers: Vec::new(),
             });
@@ -176,12 +193,17 @@ pub(super) fn plan_chip(
                     .map(|entry| {
                         let core = &usages[entry.index];
                         let name = rpc_provider_title(&core.provider);
+                        let mut limits = core.limits.iter().filter(|_| has_groups(core));
+                        let group = limits.find(|it| it.windows.contains(&entry.most_used));
                         PlanProvider {
                             title: match &core.plan {
                                 Some(plan) => format!("{name} · {plan}"),
                                 None => name.to_string(),
                             },
-                            row: row(&entry.most_used),
+                            row: match group {
+                                Some(limit) => group_row(limit, &entry.most_used),
+                                None => row(&entry.most_used),
+                            },
                             status_line: status_line(entry.index),
                         }
                     })
@@ -311,7 +333,8 @@ impl SessionView {
             // Hidden without data, so its card can't open to ask for it: once
             // the session has a model, ask here (seeding is idempotent and a
             // no-op on Shells without the method), throttled.
-            if self.models.current.is_some() {
+            // Another agent tells its own when it knows them.
+            if self.models.current.is_some() && self.agent.is_none() {
                 self.ask_plan_usage(cx);
             }
             return None;
@@ -676,6 +699,50 @@ mod tests {
                 UsageResetAt::At(1_762_668_000_000.0),
             )
         }
+    }
+
+    /// Its two groups of models have the same windows: each row says whose.
+    #[test]
+    fn antigravitys_rows_say_which_models_they_limit() {
+        let group = |name: &str, week: f64| {
+            // Neither group was used in these five hours: the same window.
+            let five = window("5h", 0.0, UsageResetAt::Null);
+            let week = window_with("7d", week, 604_800.0, UsageResetAt::Null);
+            limit(name, vec![five, week])
+        };
+        let of = |id: &str, limits| provider(id, UsageStatus::Ok, None, None, limits);
+        let providers = [
+            of(
+                "antigravity",
+                vec![
+                    group("Gemini Models", 8.0),
+                    group("Claude and GPT models", 30.0),
+                ],
+            ),
+            of("claude-code", vec![group("claude", 10.0)]),
+        ];
+        let chip = |scope: &[String]| {
+            let none = BTreeMap::new();
+            plan_chip(&providers, false, false, &none, scope, 0, NOW, &english())
+                .expect("chip shown")
+        };
+        let alone = chip(&scope("antigravity"));
+        assert_eq!(alone.percent, Some(30), "the most used of both");
+        let rows = alone.rows.iter();
+        let rows: Vec<_> = rows.map(|row| (&*row.label, row.percent)).collect();
+        assert_eq!(
+            rows,
+            [
+                ("Gemini Models · 5h", Some(0)),
+                ("Gemini Models · 7d", Some(8)),
+                ("Claude and GPT models · 5h", Some(0)),
+                ("Claude and GPT models · 7d", Some(30)),
+            ]
+        );
+        let mixed = chip(&["claude-code".into(), "antigravity".into()]);
+        let rows = mixed.providers.iter();
+        let rows: Vec<_> = rows.map(|provider| &*provider.row.label).collect();
+        assert_eq!(rows, ["Claude and GPT models · 7d", "Weekly · all models"]);
     }
 
     #[test]

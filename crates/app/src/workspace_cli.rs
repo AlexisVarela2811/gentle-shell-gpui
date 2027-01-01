@@ -46,6 +46,9 @@ pub fn run(parsed: Result<Parsed, String>) -> i32 {
 }
 
 fn prepare(mut command: Command) -> Result<Command, String> {
+    if let Command::OpenTab { by_agent, .. } = &mut command {
+        *by_agent = instance::run_by_agent();
+    }
     match &mut command {
         Command::OpenTab { root, .. }
         | Command::Create { root, .. }
@@ -154,11 +157,13 @@ mod tests {
         assert_eq!(
             prepare(Command::OpenTab {
                 kind,
-                root: ".".into()
+                root: ".".into(),
+                by_agent: false,
             }),
             Ok(Command::OpenTab {
                 kind,
-                root: dunce::canonicalize(".").unwrap()
+                root: dunce::canonicalize(".").unwrap(),
+                by_agent: instance::run_by_agent(),
             })
         );
     }

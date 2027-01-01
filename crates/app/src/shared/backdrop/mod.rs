@@ -32,6 +32,7 @@ use gpui_kit::*;
 use crate::platform::power::{self, Power};
 use crate::platform::underlay::Underlay;
 use crate::platform::video::{PlayOptions, VideoError, VideoFrame, VideoPlayer};
+use crate::shared::rose::Rose;
 use crate::shared::themes::Themes;
 use crate::shared::ui;
 pub use model::{Backdrop, SHARE_EXTENSION};
@@ -885,6 +886,8 @@ const DRIFT_STEP: f32 = 1. / 30.;
 /// the picture or video drifts against the pointer, eased; the shell
 /// redraws only while it drifts.
 pub struct Shell {
+    /// Between the theme's background and the content.
+    rose: Entity<Rose>,
     content: AnyView,
     app: Box<dyn Fn(&App) -> AppState>,
     working: Box<dyn Fn(&App) -> bool>,
@@ -913,8 +916,10 @@ impl Shell {
         content: impl Into<AnyView>,
         app: impl Fn(&App) -> AppState + 'static,
         working: impl Fn(&App) -> bool + 'static,
+        cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            rose: cx.new(Rose::new),
             content: content.into(),
             app: Box::new(app),
             working: Box::new(working),
@@ -929,6 +934,11 @@ impl Shell {
             drift: (0., 0.),
             drift_at: Instant::now(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn rose(&self) -> &Entity<Rose> {
+        &self.rose
     }
 
     fn touched(&mut self, cx: &mut Context<Self>) {
@@ -1023,29 +1033,44 @@ impl Render for Shell {
             }))
             .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| this.touched(cx)))
             .children(layer.map(|l| l.element))
-            .child(content(&self.content))
+            // Cached: a scene's frames don't paint a still rose again.
+            .child(
+                AnyView::from(self.rose.clone())
+                    .cached(StyleRefinement::default().absolute().inset_0()),
+            )
+            .child(content(&self.content, window, cx))
     }
 }
 
 /// The workspace inside the shell: cached, so a scene's frames don't render
 /// it again.
-#[cfg(not(windows))]
-fn content(content: &AnyView) -> AnyElement {
-    content
-        .clone()
-        .cached(StyleRefinement::default().size_full())
-        .into_any_element()
-}
-
+///
+/// Except while a screen reader is connected: GPUI builds the accessibility
+/// tree again each frame, and a cached view's reused frame adds none of its
+/// nodes or actions (`Window::reuse_prepaint` in GPUI). Notified while this
+/// frame is drawn, the workspace renders again in the next one, whenever
+/// that comes: it asks for no frame. It stays a cached view because one that
+/// renders again also renders those cached under it (the panes, the files
+/// sidebar), which would otherwise be left out as well.
+///
 /// On Windows the workspace renders with every frame. Windows asks the app
 /// which window control (minimize, maximize, close, title-bar drag) is under
 /// the pointer, and GPUI answers from the control areas painted in the last
 /// frame; a cached view's reused paint leaves those areas out
 /// (`Window::reuse_paint` in GPUI), so while a scene moves the title bar's
 /// buttons stop answering (#543). Cache it here too once GPUI replays them.
-#[cfg(windows)]
-fn content(content: &AnyView) -> AnyElement {
-    content.clone().into_any_element()
+fn content(content: &AnyView, window: &Window, cx: &mut App) -> AnyElement {
+    let accessible = window.is_a11y_active();
+    if accessible {
+        cx.notify(content.entity_id());
+    }
+    if cfg!(windows) && !accessible {
+        return content.clone().into_any_element();
+    }
+    content
+        .clone()
+        .cached(StyleRefinement::default().size_full())
+        .into_any_element()
 }
 
 /// The backdrop layer, and whether its scene or video moves.
@@ -2392,12 +2417,181 @@ mod tests {
     };
     use std::time::{Duration, Instant};
 
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use gpui_kit::{
-        AppContext as _, Bounds, Empty, Entity, TestAppContext, VisualTestContext, WindowBounds,
-        WindowOptions, point, px, size,
+        AnyView, AppContext as _, Bounds, Context, Empty, Entity, IntoElement, Modifiers,
+        MouseButton, ParentElement as _, Render, StyleRefinement, Styled as _, TestAppContext,
+        VisualTestContext, Window, WindowBounds, WindowOptions, div, point, px, size,
     };
 
+    use crate::shared::button::ActionButton;
     use crate::shared::{diagnostics, themes};
+
+    /// A view with a button, and maybe another view cached under it, as the
+    /// workspace has its panes. Counts its renders and its button's clicks.
+    struct Buttons {
+        name: &'static str,
+        nested: Option<Entity<Buttons>>,
+        renders: usize,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Buttons {
+        fn new(name: &'static str, nested: Option<Entity<Buttons>>) -> Self {
+            Self {
+                name,
+                nested,
+                renders: 0,
+                clicks: Rc::default(),
+            }
+        }
+    }
+
+    impl Render for Buttons {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let (name, clicks) = (self.name, self.clicks.clone());
+            div()
+                .size_full()
+                .child(
+                    ActionButton::new(name)
+                        .label(name)
+                        .debug_selector(move || name.into())
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                )
+                .children(self.nested.clone().map(|nested| {
+                    div()
+                        .w_full()
+                        .h(px(100.))
+                        .child(AnyView::from(nested).cached(StyleRefinement::default().size_full()))
+                }))
+        }
+    }
+
+    /// A shell over a workspace with a cached pane, under a theme with no
+    /// background: a test draws the scene's frames by notifying the shell.
+    struct Shelled<'a> {
+        cx: &'a mut VisualTestContext,
+        shell: Entity<Shell>,
+        workspace: Entity<Buttons>,
+        pane: Entity<Buttons>,
+    }
+
+    impl<'a> Shelled<'a> {
+        fn new(cx: &'a mut TestAppContext) -> Self {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                cx.set_global(themes::Themes {
+                    catalog: themes::load_catalog(Vec::new(), Vec::new()),
+                    active: 0,
+                    glass: themes::Glass::DEFAULT,
+                    interface_size: gentle_core::interface_size::DEFAULT,
+                    fonts: themes::Fonts::default(),
+                });
+            });
+            let pane = cx.new(|_| Buttons::new("pane", None));
+            let workspace = cx.new(|_| Buttons::new("workspace", Some(pane.clone())));
+            let content = workspace.clone();
+            let (shell, cx) = cx.add_window_view(|_, cx| {
+                Shell::new(content, |_| AppState::default(), |_| false, cx)
+            });
+            cx.run_until_parked();
+            Self {
+                cx,
+                shell,
+                workspace,
+                pane,
+            }
+        }
+
+        fn scene_frame(&mut self) {
+            self.shell.update(self.cx, |_, cx| cx.notify());
+            self.cx.run_until_parked();
+        }
+
+        /// How many times the workspace and its pane have rendered.
+        fn renders(&self) -> (usize, usize) {
+            let renders = |view: &Entity<Buttons>| view.read_with(self.cx, |v, _| v.renders);
+            (renders(&self.workspace), renders(&self.pane))
+        }
+
+        /// The buttons a screen reader can press, by name.
+        fn pressable(&mut self) -> Vec<String> {
+            let tree: serde_json::Value = self
+                .cx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .expect("an accessibility tree");
+            let mut names: Vec<_> = tree["nodes"]
+                .as_object()
+                .expect("nodes")
+                .values()
+                .map(|node| &node["aria"])
+                .filter(|aria| {
+                    aria["role"] == "Button" && aria["on_action"] == serde_json::json!(["Click"])
+                })
+                .map(|aria| aria["label"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// Presses and releases each button with a scene's frame between.
+        fn click_across_a_frame(&mut self) {
+            for name in ["workspace", "pane"] {
+                let at = self.cx.debug_bounds(name).expect(name).center();
+                self.cx
+                    .simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+                self.scene_frame();
+                self.cx
+                    .simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+            }
+        }
+
+        fn clicks(&self) -> (usize, usize) {
+            let clicks = |view: &Entity<Buttons>| view.read_with(self.cx, |v, _| v.clicks.get());
+            (clicks(&self.workspace), clicks(&self.pane))
+        }
+    }
+
+    #[gpui::test]
+    fn a_screen_reader_keeps_every_button_on_each_frame_of_a_scene(cx: &mut TestAppContext) {
+        let mut shelled = Shelled::new(cx);
+        shelled.cx.simulate_accessibility_activation();
+        shelled.cx.run_until_parked();
+        assert_eq!(shelled.pressable(), ["pane", "workspace"], "on connecting");
+        for frame in 1..=3 {
+            shelled.scene_frame();
+            assert_eq!(shelled.pressable(), ["pane", "workspace"], "frame {frame}");
+        }
+        // Keeping them asks for no frames of its own.
+        let renders = shelled.renders();
+        shelled.cx.run_until_parked();
+        assert_eq!(shelled.renders(), renders);
+        // Nor is a click lost to a frame that renders the button again.
+        shelled.click_across_a_frame();
+        assert_eq!(shelled.clicks(), (1, 1));
+    }
+
+    #[gpui::test]
+    fn a_click_across_a_frame_of_a_scene_counts_once(cx: &mut TestAppContext) {
+        let mut shelled = Shelled::new(cx);
+        shelled.click_across_a_frame();
+        assert_eq!(shelled.clicks(), (1, 1));
+    }
+
+    #[gpui::test]
+    fn without_a_screen_reader_a_scenes_frames_reuse_the_workspace(cx: &mut TestAppContext) {
+        let mut shelled = Shelled::new(cx);
+        let (workspace, pane) = shelled.renders();
+        shelled.scene_frame();
+        shelled.scene_frame();
+        // Windows always renders the workspace itself (see `content`).
+        let again = if cfg!(windows) { 2 } else { 0 };
+        assert_eq!(shelled.renders(), (workspace + again, pane));
+    }
 
     /// Redraws `shell` as a caret or a spinner in its window does, until what
     /// the window paints is `what`.
@@ -2453,7 +2647,7 @@ mod tests {
         let opening = cx.update(|cx| {
             gpui_kit::open_window(options, cx, |_, cx| {
                 let content = cx.new(|_| Empty);
-                cx.new(|_| Shell::new(content, |_| AppState::default(), |_| false))
+                cx.new(|cx| Shell::new(content, |_| AppState::default(), |_| false, cx))
             })
         });
         let (window, shell) = cx.foreground_executor().block_test(opening).unwrap();
@@ -2465,15 +2659,22 @@ mod tests {
         redrawn_until("a picture of them", &shell, cx, |quads| quads < 100);
 
         // At rest nothing draws the window, for longer than any beat of it.
+        // The scene's thread may still have a last frame on its way: one
+        // that keeps drawing never leaves a stretch without any.
         diagnostics::set_enabled(true);
-        for _ in 0..30 {
-            cx.executor().advance_clock(Duration::from_millis(100));
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let [frames, renders, _] = diagnostics::take();
-        assert!(frames.is_empty(), "asked for frames: {frames:?}");
-        assert!(renders.is_empty(), "drew: {renders:?}");
+        let mut drew = Vec::new();
+        let rests = (0..5).any(|_| {
+            for _ in 0..30 {
+                cx.executor().advance_clock(Duration::from_millis(100));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let [frames, renders, _] = diagnostics::take();
+            let quiet = frames.is_empty() && renders.is_empty();
+            drew.push((frames, renders));
+            quiet
+        });
+        assert!(rests, "asked for frames, and drew: {drew:?}");
 
         // Moving again, the window paints the scene's own frames.
         cx.update(|_, cx| cx.set_global(MotionChoice(Motion::Calm)));

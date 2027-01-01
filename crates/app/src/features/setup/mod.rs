@@ -25,6 +25,7 @@ use serde_json::json;
 use crate::features::app_update::Extraction;
 use crate::shared::language;
 
+pub(crate) use extras::welcome_connected;
 pub use fetch::diagram_renderer_source;
 pub use probe::platform_label;
 use probe::{DEADLINE, Version, capture, parse_version};
@@ -75,6 +76,12 @@ pub struct Check {
     pub need: Need,
     pub status: Status,
     pub fix: Fix,
+    /// The subscriptions signed in here, by their provider's id: the Shell's
+    /// registry knows nothing of them.
+    pub subscriptions: Vec<String>,
+    /// What to say instead of that nobody is signed in: a subscription's
+    /// program is here, and whether somebody is signed in to it isn't known.
+    pub unchecked: Option<String>,
 }
 
 /// Progress and tool output, one line at a time.
@@ -182,7 +189,9 @@ pub struct Words {
     provider_signed_in: String,
     provider_key_set: String,
     provider_claude_sign_in: String,
+    subscription: String,
     provider_none: String,
+    provider_unchecked: String,
     // Gentle Shell and its setup.
     shell_missing: String,
     shell_no_pi: String,
@@ -417,7 +426,10 @@ impl Words {
             provider_signed_in: text("setup.provider.signed_in"),
             provider_key_set: text("setup.provider.key_set"),
             provider_claude_sign_in: text("setup.provider.claude_sign_in"),
+            subscription: text("provider.claude_code"),
             provider_none: text("setup.provider.none"),
+            provider_unchecked: text("setup.provider.unchecked")
+                .replace("{name}", &text("provider.antigravity")),
             shell_missing: text("setup.shell.missing"),
             shell_no_pi: text("setup.shell.no_pi"),
             shell_no_version: text("setup.shell.no_version"),
@@ -712,6 +724,8 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
     let agent = pi_rpc::resolve_homes().agent;
     let claude = pi_rpc::find_program("claude");
     let signed_in = claude.as_deref().and_then(gentle::claude_signed_in);
+    // Only starting it says whether somebody is signed in, so not here.
+    let unchecked = pi_rpc::find_program("agy").map(|_| words.provider_unchecked.clone());
     check_order(std::env::consts::OS)
         .into_iter()
         .map(|id| {
@@ -720,7 +734,9 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
                 CheckId::Go => extras::check_go(words),
                 CheckId::GentleShell => gentle::check_gentle_shell(&launcher, words),
                 CheckId::Setup => gentle::check_setup(&launcher, words),
-                CheckId::Provider => extras::check_provider(&agent, signed_in, words),
+                CheckId::Provider => {
+                    extras::check_provider(&agent, signed_in, unchecked.as_deref(), words)
+                }
                 CheckId::Git => extras::check_git(words),
                 CheckId::Engram => extras::check_engram(words),
             };
@@ -737,6 +753,11 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
                 need,
                 status,
                 fix,
+                subscriptions: (id == CheckId::Provider && signed_in == Some(true))
+                    .then(|| pi_rpc::remote::relay::Agent::Claude.provider().into())
+                    .into_iter()
+                    .collect(),
+                unchecked: unchecked.clone().filter(|_| id == CheckId::Provider),
             }
         })
         .collect()
@@ -841,7 +862,16 @@ pub fn install(
         CheckId::Go if cfg!(windows) => extras::install_go(log, words),
         CheckId::Go => Err(words.go_windows_only.clone()),
         CheckId::GentleShell => gentle::install_gentle_shell(log, words),
-        CheckId::Setup => gentle::run_setup(log, words),
+        CheckId::Setup => {
+            // The setup only installs Engram with Homebrew on a Mac, and stops
+            // where there is none, or it belongs to another user.
+            if matches!(extras::check_engram(words).0, Status::Missing(_))
+                && let Err(why) = extras::install_engram(log, words)
+            {
+                log(why);
+            }
+            gentle::run_setup(log, words)
+        }
         CheckId::Provider => Err(words.sign_in.clone()),
         CheckId::Git => extras::install_git(log, words),
         CheckId::Engram => extras::install_engram(log, words),
@@ -855,14 +885,33 @@ pub fn install(
 
 /// Onboarding was never completed on this machine.
 pub fn first_run() -> bool {
-    let Some(path) = crate::shared::themes::store_path() else {
-        return true;
-    };
-    let done = std::fs::read_to_string(&path)
+    crate::shared::themes::store_path().is_none_or(|path| first_run_at(&path))
+}
+
+fn first_run_at(path: &Path) -> bool {
+    let done = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .is_some_and(|settings| settings["onboarding"]["done"] == true);
     !done
+}
+
+/// Who opens the app for the first time starts with its first theme
+/// (`themes::write_first`), not who left workspaces here without finishing
+/// the setup screen. Before `themes::init`, which reads it.
+pub fn choose_first_theme() {
+    if let Some(path) = crate::shared::themes::store_path() {
+        choose_first_theme_at(&path);
+    }
+}
+
+fn choose_first_theme_at(path: &Path) {
+    if first_run_at(path)
+        && !path.with_file_name("workspaces.json").exists()
+        && let Err(err) = crate::shared::themes::write_first(path)
+    {
+        eprintln!("gentle-shell-gpui: could not save the first theme: {err}");
+    }
 }
 
 /// Persist completion in the app's `settings.json` (`onboarding` key).
@@ -904,6 +953,63 @@ mod tests {
         let prefix = Path::new("/data/toolchain/npm-global");
         assert_eq!(prefix_bin(prefix, false), prefix.join("bin"));
         assert_eq!(prefix_bin(prefix, true), prefix.to_path_buf());
+    }
+
+    /// The settings file at the start with `before` in it (`None`: no file),
+    /// and after the first theme had its chance.
+    fn started_with(before: Option<&[u8]>) -> Option<Vec<u8>> {
+        let dir = crate::TestDir::new();
+        let path = dir.0.join("settings.json");
+        if let Some(before) = before {
+            std::fs::write(&path, before).unwrap();
+        }
+        choose_first_theme_at(&path);
+        std::fs::read(&path).ok()
+    }
+
+    #[test]
+    fn who_opens_the_app_for_the_first_time_gets_the_first_theme() {
+        let json = |text: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&text).unwrap();
+        // Only the theme: the sliders keep their defaults.
+        let kept = json(started_with(None).expect("saved at the start"));
+        assert_eq!(kept, json!({ "theme": "Rosefall Pink" }));
+        // Started before and never finished the onboarding: what is kept stays.
+        let kept = json(started_with(Some(br#"{"interfaceScale": 1.25}"#)).unwrap());
+        assert_eq!(
+            kept,
+            json!({ "interfaceScale": 1.25, "theme": "Rosefall Pink" })
+        );
+    }
+
+    #[test]
+    fn who_already_uses_the_app_keeps_what_they_see() {
+        for before in [
+            r#"{"onboarding": {"done": true}}"#,
+            r#"{"onboarding": {"done": true}, "theme": "Nord"}"#,
+            // Chose one without finishing the onboarding.
+            r#"{"theme": "Nord"}"#,
+        ] {
+            let after = started_with(Some(before.as_bytes()));
+            assert_eq!(after.as_deref(), Some(before.as_bytes()), "{before}");
+        }
+    }
+
+    /// S10: the setup screen can be closed without finishing it. Who left
+    /// workspaces from another day keeps the theme they saw.
+    #[test]
+    fn who_has_workspaces_never_gets_the_first_theme() {
+        let dir = crate::TestDir::new();
+        let path = dir.0.join("settings.json");
+        std::fs::write(dir.0.join("workspaces.json"), "{}").unwrap();
+        choose_first_theme_at(&path);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_first_theme_leaves_a_settings_file_it_cannot_read() {
+        for before in [&b"{\"interfaceScale\": 1.25,}"[..], b"[]", b"", b"\xff\xfe"] {
+            assert_eq!(started_with(Some(before)).as_deref(), Some(before));
+        }
     }
 
     /// A Windows machine with only gentle-ai's managed install: no Node or

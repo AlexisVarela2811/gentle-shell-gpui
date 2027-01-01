@@ -258,6 +258,18 @@ pub fn write_persisted(path: &Path, name: &str) -> std::io::Result<()> {
     write_key(path, "theme", Value::String(name.to_string()))
 }
 
+/// The theme of who opens the app for the first time.
+const FIRST_THEME: &str = "Rosefall Pink";
+
+/// Keep [`FIRST_THEME`] as the choice, unless one is kept already or the
+/// settings file can't be read.
+pub fn write_first(path: &Path) -> std::io::Result<()> {
+    if settings_to_update(path)?.contains_key("theme") {
+        return Ok(());
+    }
+    write_persisted(path, FIRST_THEME)
+}
+
 /// Set the three Appearance sliders in the app's settings file, keeping every
 /// other key.
 pub fn write_glass(path: &Path, glass: Glass) -> std::io::Result<()> {
@@ -1061,6 +1073,33 @@ mod tests {
             .collect();
         assert_eq!(names, ["settings.json"]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The first theme is a choice like any other: it wins over Pi's own, also
+    /// when the installed themes come in.
+    #[gpui_kit::test]
+    fn the_first_theme_wins_over_the_one_in_pi(cx: &mut gpui_kit::TestAppContext) {
+        let dir = scratch("first");
+        let path = dir.join("settings.json");
+        write_first(&path).unwrap();
+        let (kept, pi) = (read_persisted(&path), Some("Nord".to_string()));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let catalog = load_catalog(Vec::new(), Vec::new());
+        let active = pick_default(&catalog, kept.as_deref(), pi.as_deref());
+        assert_eq!(catalog[active].name, "Rosefall Pink");
+        cx.update(|cx| {
+            cx.set_global(Themes {
+                catalog,
+                active,
+                glass: Glass::DEFAULT,
+                interface_size: interface_size::DEFAULT,
+                fonts: Fonts::default(),
+            });
+            merge_gentle(embedded_gentle(), kept, pi, cx);
+            let themes = cx.global::<Themes>();
+            assert_eq!(themes.active_theme().name, "Rosefall Pink");
+        });
     }
 
     /// Overlapping saves of different keys all persist: each write holds the

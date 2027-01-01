@@ -2,6 +2,41 @@ use super::{error_notice, status_line, ui};
 use gpui_kit::assets::IconName;
 use gpui_kit::{Context, IntoElement, Render, TestAppContext, Window, px, size};
 
+#[gpui::test]
+fn machine_privacy_keeps_the_address(cx: &mut TestAppContext) {
+    use crate::features::settings::navigation::SettingsPage;
+    use crate::features::workspace::{isolate_test_homes, settings_capture_window};
+
+    if isolate_test_homes(
+        "features::settings::remote::notice_alignment_tests::machine_privacy_keeps_the_address",
+    ) {
+        return;
+    }
+    let (settings, mut cx) = settings_capture_window(cx);
+    cx.simulate_resize(size(px(1280.), px(900.)));
+    cx.update(|window, cx| {
+        crate::features::remote::load(None, None, false, cx);
+        settings.update(cx, |view, cx| {
+            view.show_remote_access(cx);
+            view.remote.machine_add.update(cx, |input, cx| {
+                input.set_value("user@fixture", window, cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+    let link = cx.debug_bounds("machine-privacy").unwrap();
+    cx.simulate_click(link.center(), gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    settings.update(&mut cx, |view, cx| {
+        assert_eq!(view.page, SettingsPage::AboutApp);
+        view.show_remote_access(cx);
+        assert_eq!(
+            view.remote.machine_add.read(cx).value().to_string(),
+            "user@fixture"
+        );
+    });
+}
+
 struct Notice {
     error: bool,
     long: bool,

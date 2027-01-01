@@ -9,9 +9,11 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::DesktopMethod;
+use pi_rpc::remote::relay::Agent;
 use pi_rpc::{UiAnswer, UiMethod};
 
 use crate::shared::{language, ui};
+use gentle_core::agent_help::{Need, need};
 use gentle_core::double_interrupt::{self, Outcome};
 use gentle_core::notices::Mark;
 use gentle_core::resources::Resource;
@@ -98,6 +100,8 @@ const TITLE_CHARS: usize = 48;
 /// Requests a tab makes of its window.
 pub enum SessionEvent {
     OpenProviders,
+    /// Sign in to this agent where the session runs, or install it there.
+    SignIn(Agent),
     /// The composer's profile switch goes on in the Profiles screen, with
     /// what it already read and asked.
     ShowProfiles(Entity<crate::features::profiles::ProfilesView>),
@@ -204,6 +208,7 @@ pub enum SessionEvent {
 #[derive(PartialEq)]
 struct Chrome {
     title: String,
+    agent: Option<Agent>,
     running: bool,
     /// Or a prompt is on its way to its turn: the Command center says so.
     busy: bool,
@@ -277,6 +282,8 @@ pub struct SessionView {
     /// Where this tab's agent runs (`features::backend`), fixed when it
     /// first starts so a restart resumes its conversation in the same place.
     runs_on: Option<gentle_core::backend::Backend>,
+    /// The agent it runs; `None` is Gentle Shell.
+    agent: Option<Agent>,
     /// This conversation is on screen with nothing over the window (the
     /// workspace says so): its web views may show.
     web_shown: bool,
@@ -287,6 +294,10 @@ pub struct SessionView {
     remote: Option<crate::features::remote::SessionRef>,
     /// The connection to that machine was lost and the tab waits for it.
     reconnecting: bool,
+    /// Its server's stop cut the last turn of this conversation, as the
+    /// snapshot said, and it hasn't run since: said over the composer. How
+    /// things stand, not something the conversation has.
+    interrupted: bool,
     /// The attachment whose snapshot the tab shows; `None` until one came.
     shown_attachment: Option<u64>,
     /// The conversation's messages were read since it last started over.
@@ -417,6 +428,12 @@ pub struct SessionView {
     session_name: Option<String>,
     session_file: Option<PathBuf>,
     fork_pending: bool,
+    /// The saved conversation the tab was opened for, until its Shell goes
+    /// to it (`reads.rs`).
+    awaited: Option<reads::Awaited>,
+    /// The file last asked of the backend, and its number: the tab goes to it
+    /// for as long as `identity` awaits that answer.
+    opening: Option<(u64, PathBuf)>,
     /// Which conversation the tab shows; a restart or resume on the same one
     /// keeps it.
     identity: identity::Identity,
@@ -685,10 +702,12 @@ impl SessionView {
             genui_mode: crate::features::genui::mode::mode(cx),
             canvas: None,
             runs_on: None,
+            agent: None,
             web_shown: false,
             stream_pace: Default::default(),
             remote: None,
             reconnecting: false,
+            interrupted: false,
             shown_attachment: None,
             conversation_read: false,
             held: Vec::new(),
@@ -747,6 +766,8 @@ impl SessionView {
             session_name: None,
             session_file: None,
             fork_pending: false,
+            awaited: None,
+            opening: None,
             identity: Default::default(),
             title: None,
             restored_title: None,
@@ -811,6 +832,109 @@ impl SessionView {
         self.live_layer.clone()
     }
 
+    /// The machine and session its server lists the tab's agent as.
+    fn listed(&self) -> Option<(&str, &str)> {
+        match (&self.served, &self.remote) {
+            (Some(served), _) => Some((gentle_core::remote_machines::THIS_MACHINE, served)),
+            (None, Some(at)) => Some((&at.machine, &at.session)),
+            (None, None) => None,
+        }
+    }
+
+    /// The name of the model the session goes on with once its work ends,
+    /// whoever chose it.
+    pub(super) fn next_model(&self, cx: &App) -> Option<String> {
+        let (machine, session) = self.listed()?;
+        let next = crate::features::remote::next_model(machine, session, cx)?;
+        let (provider, id) = next.split_once('/')?;
+        let mut models = self.models.available.iter();
+        let known = models.find(|model| model.provider == provider && model.id == id);
+        Some(known.map_or(id, |model| &model.name).to_string())
+    }
+
+    /// The agent this tab runs when it isn't Gentle Shell.
+    pub fn agent(&self) -> Option<Agent> {
+        self.agent
+    }
+
+    /// Run `agent` instead of Gentle Shell, from the first start on. It runs
+    /// in this computer's server, wherever Gentle Shell's agents run.
+    pub fn run_by(&mut self, agent: Option<Agent>) {
+        self.agent = agent;
+        if agent.is_some() {
+            self.runs_on = Some(gentle_core::backend::Backend::Local);
+        }
+    }
+
+    /// What the tab's agent needs to work, when `why` it failed says so, and in
+    /// words.
+    fn agent_help(&self, why: &str, cx: &App) -> Option<(Need, String)> {
+        let agent = self.agent?;
+        let need = need(agent.program(), why)?;
+        let key = match need {
+            Need::SignIn => "session.agent.not_signed_in",
+            Need::Install => "session.agent.not_installed",
+            Need::NormalUser => "session.agent.as_root",
+        };
+        let name = language::provider_name(cx, agent.provider());
+        Some((need, language::text(cx, key).replace("{agent}", &name)))
+    }
+
+    /// Whether the tab's agent runs on this computer, not on another machine
+    /// nor in WSL, a container or through a command.
+    pub(crate) fn runs_here(&self) -> bool {
+        let here = gentle_core::remote_machines::THIS_MACHINE;
+        self.remote.as_ref().is_none_or(|at| at.machine == here)
+            && self.credential_backend() == gentle_core::backend::Backend::Local
+    }
+
+    /// Whether somebody is signed in to `agent` on this computer, as the list
+    /// of models of its server says; `None` when it doesn't, or the tab runs
+    /// elsewhere.
+    pub(crate) fn signed_in_here(&self, agent: Agent) -> Option<bool> {
+        // Claude lists its models to its own tab signed in or not.
+        if !self.runs_here()
+            || !self.models.loaded
+            || self.agent == Some(Agent::Claude) && agent == Agent::Claude
+        {
+            return None;
+        }
+        let provider = agent.provider();
+        if (self.models.available.iter()).any(|model| model.provider == provider) {
+            return Some(true);
+        }
+        let mut missing = self.models.missing.iter();
+        missing
+            .any(|missing| missing.provider == provider && missing.sign_in)
+            .then_some(false)
+    }
+
+    /// Somebody signed in to Claude or Antigravity where the session runs, or
+    /// installed it: one that stopped for want of that starts again, and the
+    /// others read the models there are now.
+    pub(crate) fn agent_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let why = self.failure(cx).filter(|_| self.agent_failed());
+        let help = why.and_then(|why| self.agent_help(&why, cx));
+        if help.is_some_and(|(need, _)| need != Need::NormalUser) {
+            self.restart_stopped(window, cx);
+        } else if self.backend.started && !self.asleep {
+            self.refresh_models(cx);
+        }
+    }
+
+    /// Take the agent the session's server lists it with: it may have been
+    /// started, or started again, from another device.
+    pub(super) fn sync_agent(&mut self, cx: &mut Context<Self>) {
+        let listed = self
+            .listed()
+            .and_then(|(machine, id)| crate::features::remote::session_agent(machine, id, cx));
+        if let Some(agent) = listed.filter(|agent| *agent != self.agent) {
+            self.run_by(agent);
+            self.sync_chrome(cx);
+            cx.notify();
+        }
+    }
+
     /// A tab following another machine's session `at`; `cwd` is the
     /// workspace's folder. It attaches when first shown.
     pub fn new_remote(
@@ -821,6 +945,7 @@ impl SessionView {
     ) -> Self {
         let mut this = Self::new(cwd, None, window, cx, false);
         this.remote = Some(at);
+        this.sync_agent(cx);
         this
     }
 
@@ -838,6 +963,7 @@ impl SessionView {
         this.served = Some(id);
         this.attach_served = true;
         this.served_file = file;
+        this.sync_agent(cx);
         this
     }
 
@@ -894,7 +1020,10 @@ impl SessionView {
     /// there"; left running, nothing is sent.
     ///
     /// [`UNDO_CLOSE_SECS`]: pi_rpc::remote::relay::UNDO_CLOSE_SECS
-    pub fn close_agent(&self, cx: &mut App) {
+    pub fn close_agent(&mut self, cx: &mut App) {
+        // Before the close: with another client on the session, it only lets
+        // go of this one, whose cancel its server then refuses.
+        self.close_lent_voice();
         if self.keep_running {
             return;
         }
@@ -982,16 +1111,25 @@ impl SessionView {
     pub fn set_restored_title(&mut self, title: Option<String>, cx: &mut Context<Self>) {
         self.restored_title = title;
         self.sync_chrome(cx);
-        let (None, Some(file)) = (&self.restored_title, self.session_file()) else {
+        self.title_from_file(cx);
+    }
+
+    /// Without a title kept, the session file gives it: also when what is
+    /// loaded doesn't start with the first prompt. Another machine's file is
+    /// not here to read.
+    pub(super) fn title_from_file(&mut self, cx: &mut Context<Self>) {
+        let (None, None, Some(file)) = (&self.restored_title, &self.remote, self.session_file())
+        else {
             return;
         };
+        let conversation = self.conversation();
         cx.spawn(async move |this, cx| {
             let title = cx
                 .background_executor()
                 .spawn(async move { crate::features::sessions::file_title(&file) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.restored_title.is_none() {
+                if this.restored_title.is_none() && this.conversation() == conversation {
                     this.restored_title = title;
                     this.sync_chrome(cx);
                 }
@@ -1081,7 +1219,24 @@ impl SessionView {
     /// Something was said here, a turn is running or a saved conversation
     /// is about to be resumed: moving this agent to another folder loses it.
     pub fn has_conversation(&self) -> bool {
-        self.transcript.running || !self.hero_shown() || self.backend.pending_session.is_some()
+        self.in_turn()
+            || !self.hero_shown()
+            || self.backend.pending_session.is_some()
+            || self.going_to().is_some()
+    }
+
+    /// Nothing was said here, is on its way or may still turn up: another
+    /// conversation can take this tab's place and nobody loses anything. A
+    /// tab that doesn't know yet what its session holds isn't blank, nor is
+    /// one whose backend stopped.
+    pub(crate) fn is_blank(&self) -> bool {
+        let new = self.session_file.is_none() && self.served.is_none() && !self.is_remote();
+        (self.conversation_read || new)
+            && !self.has_conversation()
+            && self.launching_session().is_none()
+            && self.backend.pending_prompt.is_none()
+            && self.conversation() == self.conversation_shown()
+            && !self.stopped()
     }
 
     /// A dialog (a question, a confirmation) waits for an answer.
@@ -1142,13 +1297,17 @@ impl SessionView {
     /// Commands for the `/` menu and the palette: Pi's built-ins the app
     /// runs, then the session's Pi and extension commands. Unsupported user
     /// commands remain visible as SOON; internal channels are excluded.
+    /// Another agent's has the ones of the app that work with it, and its own.
     pub fn commands(&self) -> Vec<gentle_core::commands::SlashCommand> {
-        let mut rows = gentle_core::commands::menu(
-            builtins::BUILTINS,
-            &self.desktop.sections().pi_commands(),
-            &self.desktop.sections().extension_commands(),
-            &self.commands,
-        );
+        let mut rows = match self.agent {
+            Some(_) => gentle_core::commands::agent_menu(builtins::BUILTINS, &self.commands),
+            None => gentle_core::commands::menu(
+                builtins::BUILTINS,
+                &self.desktop.sections().pi_commands(),
+                &self.desktop.sections().extension_commands(),
+                &self.commands,
+            ),
+        };
         // Every skill row says where it comes from, or that Pi did not say.
         for row in rows.iter_mut().filter(|row| row.name.starts_with("skill:")) {
             row.source = Some(
@@ -1203,10 +1362,17 @@ impl SessionView {
     /// The conversation this tab shows: a resume still in flight (or waiting
     /// for the backend to start) wins over the live session file.
     pub fn session_file(&self) -> Option<PathBuf> {
-        self.backend
-            .pending_session
-            .clone()
-            .or_else(|| self.session_file.clone())
+        let file = self.file_ahead().or(self.session_file.as_ref());
+        file.cloned()
+    }
+
+    /// The file of the conversation the tab is going to, by its file: waiting
+    /// for the backend to start, or asked of it and not answered yet.
+    fn file_ahead(&self) -> Option<&PathBuf> {
+        let opening = self.opening.as_ref();
+        let opening = opening.filter(|(asked, _)| self.identity.awaits(*asked));
+        let waiting = self.backend.pending_session.as_ref();
+        waiting.or(opening.map(|(_, file)| file))
     }
 
     /// The conversation a start is launching to resume, while that launch is
@@ -1233,6 +1399,21 @@ impl SessionView {
         self.backend.pending_session = None;
         self.backend.status = state::BackendStatus::Starting;
         self.backend.launching_session = Some(path);
+    }
+
+    /// Its list of models came, as `get_available_models` answers it.
+    #[cfg(all(test, unix))]
+    pub(crate) fn models_for_test(&mut self, data: &serde_json::Value) {
+        let all = |key: &str| data[key].as_array().cloned().unwrap_or_default();
+        let models = all("models");
+        self.models.available = (models.iter())
+            .filter_map(state::ModelInfo::parse)
+            .collect();
+        let missing = all("unavailable");
+        self.models.missing = (missing.iter())
+            .filter_map(state::MissingModels::parse)
+            .collect();
+        self.models.loaded = true;
     }
 
     /// The conversation file its running backend has open now: `None`
@@ -1366,6 +1547,7 @@ impl SessionView {
     fn sync_chrome(&mut self, cx: &mut Context<Self>) {
         let chrome = Chrome {
             title: self.title(),
+            agent: self.agent,
             running: self.is_running(),
             busy: self.busy(),
             needs_you: self.needs_you() && !self.out_of_reach(cx),

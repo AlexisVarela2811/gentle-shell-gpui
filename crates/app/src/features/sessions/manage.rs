@@ -19,7 +19,7 @@ use gpui_kit::*;
 
 use super::discovery::find_session;
 use super::view::{Row, Target, same_file};
-use super::{Renaming, RowKey, SessionsEvent, SessionsView, Source};
+use super::{Renaming, RowKey, SessionsEvent, SessionsView};
 use crate::features::session::{RunningConversation, SessionView};
 use crate::shared::language;
 
@@ -155,6 +155,23 @@ pub(super) fn delete_blocker(
     manage::delete_blocker(open_in_tab, &publishers(agent, &session.id), |pid| {
         local_pids && !process_exists(pid)
     })
+}
+
+/// Whether this computer's server keeps `session`, one of another agent,
+/// going in one of the files `served`: those agents publish no snapshot, and
+/// no tab may show it. Blocking: call off the UI thread.
+pub(super) fn on_server(session: &SessionSummary, served: &[PathBuf]) -> Option<DeleteBlocker> {
+    let kept = session.agent.is_some() && served.iter().any(|file| same_file(file, &session.path));
+    kept.then_some(DeleteBlocker::OnServer)
+}
+
+/// The files of the sessions this computer's server lists.
+fn served_files(cx: &App) -> Vec<PathBuf> {
+    let machines = crate::features::remote::get(cx).map_or(&[][..], |state| state.machines());
+    let ours = machines.iter().filter(|m| m.saved.is_this_machine());
+    let sessions = ours.flat_map(|machine| &machine.sessions);
+    let files = sessions.filter_map(|session| session.session_file.as_ref());
+    files.map(PathBuf::from).collect()
 }
 
 /// Move `session`'s file to the trash, checking the guard again right
@@ -448,12 +465,14 @@ impl SessionsView {
         let target = target.clone();
         let agent = pi_rpc::resolve_homes().agent;
         let open = self.open_files();
+        let served = served_files(cx);
         self._manage = cx.spawn_in(window, async move |this, cx| {
             let checked = cx
                 .background_executor()
                 .spawn(async move {
                     let session = locate(target, &agent)?;
-                    let blocker = delete_blocker(&session, &open, &agent, local_pids());
+                    let blocker = delete_blocker(&session, &open, &agent, local_pids())
+                        .or_else(|| on_server(&session, &served));
                     Some((session, blocker))
                 })
                 .await;
@@ -501,12 +520,18 @@ impl SessionsView {
     fn delete(&mut self, session: SessionSummary, title: String, cx: &mut Context<Self>) {
         let agent = pi_rpc::resolve_homes().agent;
         let open = self.open_files();
+        let served = served_files(cx);
         self._manage = cx.spawn(async move |this, cx| {
             let path = session.path.clone();
             let id = session.id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { trash_session(&session, &open, &agent, local_pids()) })
+                .spawn(async move {
+                    if let Some(blocker) = on_server(&session, &served) {
+                        return Err(DeleteError::Blocked(blocker));
+                    }
+                    trash_session(&session, &open, &agent, local_pids())
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
@@ -529,12 +554,8 @@ impl SessionsView {
 
     /// Drop the deleted session's row, from either source.
     fn deleted(&mut self, path: &Path, id: &str) {
-        match self.source {
-            Source::Shell => self.entries.retain(|entry| entry.id != id),
-            Source::Undecided | Source::Files | Source::Unserved => {
-                self.sessions.retain(|session| session.path != path)
-            }
-        }
+        self.entries.retain(|entry| entry.id != id);
+        self.sessions.retain(|session| session.path != path);
     }
 }
 
@@ -543,6 +564,7 @@ fn blocked(blocker: DeleteBlocker, title: &str, cx: &App) -> String {
     let suffix = match blocker {
         DeleteBlocker::OpenInTab => "sessions.delete.open_in_tab",
         DeleteBlocker::Running => "sessions.delete.running",
+        DeleteBlocker::OnServer => "sessions.delete.on_server",
     };
     format!("\u{201c}{title}\u{201d} {}", language::text(cx, suffix))
 }

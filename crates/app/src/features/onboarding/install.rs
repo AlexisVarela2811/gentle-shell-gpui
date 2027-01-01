@@ -3,7 +3,7 @@
 
 use gpui_kit::*;
 
-use super::checks::{install_plan, is_ok, push_lines, with_registry};
+use super::checks::{install_plan, is_ok, push_lines};
 use super::{OnboardingEvent, OnboardingView, Probe, hold_setup};
 use crate::features::setup::{self, CheckId, Fix};
 
@@ -56,11 +56,8 @@ impl OnboardingView {
         self.rechecking = None;
         self.platform = Some(probe.platform);
         self.first_run = probe.first_run;
-        let mut checks = probe.checks;
-        if let Some(answer) = &self.registry_sign_in {
-            with_registry(&mut checks, answer);
-        }
-        self.checks = Some(checks);
+        self.looked = Some(probe.checks);
+        self.apply_sign_ins(cx);
         let mut recovered = false;
         if let Some(id) = self.pending_retry.take() {
             let still_needed = self.checks.as_deref().is_some_and(|checks| {

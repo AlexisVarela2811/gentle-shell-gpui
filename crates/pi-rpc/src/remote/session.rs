@@ -51,6 +51,9 @@ impl std::error::Error for RequestTooLarge {}
 /// own.
 const AGENT_STOPPED: &str = "the session's agent stopped";
 
+/// Why nothing goes to the session now. Its server can be this computer's own.
+const NOT_CONNECTED: &str = "this session is not connected right now";
+
 /// How many items a tab can have queued: many UI updates' worth (an update
 /// applies what arrived within a time budget), so a long turn's burst of
 /// tool events never fills it while the tab keeps reading. Only a tab that
@@ -215,7 +218,8 @@ impl RemoteSession {
                     Incoming::Event(json!({"type": SNAPSHOT, "attachment": attachment,
                         "messages": message["messages"], "state": message["state"],
                         "historyPage": message["historyPage"], "historyError": message["historyError"],
-                        "omittedMessages": message["omittedMessages"]})),
+                        "omittedMessages": message["omittedMessages"],
+                        "interrupted": message["interrupted"] == true})),
                 );
                 for question in message["questions"].as_array().into_iter().flatten() {
                     if !link.following {
@@ -468,7 +472,7 @@ impl RemoteSession {
         let connection = link
             .connection
             .clone()
-            .ok_or_else(|| anyhow!("not connected to the other machine"))?;
+            .ok_or_else(|| anyhow!(NOT_CONNECTED))?;
         if wire::history_read(&message["command"]) && !link.history_paging {
             return Err(anyhow!("history paging is unavailable"));
         }
@@ -485,7 +489,7 @@ impl RemoteSession {
     pub fn respond_ui(&self, id: &str, answer: UiAnswer) -> Result<()> {
         let connection = self.state.lock().unwrap().connection.clone();
         connection
-            .ok_or_else(|| anyhow!("not connected to the other machine"))?
+            .ok_or_else(|| anyhow!(NOT_CONNECTED))?
             .send(&wire::answer_to(&self.session, id, &answer))
     }
 

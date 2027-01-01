@@ -373,6 +373,7 @@ fn continue_last_session_sees_a_wsl_tab_through_its_linux_path() {
         message_count: 1,
         truncated: false,
         model: None,
+        agent: None,
     };
     let sessions = vec![
         summary(r"\\wsl.localhost\Ubuntu\home\me\s\new.jsonl", "new"),
@@ -1340,4 +1341,66 @@ fn a_session_file_names_a_restored_tab() {
     let empty = write_session(&tmp.0, "c.jsonl", &[head]);
     assert_eq!(super::file_title(&empty), None);
     assert_eq!(super::file_title(&tmp.0.join("missing.jsonl")), None);
+}
+
+/// S7: the conversations of Claude and Antigravity are listed for their
+/// project, each with its agent, from their own folder; a file there that is
+/// no known agent's is left out, and Gentle Shell's are never read as theirs.
+#[test]
+fn other_agents_conversations_are_listed_with_their_agent() {
+    use crate::features::remote::agent_of_file;
+    use pi_rpc::remote::relay::Agent;
+    let tmp = TempDir::new("others");
+    let project = tmp.0.join("My Project");
+    std::fs::create_dir_all(&project).unwrap();
+    let cwd = dunce::canonicalize(&project).unwrap();
+    let write = |name: &str, kind: Option<&str>| {
+        let dir = tmp.0.join("agent-sessions").join(session_dir_name(&cwd));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut header = serde_json::json!({"type": "session", "version": 3, "id": name,
+            "timestamp": "2026-12-28T10:00:00.000Z", "cwd": cwd});
+        if let Some(kind) = kind {
+            header["gentleAgent"] = serde_json::json!({"kind": kind, "session": "n"});
+        }
+        let said = serde_json::json!({"type": "message", "id": "a", "parentId": null,
+            "timestamp": "2026-12-28T10:00:01.000Z",
+            "message": {"role": "user", "content": name}});
+        let path = dir.join(format!("{name}.jsonl"));
+        std::fs::write(&path, format!("{header}\n{said}\n")).unwrap();
+        path
+    };
+    let claude = write("c", Some("claude"));
+    let agy = write("a", Some("agy"));
+    let newer = write("n", Some("from-a-newer-build"));
+    let shell = write("s", None);
+    let dir = tmp.0.join("agent-sessions");
+    for scope in [Scope::Project, Scope::All] {
+        let mut listed: Vec<_> = super::discovery::list_others(Some(&dir), &cwd, scope)
+            .into_iter()
+            .map(|session| {
+                (
+                    session.path,
+                    session.agent.as_deref().and_then(agent_of_file),
+                )
+            })
+            .collect();
+        listed.sort_by(|a, b| a.0.cmp(&b.0));
+        let expected = [
+            (agy.clone(), Some(Agent::Antigravity)),
+            (claude.clone(), Some(Agent::Claude)),
+        ];
+        assert_eq!(listed, expected);
+    }
+    // One the server still has is never pulled from under it; Gentle Shell's
+    // own guard its own.
+    let summary = |path: &Path| read_summary(path).unwrap();
+    let served = [claude.clone(), shell.clone()];
+    let blocked = |path| super::manage::on_server(&summary(path), &served);
+    assert_eq!(blocked(&claude), Some(DeleteBlocker::OnServer));
+    assert_eq!(blocked(&agy), None);
+    assert_eq!(blocked(&shell), None);
+    assert_eq!(super::file_agent(&agy), Some(Agent::Antigravity));
+    assert_eq!(super::file_agent(&claude), Some(Agent::Claude));
+    assert_eq!(super::file_agent(&shell), None);
+    assert_eq!(super::file_agent(&newer), None);
 }

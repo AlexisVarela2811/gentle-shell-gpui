@@ -1,8 +1,12 @@
 //! S6: dictating the message. The voice is a session's, which tells the
 //! screen what it hears; its agent is asked as Gentle Shell is.
 
+use gentle_core::remote_machines::THIS_MACHINE;
 use gpui_kit::component::WindowExt as _;
+use pi_rpc::remote::plain;
+use pi_rpc::remote::relay::Activity;
 
+use super::super::super::all_sessions::tests::{listed, serve};
 use super::attaching::{UNREAD, images};
 use super::traffic::FAR;
 use super::*;
@@ -283,31 +287,50 @@ fn what_is_dictated_stays_in_its_field(cx: &mut TestAppContext) {
 }
 
 /// The one that listens stops, or its tab closes: the screen says so, what
-/// is written stays, nothing is sent and another can listen.
+/// is written stays, nothing is sent and another can listen. A server runs
+/// the one whose tab closes, and may keep it for whoever else follows it: its
+/// microphone closes first.
 #[gpui::test]
 fn the_dictation_ends_with_the_one_that_listens(cx: &mut TestAppContext) {
     for closes in [false, true] {
         let mut home = Home::new(cx);
+        let here = [listed("one", Activity::Idle, None)];
+        let _served = serve(here.to_vec(), Vec::new(), &mut home.cx);
+        let mut hello = plain::hello();
+        hello["closeUndo"] = json!(true);
+        let server = home.answers_as(THIS_MACHINE, hello, &here);
+        if closes {
+            let one = home.agents[ONE].clone();
+            home.cx.update(|window, cx| {
+                one.update(cx, |one, cx| one.follow_stand_in("one", window, cx));
+            });
+        }
         home.offers_voice(ONE, true);
         home.target("command-center-target-1");
         home.types("mine ");
         home.records(ONE, 3);
         home.partial(ONE, 4, "hello");
         if closes {
-            let log = home.log(ONE);
             // Nothing but its tab keeps it.
             home.agents[ONE] = home.agents[TWO].clone();
             act(&home.workspace, &mut home.cx, |ws, window, cx| {
                 ws.close_tab_now(0, window, cx);
             });
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !std::fs::read_to_string(&log)
-                .unwrap()
-                .contains("voice_cancel")
-            {
-                assert!(Instant::now() < deadline, "it goes on listening");
-                std::thread::sleep(Duration::from_millis(5));
+            let mut told = Vec::new();
+            while told.last() != Some(&json!("close")) {
+                let next = plain::first_message(&server, Duration::from_secs(10));
+                let next = next.unwrap_or_else(|| panic!("it wasn't closed: {told:?}"));
+                let asks = next.to_string().contains("voice_cancel");
+                told.push(if asks {
+                    json!("voice_cancel")
+                } else {
+                    next["type"].clone()
+                });
             }
+            assert!(
+                told.contains(&json!("voice_cancel")),
+                "it goes on listening: {told:?}"
+            );
             home.back_home();
             // What says that the tab closed comes down, in real time, over the
             // button when it takes two lines.

@@ -266,15 +266,15 @@ pub(crate) enum ReadOutcome {
     Failed(ReadFailure),
 }
 
-/// What one decision produced: the requests to send; `switched` when the
-/// tab's session was replaced (the wiring forgets the conversation and
+/// What one decision produced: the requests to send; `switched`, the
+/// id of the session that replaced the tab's (the wiring forgets the conversation and
 /// re-reads everything, as after Pi's own `switch_session`); `retry` when a
 /// request was queued again behind a switch and the queue should be pumped
 /// again shortly.
 #[derive(Debug, Default)]
 pub(in crate::features::session) struct Applied {
     pub(in crate::features::session) sends: Vec<Send>,
-    pub(in crate::features::session) switched: bool,
+    pub(in crate::features::session) switched: Option<String>,
     pub(in crate::features::session) retry: bool,
 }
 
@@ -432,6 +432,26 @@ impl Reads {
         self.generation += 1;
     }
 
+    /// The session the last `switch_session` not answered yet goes to, sent
+    /// or still queued.
+    pub(in crate::features::session) fn switching(&self) -> Option<&str> {
+        let mut open = self.queue.iter().rev().chain(&self.in_flight);
+        open.find_map(|queued| match &queued.request {
+            ReadRequest::SwitchSession { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Answer the switches not sent yet `Dropped`: the tab goes elsewhere.
+    pub(in crate::features::session) fn drop_switches(&mut self) {
+        let is_switch = |q: &Queued| matches!(q.request, ReadRequest::SwitchSession { .. });
+        while let Some(at) = self.queue.iter().position(is_switch)
+            && let Some(queued) = self.queue.remove(at)
+        {
+            self.answer(queued.ticket, ReadOutcome::Failed(ReadFailure::Dropped));
+        }
+    }
+
     /// Answer every queued (not yet sent) ticket `Dropped`: the channel
     /// stopped and nothing will send them.
     pub(in crate::features::session) fn drop_queued(&mut self) {
@@ -572,7 +592,10 @@ impl Reads {
             }
             Err(error) => ReadOutcome::Failed(ReadFailure::Failure(error.to_string())),
         };
-        let switched = matches!(&outcome, ReadOutcome::Switched(result) if result.changed);
+        let switched = match &outcome {
+            ReadOutcome::Switched(result) if result.changed => Some(result.id.clone()),
+            _ => None,
+        };
         self.answer(queued.ticket, outcome);
         Applied {
             switched,
@@ -911,7 +934,7 @@ mod tests {
             &id,
             json!({"sessions": [{"id": "s1", "modified": 1, "messageCount": 2, "firstMessage": "hi", "project": "w", "current": true}]}),
         ));
-        assert!(!applied.switched);
+        assert!(applied.switched.is_none());
         let Some(ReadOutcome::Sessions(list)) = desktop.reads_take(ticket) else {
             panic!("expected the page");
         };
@@ -944,7 +967,10 @@ mod tests {
         assert_ne!(first, second);
 
         let applied = desktop.reads_apply(&ok(&second, json!({"id": "s2", "changed": true})));
-        assert!(applied.switched, "the tab forgets and re-reads its session");
+        assert!(
+            applied.switched.is_some(),
+            "the tab forgets and re-reads its session"
+        );
         assert!(matches!(
             desktop.reads_take(ticket),
             Some(ReadOutcome::Switched(result)) if result.changed && !result.cancelled
@@ -985,7 +1011,7 @@ mod tests {
             &id,
             json!({"id": "s2", "changed": false, "cancelled": true}),
         ));
-        assert!(!applied.switched);
+        assert!(applied.switched.is_none());
         assert!(matches!(
             desktop.reads_take(ticket),
             Some(ReadOutcome::Switched(result)) if result.cancelled

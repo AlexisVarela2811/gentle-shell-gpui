@@ -225,6 +225,28 @@ fn what_was_written_for_a_question_that_went_is_a_message(cx: &mut TestAppContex
     home.says("Sent to “One”");
 }
 
+/// What is written for a session is still for it once one of the options of
+/// its question was chosen: the next one doesn't open.
+#[gpui::test]
+fn with_something_written_an_answer_opens_nobody_else(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.ask(ONE, "o", confirm());
+    home.ask(TWO, "t", confirm());
+    home.click("command-center-row-1");
+    home.click("command-center-message");
+    home.types("then the tests");
+    home.click("command-center-no");
+    home.redraw();
+    assert_eq!(home.sent(ONE, 1), [json!(["o", false])]);
+    home.says("Sent to “One”");
+    assert_eq!(home.talks_to(), "One");
+    assert_eq!(home.message(), "then the tests");
+    assert!(!home.shows("command-center-no"), "it was answered");
+    home.keys("enter");
+    assert_eq!(home.sent(ONE, 2)[1], json!("then the tests"));
+    assert!(home.sent(TWO, 0).is_empty());
+}
+
 /// S22: Later says so, and is undone: the session is back in its place, open.
 #[gpui::test]
 fn later_is_undone(cx: &mut TestAppContext) {

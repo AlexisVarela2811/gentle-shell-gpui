@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use super::install::old_exe;
+use super::install::{CONPTY, old_exe, server_beside};
 
 /// A detached helper that waits for `pid` to exit, then opens `target`. It
 /// starts after this app released the single-instance guard, so the new app
@@ -65,11 +65,15 @@ pub(super) fn spawn_relaunch(target: &Path) -> io::Result<()> {
         .map(drop)
 }
 
-/// The previous exe a Windows update left behind, and the server's beside
-/// it (once that server stopped: one still running keeps its file).
+/// The previous exe a Windows update left behind, and the server's and the
+/// pseudoconsole's beside it (once they stopped: one still running keeps its
+/// file).
 pub(super) fn remove_leftovers() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = fs::remove_file(old_exe(&exe));
-        let _ = fs::remove_file(old_exe(&super::install::server_beside(&exe)));
+        let _ = fs::remove_file(old_exe(&server_beside(&exe)));
+        for name in CONPTY {
+            let _ = fs::remove_file(old_exe(&exe.with_file_name(name)));
+        }
     }
 }

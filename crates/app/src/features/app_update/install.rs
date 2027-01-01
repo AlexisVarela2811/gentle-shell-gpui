@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
 
 use super::archive::{extract, find_payload};
 use super::network::{download, fetch_text};
@@ -183,21 +184,90 @@ pub(super) fn replace_server(exe: &Path, payload: &Path) -> io::Result<()> {
     if !new.is_file() {
         return Ok(());
     }
+    place(&new, &installed)
+}
+
+/// Put `new` at `installed`, whether or not something is there already.
+fn place(new: &Path, installed: &Path) -> io::Result<()> {
     if !installed.exists() {
         // Copied under a hidden name, then renamed: a copy that fails
-        // leaves no partial server for the next start to run.
-        let staged = sibling(&installed, "new");
-        let copied = fs::copy(&new, &staged).and_then(|_| fs::rename(&staged, &installed));
+        // leaves no partial file for the next start to run.
+        let staged = sibling(installed, "new");
+        let copied = fs::copy(new, &staged).and_then(|_| fs::rename(&staged, installed));
         if copied.is_err() {
             let _ = fs::remove_file(&staged);
         }
         return copied;
     }
     if cfg!(windows) {
-        replace_running_exe(&installed, &new)
+        replace_running_exe(installed, new)
     } else {
-        replace_file(&installed, &new)
+        replace_file(installed, new)
     }
+}
+
+/// Microsoft's pseudoconsole, which the Windows archives hold beside the app
+/// (`packaging/windows/conpty.ps1`): the library the terminals load from
+/// there, the host it starts for each one, and their license.
+pub(super) const CONPTY: [&str; 3] = ["OpenConsole.exe", "conpty.dll", "ConPTY-LICENSE.txt"];
+
+/// The pseudoconsole that came with the update replaces the one beside
+/// `exe`. The library and its host go together: when one can't be placed,
+/// those before it are put back. Open terminals keep the host they run (its
+/// file moves to `*.old`); one the update doesn't change is left alone. An
+/// archive without it leaves it as it is.
+pub(super) fn replace_conpty(exe: &Path, payload: &Path) -> io::Result<()> {
+    let _placing = CONPTY_PLACING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    place_conpty(exe, payload)
+}
+
+/// [`replace_conpty`] for an app that lacks it: one an update brought
+/// meanwhile stays.
+pub(super) fn add_conpty(exe: &Path, payload: &Path) -> io::Result<()> {
+    let _placing = CONPTY_PLACING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if has_conpty(exe) {
+        return Ok(());
+    }
+    place_conpty(exe, payload)
+}
+
+pub(super) fn has_conpty(exe: &Path) -> bool {
+    CONPTY.iter().all(|name| exe.with_file_name(name).is_file())
+}
+
+/// An update and the startup repair may place it at the same time, through
+/// the same staged names.
+static CONPTY_PLACING: Mutex<()> = Mutex::new(());
+
+fn place_conpty(exe: &Path, payload: &Path) -> io::Result<()> {
+    let files = CONPTY.map(|name| (payload.with_file_name(name), exe.with_file_name(name)));
+    if !files.iter().all(|(new, _)| new.is_file()) {
+        return Ok(());
+    }
+    let mut placed = Vec::new();
+    for (new, installed) in &files {
+        // Not from the read: one that can't be read still moves to `*.old`.
+        let was_there = installed.exists();
+        let before = fs::read(installed).ok();
+        if before.is_some() && before == fs::read(new).ok() {
+            continue;
+        }
+        if let Err(error) = place(new, installed) {
+            for (installed, was_there) in placed {
+                let _ = fs::remove_file(installed);
+                if was_there {
+                    let _ = fs::rename(old_exe(installed), installed);
+                }
+            }
+            return Err(error);
+        }
+        placed.push((installed, was_there));
+    }
+    Ok(())
 }
 
 fn replace(target: &Target, payload: &Path, words: &Words) -> Result<(), Problem> {
@@ -242,6 +312,10 @@ fn replace(target: &Target, payload: &Path, words: &Words) -> Result<(), Problem
             // when it connects (`pi_rpc::remote::local`), from this file.
             if let Err(error) = replace_server(exe, payload) {
                 eprintln!("the update kept the previous gentle-shell-server: {error}");
+            }
+            // Without it the terminals use Windows' own pseudoconsole.
+            if let Err(error) = replace_conpty(exe, payload) {
+                eprintln!("the update kept the previous pseudoconsole: {error}");
             }
             Ok(())
         }
@@ -431,6 +505,118 @@ mod tests {
             .filter(|name| name.starts_with('.'))
             .collect::<Vec<_>>();
         assert!(staged.is_empty(), "{staged:?}");
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
+    }
+
+    fn write_conpty(exe: &Path, text: &str) {
+        for name in CONPTY {
+            fs::write(exe.with_file_name(name), format!("{text} {name}")).unwrap();
+        }
+    }
+
+    fn read_conpty(exe: &Path) -> [Option<String>; 3] {
+        CONPTY.map(|name| fs::read_to_string(exe.with_file_name(name)).ok())
+    }
+
+    #[test]
+    fn an_update_brings_the_pseudoconsole_whether_or_not_one_is_there() {
+        for before in [None, Some("old")] {
+            let installed = temp_dir("conpty-installed");
+            let payload = temp_dir("conpty-payload");
+            let (exe, new) = (installed.join(BINARY), payload.join(BINARY));
+            fs::write(&exe, "old app").unwrap();
+            fs::write(&new, "new app").unwrap();
+            if let Some(text) = before {
+                write_conpty(&exe, text);
+            }
+            write_conpty(&new, "new");
+            replace(&Target::Exe(exe.clone()), &new, &Words::english()).unwrap();
+            assert_eq!(
+                read_conpty(&exe),
+                CONPTY.map(|name| Some(format!("new {name}"))),
+                "with {before:?} there"
+            );
+            fs::remove_dir_all(&installed).unwrap();
+            fs::remove_dir_all(&payload).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_archive_without_the_pseudoconsole_keeps_the_installed_one() {
+        let installed = temp_dir("conpty-kept");
+        let payload = temp_dir("conpty-kept-payload");
+        let exe = installed.join(BINARY);
+        write_conpty(&exe, "old");
+        fs::write(payload.join("conpty.dll"), "alone").unwrap();
+        replace_conpty(&exe, &payload.join(BINARY)).unwrap();
+        assert_eq!(
+            read_conpty(&exe),
+            CONPTY.map(|name| Some(format!("old {name}")))
+        );
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
+    }
+
+    #[test]
+    fn a_repair_keeps_the_pseudoconsole_an_update_brought_meanwhile() {
+        let installed = temp_dir("conpty-meanwhile");
+        let payload = temp_dir("conpty-meanwhile-payload");
+        let (exe, new) = (installed.join(BINARY), payload.join(BINARY));
+        write_conpty(&new, "repair's");
+        write_conpty(&exe, "update's");
+        add_conpty(&exe, &new).unwrap();
+        assert_eq!(
+            read_conpty(&exe),
+            CONPTY.map(|name| Some(format!("update's {name}")))
+        );
+        // One of them missing: the repair brings the set.
+        fs::remove_file(installed.join("OpenConsole.exe")).unwrap();
+        add_conpty(&exe, &new).unwrap();
+        assert_eq!(
+            read_conpty(&exe),
+            CONPTY.map(|name| Some(format!("repair's {name}")))
+        );
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
+    }
+
+    /// As below, with a host that can't be read (here a folder has its name).
+    #[cfg(windows)]
+    #[test]
+    fn a_host_that_cannot_be_read_is_put_back_too() {
+        let installed = temp_dir("conpty-unread");
+        let payload = temp_dir("conpty-unread-payload");
+        let (exe, new) = (installed.join(BINARY), payload.join(BINARY));
+        write_conpty(&exe, "old");
+        write_conpty(&new, "new");
+        let host = installed.join("OpenConsole.exe");
+        fs::remove_file(&host).unwrap();
+        fs::create_dir(&host).unwrap();
+        fs::create_dir_all(installed.join("conpty.dll.old").join("busy")).unwrap();
+        assert!(replace_conpty(&exe, &new).is_err());
+        assert!(host.is_dir(), "the one that was there is back");
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
+    }
+
+    /// Windows, where a replaced file waits as `*.old`: a library that can't
+    /// be replaced (here a folder with something in it is in the way of its
+    /// `*.old`) takes the host already replaced back with it.
+    #[cfg(windows)]
+    #[test]
+    fn a_pseudoconsole_half_replaced_is_put_back() {
+        let installed = temp_dir("conpty-back");
+        let payload = temp_dir("conpty-back-payload");
+        let (exe, new) = (installed.join(BINARY), payload.join(BINARY));
+        write_conpty(&exe, "old");
+        write_conpty(&new, "new");
+        fs::create_dir_all(installed.join("conpty.dll.old").join("busy")).unwrap();
+        assert!(replace_conpty(&exe, &new).is_err());
+        assert_eq!(
+            read_conpty(&exe),
+            CONPTY.map(|name| Some(format!("old {name}")))
+        );
         fs::remove_dir_all(&installed).unwrap();
         fs::remove_dir_all(&payload).unwrap();
     }

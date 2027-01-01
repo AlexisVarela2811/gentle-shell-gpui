@@ -1029,7 +1029,9 @@ impl CommandCenter {
     fn tell_about(&mut self, cx: &App) {
         let mut sessions = std::mem::take(&mut self.sessions);
         for entry in &mut sessions {
-            let asks = self.asks(&entry.key, cx).map(|question| question.title);
+            let asks = self
+                .asks(&entry.key, cx)
+                .map(|question| question.shown(cx).0);
             let agent = self.agent(&entry.key);
             let agents = agent.map_or_else(Vec::new, |agent| agent.read(cx).subagents());
             let agents = agents.into_iter();
@@ -1059,7 +1061,7 @@ impl CommandCenter {
         }
         // Also one the map doesn't show.
         let mut agents = self.subagents_on(&key, Subagents::All, cx).into_iter();
-        let asks = self.asks(&key, cx).map(|question| question.title);
+        let asks = self.asks(&key, cx).map(|question| question.shown(cx).0);
         let alone = self.entry(&key).map(|entry| SessionEntry {
             about: asks.into_iter().collect(),
             ..entry.clone()

@@ -34,6 +34,9 @@ pub struct OpenRequest {
     /// `gentle-device`'s arguments, for the device panel.
     #[serde(default)]
     pub device: Option<Vec<String>>,
+    /// An agent asks, not the user.
+    #[serde(default)]
+    pub by_agent: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,6 +91,11 @@ pub enum Role {
 /// Set in the environment of every agent this app starts, to this app's
 /// record (`instance.json`).
 pub const AGENT_ENV: &str = "GENTLE_SHELL_GPUI_INSTANCE";
+
+/// Whether an agent this app started runs this command.
+pub fn run_by_agent() -> bool {
+    std::env::var_os(AGENT_ENV).is_some_and(|record| !record.is_empty())
+}
 
 /// This app's record: what its own launch claims, and what its agents get
 /// in [`AGENT_ENV`].
@@ -615,8 +623,8 @@ mod tests {
         let request = OpenRequest {
             folder: Some("/tmp".into()),
             prompt: Some("hola".into()),
-            url: None,
-            device: None,
+            by_agent: true,
+            ..Default::default()
         };
         assert!(forward(&path, &request), "a live primary accepts");
         match rx.recv_blocking().unwrap() {

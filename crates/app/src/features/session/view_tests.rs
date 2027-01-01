@@ -5,6 +5,8 @@
 pub(in crate::features) mod command_center;
 mod conversation_only;
 mod lost_message;
+mod models_reload;
+mod other_agents;
 pub(in crate::features) mod profile_switch;
 mod remote_files;
 pub(in crate::features) mod remote_profiles;
@@ -441,6 +443,86 @@ fn seed_jobs(
     });
 }
 
+/// #703: the server says its stop cut the turn: the tab says so over the
+/// composer, however often it attaches and with an empty conversation too,
+/// until the session runs again, whoever asked, or it has another one.
+#[gpui::test]
+fn a_turn_a_server_stop_cut_is_said_until_the_next_one(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let snapshot = |messages: &Value, interrupted: bool| {
+        json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+            "state": {"sessionId": "s1", "isStreaming": false}, "interrupted": interrupted})
+    };
+    let talk = json!([
+        {"role": "user", "content": "deploy it"},
+        {"role": "assistant", "stopReason": "toolUse", "content": [
+            {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {}}]},
+    ]);
+    let none = json!([]);
+    let record = |kind: &str| json!({"type": kind});
+    let steps = [
+        (snapshot(&talk, true), true),
+        (snapshot(&talk, true), true),
+        // None of these is a turn.
+        (record("compaction_start"), true),
+        (record(pi_rpc::remote::RECONNECTING), true),
+        (record(pi_rpc::remote::AGENT_REPLACED), true),
+        (snapshot(&talk, true), true),
+        (record("agent_start"), false),
+        (record("agent_settled"), false),
+        (snapshot(&talk, false), false),
+        (snapshot(&none, true), true),
+        (snapshot(&none, true), true),
+        (snapshot(&none, false), false),
+        (snapshot(&none, true), true),
+        (record("agent_start"), false),
+        (snapshot(&talk, true), true),
+    ];
+    for (n, (event, says)) in steps.into_iter().enumerate() {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([Incoming::Event(event)], window, cx);
+        });
+        cx.run_until_parked();
+        let shown = cx.debug_bounds("turn-interrupted").is_some();
+        assert_eq!(shown, says, "step {n}");
+    }
+    // `/new` and `/resume` leave the conversation it was cut in.
+    view.update(cx, |view, cx| {
+        view.reset_conversation();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("turn-interrupted").is_none());
+}
+
+/// In a short, narrow pane at 150 % what the stop cut takes more room than
+/// there is: it scrolls, and the composer stays whole.
+#[gpui::test]
+fn what_a_stop_cut_never_pushes_the_composer_out(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let snapshot = |interrupted: bool| {
+        Incoming::Event(json!({"type": pi_rpc::remote::SNAPSHOT,
+            "messages": [{"role": "user", "content": "deploy it"}],
+            "state": {"sessionId": "s1", "isStreaming": false}, "interrupted": interrupted}))
+    };
+    for (width, height, rem) in [(1200., 800., 16.), (320., 800., 24.), (320., 416., 24.)] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(height)));
+        cx.update(|window, _| window.set_rem_size(px(rem)));
+        let [without, with] = [false, true].map(|interrupted| {
+            view.update_in(cx, |view, window, cx| {
+                view.handle_batch([snapshot(interrupted)], window, cx);
+            });
+            assert_eq!(drawn(cx, "turn-interrupted"), interrupted);
+            cx.debug_bounds("composer-box").expect("the composer")
+        });
+        assert_eq!(with, without, "{width} x {height} at {rem}");
+        assert!(with.bottom() <= px(height), "{with:?} in {height}");
+    }
+}
 /// A remote tab that attaches again gets a snapshot of what may be another
 /// agent (its server restarted, or the session woke up), which numbers its
 /// Desktop events from the start again: the tab asks the channel over and
@@ -1083,6 +1165,52 @@ fn the_agent_detail_pane_fills_its_width(cx: &mut TestAppContext) {
         model.origin.x + model.size.width,
         right
     );
+}
+
+/// Several subagents of one kind are told apart in the detail as in the list:
+/// by the name each was given, with its kind below. A model its agent never
+/// said reads so.
+#[gpui::test]
+fn the_agent_detail_says_the_name_a_subagent_was_given(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = open(&[], cx);
+    view.update(cx, |view, cx| view.open_agents_panel(AgentsTab::Agents, cx));
+    cx.run_until_parked();
+    cx.simulate_resize(gpui_kit::size(px(1200.), px(800.)));
+    let listed = |seq: u64| {
+        Incoming::Ui(widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": seq, "event": "agents_update",
+            "data": {"agents": [{"id": "a", "agent": "research", "status": "running",
+                "model": null, "lastStep": "running", "usage": {"total": 0, "cost": 0.0}}]},
+        })))
+    };
+    let told = |label: Value| {
+        let tasks = json!([{"summary": {"id": "a", "agent": "research", "label": label,
+            "status": "running"}}]);
+        let document =
+            json!({"schema": "gentle-agents.activity/v1", "summary": {}, "tasks": tasks});
+        let mut told = widget(json!({}));
+        told.method = pi_rpc::UiMethod::SetWidget {
+            key: "gentle-agents".into(),
+            lines: Some(vec![document.to_string()]),
+            placement: None,
+        };
+        Incoming::Ui(told)
+    };
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([listed(2), told(json!("Performance Auditor"))], window, cx);
+    });
+    assert!(drawn(cx, "agent-detail-name-Performance Auditor"));
+    assert!(drawn(cx, "agent-detail-kind-research"));
+    assert!(drawn(cx, "agent-detail-model-not reported by the agent"));
+
+    // Without a name, its kind is all there is.
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([listed(3), told(Value::Null)], window, cx);
+    });
+    assert!(drawn(cx, "agent-detail-name-research"));
+    assert!(!drawn(cx, "agent-detail-kind-research"));
 }
 
 /// A helper's activity opens in the docked panel when it shows the agent,
@@ -7192,6 +7320,31 @@ fn show_select(
         );
     });
     cx.run_until_parked();
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn subscription_permission_click_sends_the_original_grant(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| crate::shared::language::use_for_test("es", cx));
+    let options = ["Allow once", "Allow all edits for this session", "Deny"];
+    show_select(&view, cx, "Allow Edit? /w/a.txt".into(), &options);
+    let backend = Backend::start(&view, cx);
+    click(cx, "dialog-option-1");
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "extension_ui_response")
+    });
+    let log = std::fs::read_to_string(&backend.log).unwrap();
+    backend.stop(&view, cx);
+    let replies: Vec<_> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["type"] == "extension_ui_response")
+        .collect();
+    assert_eq!(
+        replies,
+        [json!({"type":"extension_ui_response", "id":"review", "value":options[1]})]
+    );
 }
 
 #[gpui::test]

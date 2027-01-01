@@ -293,10 +293,14 @@ impl SettingsView {
             .snapshot
             .as_ref()
             .is_some_and(|s| s.has_package("npm:pi-claude-bridge"));
+        // Setup looks where Gentle Shell's agents run, and Claude's tab runs
+        // on this computer all the same.
+        let missed = crate::features::backend::saved() != Backend::Local
+            && (self.session.as_ref()).is_some_and(|session| session.read(cx).runs_here());
         self.load._claude = cx.spawn(async move |this, cx| {
             let claude_code = cx
                 .background_executor()
-                .spawn(async move { services::snapshot::claude_code(has_bridge) })
+                .spawn(async move { services::snapshot::claude_code(has_bridge || missed) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.load.phases.claude_arrived(generation) {

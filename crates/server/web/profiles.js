@@ -166,11 +166,26 @@ export function libraryRows(profiles, { query, maker, used, folds }) {
 
 const routeOf = (model) => `${model.provider}/${model.id}`;
 const known = (models, route) => models.find((model) => routeOf(model) === route);
+// The providers of a subscription, each run by the user's own program: Claude
+// and Antigravity.
+export const SUBSCRIPTIONS = ['claude-code', 'antigravity'];
+const isSubscription = (route) => SUBSCRIPTIONS.includes(text(route)?.split('/')[0]);
+const onAntigravity = (route) => route.split('/')[0] === 'antigravity';
+export const isReview = (key) => JOBS.find(([job]) => job === 'review')[1].includes(key);
+// A review has no tools, and Antigravity can't start without its own.
+export const canReview = (route) => !onAntigravity(route);
+// Whether any of `keys` can have the model `route`.
+export const canTake = (keys, route) => canReview(route) || !keys.every(isReview);
+// Whether a review among `keys` has a model that can't do it.
+export const hasBrokenReview = (config, keys) => keys.some((key) => isReview(key) && !canReview(text(entryOf(config, key).model) ?? ''));
+// Whether the native reviews (RDD) don't run in a session with `config`: none
+// starts from an orchestrator on Antigravity.
+export const skipsRdd = (config) => onAntigravity(text(entryOf(config, ORCHESTRATOR).model) ?? '');
 // Whether Gentle Shell takes `route` as a model.
 export const isRoute = (route) => /^[A-Za-z0-9._~:@/+%-]+$/.test(route);
 
 // The levels `route` takes, as Pi reads them from the model's own map
-// (`getSupportedThinkingLevels`); null for one that isn't known: any.
+// (`getSupportedThinkingLevels`); null for one that isn't known.
 export function supportedLevels(models, route) {
   const model = route && known(models, route);
   if (!model) return null;
@@ -220,8 +235,13 @@ export function agentJobs(names) {
 export const takesEffort = (config, key) => key !== ORCHESTRATOR || Boolean(text(entryOf(config, key).model));
 
 const shared = (values) => (values.every((value) => value === values[0]) ? values[0] ?? null : MIXED);
-// The model, or the effort, all of `keys` have: null when they inherit it.
-export const sharedModel = (config, keys) => shared(keys.map((key) => text(entryOf(config, key).model)));
+// The model, or the effort, all of `keys` have: null when they inherit it. One
+// that can't review is shared by those that can have it.
+export function sharedModel(config, keys) {
+  const modelOf = (key) => text(entryOf(config, key).model);
+  const able = keys.filter((key) => !isReview(key)).map(modelOf);
+  return able[0] && !canReview(able[0]) ? shared(able) : shared(keys.map(modelOf));
+}
 export const sharedThinking = (config, keys) => shared(keys.filter((key) => takesEffort(config, key)).map((key) => text(entryOf(config, key).thinking)));
 
 // Same model, same effort, both Fast or neither (no tier is the standard one).
@@ -254,11 +274,12 @@ function withFields(entry, fields) {
 
 // `model` (null: inherit) on every one of `keys`. Each keeps its effort, or the
 // nearest one the model takes; a route that changes model loses its speed. The
-// orchestrator that inherits has no route.
+// orchestrator that inherits has no route. The reviews keep theirs when the
+// model can't do them.
 export function setModel(config, keys, model, levels) {
   const next = { ...config };
   const supported = levels(model);
-  for (const key of keys) {
+  for (const key of model && !canReview(model) ? keys.filter((name) => !isReview(name)) : keys) {
     const entry = entryOf(next, key);
     if (key === ORCHESTRATOR && !model) {
       delete next[key];
@@ -282,6 +303,23 @@ export function setThinking(config, keys, level, levels) {
     next[key] = withFields(entry, { thinking: level && supported ? clampLevel(level, supported) : level });
   }
   return next;
+}
+
+// The efforts to choose from for `keys`: the ones that all their models take. A
+// model with no efforts (it only takes `off`) limits nothing while another has
+// some. One of a subscription that isn't known has only the effort chosen for
+// it, or the one `saved` has with that model.
+export function offeredLevels(config, saved, keys, levels) {
+  const taken = keys.filter((key) => takesEffort(config, key)).map((key) => {
+    const { model, thinking } = entryOf(config, key);
+    const own = levels(text(model));
+    if (own || !isSubscription(model)) return own ?? THINKING_LEVELS;
+    const before = entryOf(saved, key);
+    return [thinking, before.model === model && before.thinking, null]; // never taken for a known one's
+  });
+  const some = taken.filter((takes) => !(takes.length === 1 && takes[0] === 'off'));
+  const all = some.length ? some : taken;
+  return all.length ? THINKING_LEVELS.filter((level) => all.every((takes) => takes.includes(level))) : [];
 }
 
 const offering = (config, keys, offers) => keys.filter((key) => text(entryOf(config, key).model) && offers(entryOf(config, key).model));

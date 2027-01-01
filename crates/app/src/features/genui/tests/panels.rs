@@ -1284,9 +1284,9 @@ struct Conversation {
 
 impl Render for Conversation {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .child(self.genui.render_tool(0, &self.items[0], cx))
+        div().size_full().children(
+            (self.items.iter().enumerate()).map(|(ix, item)| self.genui.render_tool(ix, item, cx)),
+        )
     }
 }
 
@@ -1328,4 +1328,47 @@ fn a_waiting_review_shows_while_its_call_runs(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("genui-hunk-bar-sig").is_some());
+}
+
+/// A surface shown again and again leaves one row where it first was, however
+/// many versions it had since.
+#[gpui::test]
+fn older_versions_leave_one_row(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, ToolStatus};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let items = |versions: u64| -> Vec<Item> {
+        let shown = |version: u64| Item::Tool {
+            call_id: format!("c{version}"),
+            name: "gentle_ui".into(),
+            args: json!({"action": "show", "kind": "review"}),
+            status: ToolStatus::Done,
+            output: String::new(),
+            images: Vec::new(),
+            details: json!({"id": "rv", "version": version, "kind": "review", "title": "Rename",
+                "spec": review_spec()}),
+            duration_ms: None,
+        };
+        (1..=versions).map(shown).collect()
+    };
+    let (view, cx) = cx.add_window_view(|_, _| Conversation {
+        genui: Default::default(),
+        items: Vec::new(),
+    });
+    let mut live_card_at = |versions: u64| {
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.items = items(versions);
+                this.genui.sync(&this.items, 0, true, cx);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        bounds(cx, "genui-hunk-bar-sig").origin.y
+    };
+    let (one, two, four) = (live_card_at(1), live_card_at(2), live_card_at(4));
+    assert!(two > one, "the first says it is updated below");
+    assert_eq!(four, two);
 }

@@ -548,6 +548,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
             ),
             PaletteAction::ToggleCompactSidebar,
         ));
+        rows.push(row(
+            IconName::PanelLeft,
+            t("palette.commands.toggle_tabs_sidebar"),
+            t("palette.commands.toggle_tabs_sidebar_why"),
+            PaletteAction::ToggleTabsSidebar,
+        ));
     }
     rows
 }
@@ -974,6 +980,18 @@ mod tests {
                 PaletteAction::ToggleCompactSidebar
             ))
         );
+    }
+
+    /// Showing and hiding the tab sidebar is offered only with vertical
+    /// tabs: horizontal ones have nothing to hide.
+    #[gpui::test]
+    fn the_tab_sidebar_is_shown_and_hidden_only_with_vertical_tabs(cx: &mut TestAppContext) {
+        let title = "Show or hide the tab sidebar";
+        assert_eq!(
+            row(cx, TabLayout::Vertical, title).map(|(_, action)| action),
+            Some(PaletteAction::ToggleTabsSidebar)
+        );
+        assert_eq!(row(cx, TabLayout::Horizontal, title), None);
     }
 
     #[gpui::test]

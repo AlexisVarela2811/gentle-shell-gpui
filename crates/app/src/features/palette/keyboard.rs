@@ -4,7 +4,7 @@
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
 
-use super::{CATEGORIES, Line, PaletteAction, PaletteEvent, PaletteView};
+use super::{CATEGORIES, Line, PaletteAction, PaletteEvent, PaletteView, Renaming};
 
 /// The keys that forget the selected recent folder: ⌘⇧⌫ on macOS,
 /// Ctrl+Shift+Backspace elsewhere. Shift keeps them clear of the search
@@ -95,44 +95,35 @@ impl PaletteView {
         self.set_category(CATEGORIES[next], window, cx);
     }
 
-    pub(super) fn start_rename(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(name) = self
-            .workspaces
-            .iter()
-            .find(|w| w.index == index)
-            .map(|w| w.name.clone())
-        else {
+    pub(super) fn start_rename(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.workspaces.iter().find(|w| w.id == id) else {
             return;
         };
-        let state = cx.new(|cx| InputState::new(window, cx).default_value(name));
-        state.update(cx, |state, cx| {
+        let from = row.name.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(from.clone()));
+        input.update(cx, |state, cx| {
             state.focus(window, cx);
             state.select_all(window, cx);
         });
-        self.renaming = Some((index, state));
+        self.renaming = Some(Renaming { id, from, input });
         cx.notify();
     }
 
     fn finish_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((index, state)) = self.renaming.take() else {
+        let Some(Renaming { id, from, input }) = self.renaming.take() else {
             return;
         };
-        let name = state.read(cx).value().trim().to_string();
-        if commit && !name.is_empty() {
-            if let Some(row) = self.workspaces.iter_mut().find(|w| w.index == index) {
-                row.name = name.clone();
-            }
-            self.refresh_rows(cx);
+        let typed = input.read(cx).value();
+        let name = typed.trim();
+        // An untouched field renames nothing: the workspace may have got
+        // another name since it opened.
+        if commit && !name.is_empty() && typed != from {
             cx.emit(PaletteEvent::Run(PaletteAction::RenameWorkspace {
-                index,
-                name,
+                id,
+                name: name.to_string(),
             }));
         }
+        cx.emit(PaletteEvent::RenameClosed);
         self.query.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
     }

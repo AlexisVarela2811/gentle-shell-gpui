@@ -7,6 +7,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{DesktopMethod, DesktopRecord, DesktopRpcError, decode_widget};
+use pi_rpc::extensions::{MODELS_RELOAD_WIDGET, RUN_AGENTS_WIDGET, RunAgents};
 use pi_rpc::{Incoming, UiAnswer, UiMethod, UiRequest};
 use serde_json::Value;
 
@@ -60,12 +61,8 @@ impl SessionView {
     ) {
         for incoming in batch {
             self.handle(incoming, window, cx);
-            if self.backend.restart_pending
-                && !self.transcript.running
-                && self.extension.dialogs.is_empty()
-            {
+            if self.restart_if_due(window, cx) {
                 // The rest of the batch belongs to the backend being replaced.
-                self.restart_backend(window, cx);
                 break;
             }
         }
@@ -90,6 +87,7 @@ impl SessionView {
                 self.backend.stderr.push_back(line);
             }
             Incoming::Exited(code) => {
+                self.hold_unseen_queue();
                 self.backend.status = BackendStatus::Exited(code);
                 self.identity.backend_gone();
                 self.activity.launches.clear();
@@ -99,7 +97,8 @@ impl SessionView {
                 self.extension.asked_before.clear();
                 // Nothing the dead backend said or numbered applies any more.
                 self.desktop.reset();
-                self.permission.reset(self.desktop.session());
+                let dropped = self.permission.reset(self.desktop.session());
+                self.apply_permission(dropped, cx);
                 self.set_model_default(None, cx);
                 self.give_back_held(cx);
             }
@@ -156,6 +155,7 @@ impl SessionView {
         };
         self.extension.live |= event["type"] != pi_rpc::remote::SNAPSHOT;
         match event["type"].as_str() {
+            Some("agent_start") => self.interrupted = false,
             Some("queue_update") => {
                 self.activity.queue = gentle_core::message_queue::parse(event);
             }
@@ -188,12 +188,16 @@ impl SessionView {
                 }
                 self.refresh_stats(cx);
             }
+            // Its server found out more of them.
+            Some("available_models_changed") => self.refresh_models(cx),
             Some(pi_rpc::remote::SNAPSHOT) => self.apply_snapshot(event, cx),
             // As a snapshot does for the agent behind it, but what the tab
             // shows stays. It marks the tab `live`: a question that follows
             // is one this agent just asked.
             Some(pi_rpc::remote::AGENT_REPLACED) => {
-                self.reset_desktop_channel();
+                // Its server lists the agent before it says this.
+                self.sync_agent(cx);
+                self.reset_desktop_channel(cx);
                 self.permission.reset(self.desktop.session());
                 self.refresh_commands(cx);
             }
@@ -286,6 +290,8 @@ impl SessionView {
             self.bound_live_history(cx);
             self.activity.phase = None;
             self.activity.queue.clear();
+            self.desktop.set_turn_ended();
+            self.live.unseen = None;
             self.refresh_stats(cx);
             // A stopped turn needs no alert: the user just stopped it.
             if event["aborted"] != true {
@@ -445,6 +451,20 @@ impl SessionView {
                     None => {
                         self.extension.statuses.remove(&key);
                     }
+                }
+            }
+            UiMethod::SetWidget { ref key, .. } if key == RUN_AGENTS_WIDGET => {
+                if let Some(told) = RunAgents::told(&request.method) {
+                    self.activity.run_agents = told;
+                }
+            }
+            UiMethod::SetWidget {
+                ref key, ref lines, ..
+            } if key == MODELS_RELOAD_WIDGET => {
+                if let Some([id, result]) = lines.as_deref()
+                    && let Ok(id) = id.parse()
+                {
+                    self.models_reload_answered(id, result, cx);
                 }
             }
             UiMethod::SetWidget { key, lines, .. } => {

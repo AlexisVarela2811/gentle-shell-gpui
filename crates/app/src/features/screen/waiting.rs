@@ -48,6 +48,8 @@ impl Drop for Waiting {
         if !self.answered {
             let _ = std::fs::remove_file(&self.path);
         }
+        // Closing the file isn't enough: a process being spawned has a copy.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -124,6 +126,8 @@ mod tests {
         assert!(!leaves(&dir, 10, 1) && !leaves(&dir, 10, 2));
         one.answer(12345).unwrap();
         one.answer(1).unwrap();
+        // What a process being spawned has until it runs its program.
+        let _copy = one.lock.try_clone().unwrap();
         drop(one);
         assert_eq!(noted(&dir), [20]);
         assert!(!leaves(&dir, 10, 1) && leaves(&dir, 10, 2));
