@@ -17,6 +17,19 @@ async function hostPath(path: string, signal?: AbortSignal): Promise<string> {
 	return result;
 }
 
+/** Forward only the opaque session id when invoking the Windows app from WSL. */
+function cursorEnv(app: string, agent: string) {
+    const child = process.env?.GENTLE_PI_AGENTS_CHILD === "1";
+    const id = process.env?.GENTLE_CURSOR_AGENT;
+    const cursor = child ? (id?.startsWith("child-") ? id : "child-" + agent) : agent;
+    const env = { ...process.env, GENTLE_CURSOR_AGENT: cursor };
+    if (app !== APP) {
+        const key = "GENTLE_CURSOR_AGENT/w";
+        return { ...env, WSLENV: [process.env?.WSLENV, key].filter(Boolean).join(":") };
+    }
+    return env;
+}
+
 function launchError(app: string, error: (Error & { code?: unknown }) | null, stderr: string, tool: string): Error {
 	if (app !== APP && error?.code === "ENOENT") {
 		return new Error(`Cannot run ${app}. Check that the file exists and Windows interop is enabled in WSL.`);

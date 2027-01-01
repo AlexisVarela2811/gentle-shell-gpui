@@ -333,6 +333,7 @@ Your existing Gentle Shell setup (home, models, profiles, sign-ins, permission m
 
 - **Themes and glass**: Gentle Shell's themes, your Pi themes and popular terminal schemes, with transparency, opacity and interface size.
 - **Animated backgrounds**: live scenes and GPU-drawn landscapes behind the glass, from koi ponds to northern lights, or ask an agent to write one.
+- **Agent cursors**: a rose petal marks where an agent clicks, types or scrolls. In **Configuration → Appearance → Themes → Agent cursors**, choose another pointer for everyone or for one session, adjust the animation, import artwork, or ask an agent to [make a cursor](crates/app/src/features/cursors/art/GUIDE.md).
 - **Music (♪)**: endless music composed live by gentle-stream, from lo-fi to chiptune.
 - **Water reminder**: every so often, pixel drops fill a glass to remind you to drink some water.
 

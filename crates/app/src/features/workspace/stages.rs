@@ -581,9 +581,21 @@ impl Workspace {
 
     /// Answer a `gentle-browser` operation; the answer goes to `reply`, now
     /// or once the page did it.
+    #[cfg(test)]
     pub fn browser_request(
         &mut self,
         op: serde_json::Value,
+        reply: std::sync::mpsc::Sender<serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.browser_request_from(op, "default".into(), reply, window, cx);
+    }
+
+    pub fn browser_request_from(
+        &mut self,
+        op: serde_json::Value,
+        agent: String,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -756,7 +768,8 @@ impl Workspace {
                         let weak = panel.downgrade();
                         cx.spawn_in(window, async move |_, cx| {
                             let answer =
-                                crate::features::browser::automation::run(op, surface, cx).await;
+                                crate::features::browser::automation::run(op, surface, agent, cx)
+                                    .await;
                             // The header follows where the agent took the page.
                             if let Some(url) = answer["ok"]["url"].as_str() {
                                 let url = url.to_string();

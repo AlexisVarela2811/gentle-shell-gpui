@@ -268,7 +268,7 @@ impl SettingsPage {
                 "settings-nav-appearance-themes",
                 "settings.nav.appearance.themes",
                 "settings.nav.appearance.themes.description",
-                "theme themes color colors dark light import share link library animated background backgrounds picture image photo wallpaper video movie custom fit cover contain tile position dim parallax drop gentle pi popular fondo fondos imagen paralaje",
+                "agent cursors pointer puntero pétalo theme themes color colors dark light import share link library animated background backgrounds picture image photo wallpaper video movie custom fit cover contain tile position dim parallax drop gentle pi popular fondo fondos imagen paralaje",
             ),
             Self::AppearanceEffects => (
                 C::Appearance,
@@ -870,6 +870,8 @@ mod tests {
 
     #[test]
     fn settings_are_found_on_the_page_that_shows_them() {
+        assert_eq!(first("agent cursors"), Some(SettingsPage::AppearanceThemes));
+        assert_eq!(first("puntero"), Some(SettingsPage::AppearanceThemes));
         let locations = [
             ("water reminder", SettingsPage::NotificationsWater),
             ("hydration", SettingsPage::NotificationsWater),

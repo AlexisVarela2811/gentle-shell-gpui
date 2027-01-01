@@ -47,7 +47,19 @@ enum WorkspaceRequest {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct CursorEvent {
+    pub agent: String,
+    pub x: f64,
+    pub y: f64,
+    pub action: gentle_core::cursor::Action,
+}
+
+#[derive(Default, Serialize, Deserialize)]
 struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor: Option<CursorEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
     token: String,
     #[serde(default)]
     request: OpenRequest,
@@ -62,6 +74,7 @@ struct Message {
 /// What reaches the running app from a later launch or a command.
 pub enum Incoming {
     Open(OpenRequest),
+    Cursor(CursorEvent),
     Workspace {
         command: WorkspaceCommand,
         reply: std::sync::mpsc::Sender<WorkspaceReply>,
@@ -76,6 +89,7 @@ pub enum Incoming {
     },
     /// A `gentle-browser` operation and where its answer goes.
     Browser {
+        agent: String,
         op: serde_json::Value,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
     },
@@ -173,6 +187,46 @@ fn record(path: &Path) -> Option<InstanceRecord> {
     read_record(path).ok()
 }
 
+fn cursor_agent() -> String {
+    std::env::var("GENTLE_CURSOR_AGENT").unwrap_or_else(|_| "default".into())
+}
+
+/// A successful input must not depend on a listening Desktop or its reply.
+pub fn cursor(x: f64, y: f64, action: gentle_core::cursor::Action) {
+    if let Some(record) = running_record().and_then(|path| record(&path)) {
+        cursor_at(
+            record,
+            CursorEvent {
+                agent: cursor_agent(),
+                x,
+                y,
+                action,
+            },
+        );
+    }
+}
+
+fn cursor_at(record: InstanceRecord, event: CursorEvent) {
+    if !record.cursors {
+        return;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], record.port));
+    let timeout = Duration::from_millis(40);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(timeout));
+    let message = Message {
+        token: record.token,
+        cursor: Some(event),
+        ..Message::default()
+    };
+    if let Ok(mut line) = serde_json::to_vec(&message) {
+        line.push(b'\n');
+        let _ = stream.write_all(&line);
+    }
+}
+
 fn forward(path: &Path, request: &OpenRequest) -> bool {
     let Some(record) = record(path) else {
         return false;
@@ -185,8 +239,7 @@ fn forward(path: &Path, request: &OpenRequest) -> bool {
     let message = Message {
         token: record.token,
         request: request.clone(),
-        browser: None,
-        workspace: None,
+        ..Message::default()
     };
     let Ok(mut line) = serde_json::to_vec(&message) else {
         return false;
@@ -223,9 +276,9 @@ fn browser_at(
     let _ = stream.set_read_timeout(Some(timeout));
     let message = Message {
         token: record.token,
-        request: OpenRequest::default(),
         browser: Some(op.clone()),
-        workspace: None,
+        agent: Some(cursor_agent()),
+        ..Message::default()
     };
     let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
     line.push(b'\n');
@@ -270,9 +323,8 @@ fn workspace_at(path: &Path, command: &WorkspaceCommand) -> Result<Option<Worksp
         .map_err(|e| e.to_string())?;
     let message = Message {
         token: record.token,
-        request: OpenRequest::default(),
-        browser: None,
         workspace: Some(WorkspaceRequest::Cli(command.clone())),
+        ..Message::default()
     };
     let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
     line.push(b'\n');
@@ -316,6 +368,7 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
         port,
         token: token.clone(),
         pid: std::process::id(),
+        cursors: true,
     })?;
     let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&temp, body)?;
@@ -341,6 +394,10 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
                     continue;
                 };
                 if message.token != token {
+                    continue;
+                }
+                if let Some(event) = message.cursor {
+                    let _ = tx.send_blocking(Incoming::Cursor(event));
                     continue;
                 }
                 if let Some(request) = message.workspace {
@@ -376,9 +433,17 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
                     // An operation may wait (for the page, or for the user to
                     // pick an element): answered on a thread of its own.
                     let tx = tx.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("browser-op".into())
-                        .spawn(move || answer_browser(stream, op, &tx));
+                    let _ =
+                        std::thread::Builder::new()
+                            .name("browser-op".into())
+                            .spawn(move || {
+                                answer_browser(
+                                    stream,
+                                    op,
+                                    message.agent.unwrap_or_else(|| "default".into()),
+                                    &tx,
+                                )
+                            });
                     continue;
                 }
                 let _ = stream.write_all(b"ok\n");
@@ -439,11 +504,15 @@ fn answer_guarded<T: Serialize>(
 fn answer_browser(
     mut stream: TcpStream,
     op: serde_json::Value,
+    agent: String,
     tx: &async_channel::Sender<Incoming>,
 ) {
     let (reply, answer) = std::sync::mpsc::channel();
     let wait = gentle_core::browser::answer_within(&op);
-    let answer = if tx.send_blocking(Incoming::Browser { op, reply }).is_err() {
+    let answer = if tx
+        .send_blocking(Incoming::Browser { op, agent, reply })
+        .is_err()
+    {
         gentle_core::browser::error("closed", "the app is closing")
     } else {
         answer.recv_timeout(wait).unwrap_or_else(|_| {
@@ -479,6 +548,68 @@ fn new_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::{Incoming, OpenRequest, forward, listen};
+
+    #[test]
+    fn cursor_does_not_contact_an_older_app_that_would_treat_it_as_open() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let old = serde_json::from_value(serde_json::json!({
+            "port":listener.local_addr().unwrap().port(), "pid":1, "token":"test"
+        }))
+        .unwrap();
+        super::cursor_at(
+            old,
+            super::CursorEvent {
+                agent: "a".into(),
+                x: 0.,
+                y: 0.,
+                action: gentle_core::cursor::Action::Click,
+            },
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn cursor_requires_the_instance_token_and_never_opens_a_window() {
+        use std::io::{Read as _, Write as _};
+
+        let scratch = crate::TestDir::new();
+        let path = scratch.0.join(super::INSTANCE_FILE);
+        let rx = listen(&path).unwrap();
+        let record = super::record(&path).unwrap();
+        let event = super::CursorEvent {
+            agent: "session-a".into(),
+            x: -18.5,
+            y: 30.,
+            action: gentle_core::cursor::Action::Click,
+        };
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", record.port)).unwrap();
+        writeln!(
+            socket,
+            "{}",
+            serde_json::json!({"token":"wrong", "cursor":event})
+        )
+        .unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.is_empty());
+        assert!(rx.is_empty());
+
+        super::cursor_at(record, event);
+        // A subsequent acknowledged request fences the one-way event.
+        assert!(forward(&path, &OpenRequest::default()));
+        let Incoming::Cursor(event) = rx.try_recv().unwrap() else {
+            panic!("expected cursor")
+        };
+        assert_eq!(event.agent, "session-a");
+        assert_eq!((event.x, event.y), (-18.5, 30.));
+        assert!(matches!(event.action, gentle_core::cursor::Action::Click));
+        assert!(matches!(rx.recv_blocking(), Ok(Incoming::Open(_))));
+        assert!(rx.is_empty());
+    }
 
     #[test]
     fn stale_workspace_endpoint_can_be_refused_or_time_out() {
