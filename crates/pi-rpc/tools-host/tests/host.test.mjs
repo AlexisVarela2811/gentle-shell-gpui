@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,10 +22,11 @@ const check = (name, run) => test(name, { skip: GENTLE_PI ? false : 'no gentle-p
 const PATIENCE = 20_000;
 
 /** A running host in its own temporary project. */
-async function start(t, { extensions, session, env = {} } = {}) {
+async function start(t, { extensions, session, sessionId, env = {} } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'tools-host-'));
   const paths = extensions?.(cwd) ?? [GENTLE_UI, ...['gentle-design', 'ask-user-choice', 'ask-user-question'].map(fromGentlePi)];
   const args = [MAIN, '--gentle-pi', GENTLE_PI];
+  if (sessionId) args.push('--session-id', sessionId);
   if (session) {
     writeFileSync(join(cwd, 'session.jsonl'), session.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
     args.push('--session', join(cwd, 'session.jsonl'));
@@ -106,6 +107,57 @@ const CHOICE = {
   question: 'Which database?',
   options: [{ label: 'Postgres', description: 'Relational', value: 'pg' }, { label: 'Redis', description: 'In memory', value: 'redis' }],
 };
+
+check('a peer uses the native identity before the first log entry and leaves on shutdown', async (t) => {
+  const sessionId = '95e8a67d-d063-4e88-9f22-64c1d3495b72';
+  const host = await start(t, { sessionId, extensions: (cwd) => {
+    const path = join(cwd, 'native-orchestrator-peers.ts');
+    writeFileSync(path, `import { writeFileSync } from 'node:fs';
+      export default (pi: any) => {
+        pi.on('session_start', (_event, ctx) => {
+          const details = { id: ctx.sessionManager.getSessionId(), cwd: ctx.cwd };
+          pi.sendMessage({ customType: 'gentle-agents.orchestrator-message', content: 'Peer note', details, display: true },
+            { triggerTurn: true, deliverAs: 'followUp' });
+        });
+        pi.on('session_shutdown', (_event, ctx) => writeFileSync('left', ctx.sessionManager.getSessionId()));
+      };`);
+    return [path];
+  } });
+  assert.deepEqual(host.ready.failed, []);
+  const { record } = await host.next((line) => line.op === 'record');
+  assert.equal(record.message.role, 'custom');
+  assert.equal(record.message.details.id, sessionId);
+  assert.equal(realpathSync(record.message.details.cwd), realpathSync(host.cwd));
+  assert.deepEqual(await host.next((line) => line.op === 'prompt'), {
+    op: 'prompt', text: 'Peer note', customType: 'gentle-agents.orchestrator-message', deliverAs: 'followUp',
+  });
+  host.child.stdin.end();
+  assert.equal(await host.exited, 0);
+  assert.equal(readFileSync(join(host.cwd, 'left'), 'utf8'), sessionId);
+});
+
+check('the installed native adapter recognizes the same session on each tool call', async (t) => {
+  const adapter = join(GENTLE_PI, 'lib', 'native-orchestrator-peers.ts');
+  if (!existsSync(adapter)) return t.skip('gentle-pi predates native peers');
+  // Presence rejects symlink ancestors, including macOS's /var.
+  const profile = mkdtempSync(join(realpathSync(tmpdir()), 'peer-profile-'));
+  t.after(() => rmSync(profile, { recursive: true, force: true }));
+  const sessionId = 'c023706d-3422-4159-90c9-c6d887679edb';
+  const host = await start(t, {
+    sessionId, extensions: () => [adapter],
+    env: { HOME: profile, GENTLE_PI_AGENT_HOME: profile, PI_CODING_AGENT_DIR: profile, GENTLE_PI_AGENTS_CHILD: '' },
+  });
+  assert.deepEqual(host.ready.failed, []);
+  assert.deepEqual(host.ready.tools.map(({ name }) => name).sort(), [
+    'orchestrator_consult', 'orchestrator_list', 'orchestrator_send_message', 'orchestrator_session_id',
+  ]);
+  for (const name of ['orchestrator_session_id', 'orchestrator_list']) {
+    const result = await host.call(name, {});
+    assert.equal(result.result.details.gentleAgents?.senderSessionId, sessionId, host.stderr());
+  }
+  host.child.stdin.end();
+  assert.equal(await host.exited, 0);
+});
 
 check('ready lists the five tools with plain JSON Schemas, and the commands', async (t) => {
   const { ready } = await start(t);

@@ -40,6 +40,12 @@ impl Shell {
         Self { base, node }
     }
 
+    fn with_peers(&self) {
+        let lib = self.base.dir.join("current/node_modules/gentle-pi/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("native-orchestrator-peers.ts"), "").unwrap();
+    }
+
     /// Gives `folder` this Gentle Shell, whose tools are ready on each start
     /// and then do `steps`.
     fn plays(&self, folder: &mut Folder, steps: &[Value]) {
@@ -197,6 +203,11 @@ fn they_are_offered_with_the_rules_of_each() {
     assert_eq!(args[1], "--gentle-pi");
     assert!(args[3].ends_with("gentle-ui.ts"));
     assert!(args[4].ends_with("gentle-design.ts"));
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg.ends_with("native-orchestrator-peers.ts"))
+    );
     // An empty session isn't one to bring back.
     assert!(!args.contains(&"--session".to_string()));
 }
@@ -324,6 +335,82 @@ fn call_as(kind: &str, mcp: &mut Mcp, id: &str, name: &str, input: &Value) -> u6
 fn card_ends(pi: &mut Translator, folder: &Folder, id: &str) -> Value {
     std::fs::write(folder.dir.join(id), "").unwrap();
     pi.until(json!({"type": "tool_execution_end", "toolCallId": id}))
+}
+
+#[test]
+fn a_peer_follow_up_during_initialization_waits_for_the_users_prompt() {
+    let shell = Shell::new();
+    shell.with_peers();
+    let mut folder = Folder::of("claude");
+    let steps = [
+        json!({"say": {"op": "prompt", "text": "Context", "deliverAs": "nextTurn",
+            "customType": "gentle-design.comments"}}),
+        json!({"say": {"op": "record", "record": {"type": "extension_ui_request",
+            "id": "note", "method": "notify", "message": "note received"}}}),
+        json!({"file": "peer"}),
+        json!({"say": {"op": "prompt", "text": "Peer", "deliverAs": "followUp",
+            "customType": "orchestrator.message"}}),
+        json!({"say": {"op": "record", "record": {"type": "extension_ui_request",
+            "id": "n", "method": "notify", "message": "peer received"}}}),
+    ];
+    shell.plays(&mut folder, &steps);
+    let mut turns = vec![json!({"file": "initialize"})];
+    turns.extend(claude::answers("First"));
+    turns.extend(claude::answers("Second"));
+    folder.script(1, &turns);
+    let mut pi = folder.start();
+    assert!(soon(|| folder.starts() == 1));
+    let mut mcp = Mcp::from_config(&folder);
+    names(&mut mcp);
+    pi.until(json!({"method": "notify", "message": "note received"}));
+    sends(&mut pi, "user", "Human");
+    pi.get(json!({"type": "get_state"}));
+    shell.go("peer");
+    pi.until(json!({"method": "notify", "message": "peer received"}));
+    std::fs::write(folder.dir.join("initialize"), "").unwrap();
+
+    let answer = answer_of(&mut pi, "user");
+    assert_eq!(answer["data"]["disposition"], "started", "{answer}");
+    pi.settled();
+    let sent = folder.received_users();
+    let sent: Vec<_> = sent.iter().map(|message| &message["content"]).collect();
+    assert_eq!(sent, ["Human\n\nContext", "Peer"]);
+    assert_eq!(pi.messages("user").len(), 1);
+    assert_eq!(pi.messages("user")[0]["content"], "Human");
+}
+
+#[test]
+fn peer_sends_keep_their_name_and_details_for_command_center() {
+    let name = "orchestrator_send_message";
+    for kind in ["claude", "agy"] {
+        let shell = Shell::new();
+        shell.with_peers();
+        let mut folder = session(kind, &[]);
+        shell.plays(&mut folder, &[]);
+        let details = json!({"sessionId": "other", "accepted": true});
+        let mut listed = ready();
+        listed["say"]["tools"] = json!([{"name": name, "inputSchema": {"type": "object"}}]);
+        shell.script(0, &[listed, want_call(name, "a"), json!({"say": {
+            "op": "result", "id": "$a/id", "result": {"content": [text("Accepted")], "details": details}
+        }})]);
+        let input = json!({"message": "Review"});
+        let mut steps = vec![begins(kind)];
+        steps.extend(calls(kind, "t1", name, &input));
+        folder.script(1, &steps);
+        let mut pi = folder.start_with(&["--wait-ms", LONG]);
+        let mut mcp = Mcp::of(&folder, &mut pi);
+        assert!(names(&mut mcp).iter().any(|tool| tool == name));
+        pi.prompt("go");
+        let start = pi.until(json!({"type": "tool_execution_start"}));
+        assert_eq!(start["toolName"], name, "{kind}");
+        assert_eq!(start["args"], input);
+        let call = call_as(kind, &mut mcp, "t1", name, &input);
+        assert_eq!(mcp.result(call).0, "Accepted");
+        assert_eq!(
+            card_ends(&mut pi, &folder, "t1")["result"]["details"],
+            details
+        );
+    }
 }
 
 /// agy gives no text of a result, and nobody gives the details of the surface.
@@ -474,7 +561,11 @@ fn what_ends_while_nobody_waits_reaches_the_agent() {
         folder.script(1, &[vec![want_user("p")], end, next].concat());
         let mut pi = folder.start_with(&["--wait-ms", "0,0"]);
         let mut mcp = Mcp::of(&folder, &mut pi);
-        names(&mut mcp);
+        // A slow host can return only the built-ins on the first list.
+        assert!(
+            soon_mut(|| names(&mut mcp).iter().any(|name| name == "gentle_ui")),
+            "gentle_ui was not registered: {how}"
+        );
         pi.prompt("go");
         let (said, _) = mcp.run("gentle_ui", json!({}));
         let (_, id) = said.split_once("with the id ").unwrap();
@@ -1222,6 +1313,106 @@ fn gentle_design_can_be_the_first_message() {
         let said = pi.messages("user");
         let said: Vec<_> = said.iter().map(|message| &message["content"]).collect();
         assert_eq!(said, ["Follow the skill"], "{kind}");
+    }
+}
+
+#[test]
+fn peers_use_the_launchers_home_instead_of_inherited_homes() {
+    let mut mismatches = Vec::new();
+    for kind in ["claude", "agy"] {
+        for mode in ["--isolated", "--link"] {
+            let shell = Shell::new();
+            shell.with_peers();
+            let mut folder = session(kind, &[]);
+            let linked = folder.dir.join("linked");
+            let inherited = folder.dir.join("inherited");
+            folder.vars.extend([
+                ("GENTLE_SHELL_ARGS", mode.into()),
+                ("GENTLE_SHELL_USER_PI_HOME", linked.clone().into_os_string()),
+                ("GENTLE_PI_AGENT_HOME", inherited.clone().into_os_string()),
+                ("PI_CODING_AGENT_DIR", inherited.into_os_string()),
+            ]);
+            shell.plays(&mut folder, &[]);
+            let mut pi = folder.start();
+            names(&mut Mcp::of(&folder, &mut pi));
+            let selected = if mode == "--link" {
+                linked
+            } else {
+                folder.dir.join("gentle-shell")
+            };
+            let vars = std::fs::read_to_string(shell.node.join("env")).unwrap();
+            for key in ["GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR"] {
+                let expected = format!("{key}={}", selected.display());
+                if !vars.lines().any(|line| line == expected) {
+                    mismatches.push((kind, mode, key));
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "wrong peer home: {mismatches:?}");
+}
+
+#[test]
+fn peers_wake_an_idle_parent_and_follow_up_without_a_human_message() {
+    for kind in ["claude", "agy"] {
+        let shell = Shell::new();
+        shell.with_peers();
+        let mut folder = session(kind, &[]);
+        let peer = "gentle-agents.orchestrator-message";
+        let note = |content: &str| {
+            [
+                json!({"say": {"op": "record", "record": {"type": "message_end", "message": {
+                    "role": "custom", "customType": peer, "content": content, "details": {"from": "peer"}
+                }}}}),
+                json!({"say": {"op": "prompt", "text": content, "customType": peer, "deliverAs": "followUp"}}),
+            ]
+        };
+        let mut steps = note("Peer one").to_vec();
+        steps.push(json!({"want": {"op": "idle", "value": false}}));
+        steps.extend(note("Peer two"));
+        shell.plays(&mut folder, &steps);
+        let answers = match kind {
+            "claude" => claude::answers("Done"),
+            _ => agy::answers("Done"),
+        };
+        let mut turns = answers.clone();
+        turns.insert(1, json!({"file": "finish"}));
+        turns.extend(answers);
+        folder.script(1, &turns);
+        let mut pi = folder.start();
+        let state = pi.get(json!({"type": "get_state"}));
+        assert!(soon(|| shell.starts() == 1), "{kind}");
+        pi.until(json!({"type": "queue_update", "followUp": []}));
+        let args = shell.args(1);
+        assert!(
+            args.iter()
+                .any(|arg| arg.ends_with("native-orchestrator-peers.ts"))
+        );
+        let at = args.iter().position(|arg| arg == "--session-id").unwrap();
+        assert_eq!(state["sessionId"], args[at + 1]);
+        assert!(!args.contains(&"--session".into()));
+        std::fs::write(folder.dir.join("finish"), "").unwrap();
+        pi.settled();
+        assert!(pi.messages("user").is_empty());
+        assert_eq!(pi.messages("custom").len(), 2);
+        let sent: Vec<_> = if kind == "claude" {
+            folder
+                .received_users()
+                .iter()
+                .map(|message| message["content"].clone())
+                .collect()
+        } else {
+            folder
+                .sent("session/prompt")
+                .iter()
+                .map(|params| params["prompt"][0]["text"].clone())
+                .collect()
+        };
+        assert_eq!(sent, ["Peer one", "Peer two"], "{kind}");
+        pi.get(json!({"type": "new_session"}));
+        assert!(soon(|| shell.starts() == 2));
+        assert!(shell.ended(1));
+        assert_ne!(shell.args(2)[at + 1], args[at + 1]);
     }
 }
 
