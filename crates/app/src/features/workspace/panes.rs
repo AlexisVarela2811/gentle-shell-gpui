@@ -370,10 +370,11 @@ impl Workspace {
             }
             SessionEvent::Activity => self.record_tab_activity(id, cx),
             SessionEvent::Wrote(letter) => {
-                if let Some((view, _)) = &self.command_center {
-                    let key = SessionKey::Pane(id);
-                    view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
-                }
+                let (key, view) = (
+                    SessionKey::Pane(id),
+                    self.listening_command_center(window, cx),
+                );
+                view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
             }
             SessionEvent::UserWrote => {
                 if let Some((view, _)) = &self.command_center {
@@ -382,10 +383,11 @@ impl Workspace {
                 }
             }
             SessionEvent::RanSsh { to, sessions } => {
-                if let Some((view, _)) = &self.command_center {
-                    let key = SessionKey::Pane(id);
-                    view.update(cx, |view, cx| view.ran_ssh(&key, to, sessions, cx));
-                }
+                let (key, view) = (
+                    SessionKey::Pane(id),
+                    self.listening_command_center(window, cx),
+                );
+                view.update(cx, |view, cx| view.ran_ssh(&key, to, sessions, cx));
             }
             SessionEvent::Settled { message, refused } => {
                 // A new session may not be listed there yet.

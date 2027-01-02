@@ -1871,3 +1871,37 @@ fn who_got_it_says_what_who_wrote_could_not(cx: &mut TestAppContext) {
         assert!(!home.shows("command-center-arrow-1"));
     }
 }
+
+/// An app opened on a folder shows a tab first: what its sessions told each
+/// other before the Command center was ever opened is there when it is. So is
+/// what one that came after the first message got.
+#[gpui::test]
+fn what_was_told_before_it_was_ever_opened_has_its_arrow(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    home.at_tab(11);
+    home.workspace
+        .update(&mut home.cx, |ws, _| ws.command_center = None);
+    home.writes("The memory code is yours", "s2", "m1");
+    let there = vec![listed("far", Activity::Idle, Some("/srv/app"))];
+    let served = serve(Vec::new(), there, &mut home.cx);
+    let key = SessionKey::Detached {
+        machine: served.1.fingerprint.clone(),
+        session: "far".into(),
+    };
+    let far = act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.open_by_key(&key, window, cx);
+        ws.active_session().unwrap()
+    });
+    home.agents.push(far);
+    home.attached_to(FAR, "s4", json!([]));
+    home.writes("The docs are yours", "s4", "m2");
+    let shown = home
+        .workspace
+        .read_with(&home.cx, |ws, _| ws.home.is_some());
+    assert!(!shown, "the tab is still shown");
+    home.back_home();
+    home.target("command-center-target-0");
+    assert_eq!(home.latest(), "One to far: The docs are yours");
+    assert!(home.shows("command-center-arrow-0"));
+    assert!(home.shows("command-center-arrow-1"));
+}
