@@ -1056,6 +1056,13 @@ impl SessionView {
         helpers
     }
 
+    /// The helpers as the lists show them: the last launched first.
+    pub(super) fn newest_helpers(&self) -> Vec<Helper<'_>> {
+        let mut helpers = self.helpers();
+        helpers.reverse();
+        helpers
+    }
+
     fn own_helpers(&self) -> Vec<Helper<'_>> {
         if self.desktop.subagents_ready() {
             let live = |id: &str| {
@@ -1100,7 +1107,7 @@ impl SessionView {
     }
 
     pub(super) fn selected_helper(&self) -> Option<Helper<'_>> {
-        let helpers = self.helpers();
+        let helpers = self.newest_helpers();
         let id = self.agents_panel.selected.as_deref();
         helpers
             .iter()
@@ -1238,7 +1245,7 @@ impl SessionView {
             return None;
         }
         let structured = self.desktop.subagents_ready();
-        let helpers = self.helpers();
+        let helpers = self.newest_helpers();
         let now = now_ms();
         let filter = self.agents_panel.filter;
         let visible: Vec<Helper> = helpers

@@ -682,7 +682,7 @@ impl SessionView {
     /// The helpers (subagents) to list, and how many are active: the
     /// structured list once the channel seeded it, the widget otherwise.
     pub(super) fn helper_rows(&self) -> (usize, Vec<HelperRow>) {
-        let helpers = self.helpers();
+        let helpers = self.newest_helpers();
         let active = helpers.iter().filter(|helper| helper.is_active()).count();
         let rows = helpers.iter().take(20).map(|helper| {
             // The widget's says its task, the structured one its model.
@@ -1540,6 +1540,41 @@ mod tests {
         assert_eq!(active, 1);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2, "running");
+    }
+
+    /// The last launched come first, and are never the ones left out.
+    #[gpui::test]
+    fn the_helpers_chip_lists_the_last_launched_first(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let cwd = std::env::temp_dir();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| SessionView::new(cwd, None, window, cx, false));
+        view.update(cx, |view, _| {
+            let tasks: Vec<_> = (1..=21)
+                .map(|n| {
+                    let status = if n == 21 { "running" } else { "completed" };
+                    json!({"summary": {"id": format!("t{n}"), "agent": "worker", "status": status}})
+                })
+                .collect();
+            view.activity.agents = gentle_core::activity::parse(&[json!({
+                "schema": gentle_core::activity::SCHEMA,
+                "summary": {},
+                "tasks": tasks,
+            })
+            .to_string()]);
+        });
+        view.read_with(cx, |view, _| {
+            let (active, rows) = view.helper_rows();
+            assert_eq!(active, 1);
+            let ids: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+            assert_eq!(ids[..2], ["t21", "t20"]);
+            assert_eq!(ids.last(), Some(&"t2"));
+            // The Agents window opens on the first of its list.
+            assert!(
+                view.selected_helper()
+                    .is_some_and(|helper| helper.id() == "t21")
+            );
+        });
     }
 
     /// A helper retained while running stops counting as active once a later

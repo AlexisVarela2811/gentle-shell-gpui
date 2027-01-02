@@ -1000,6 +1000,7 @@ fn another_helpers_thread_releases_the_last_ones_markdown(cx: &mut TestAppContex
         });
         view.activity.agents = gentle_core::activity::parse(&[activity.to_string()]);
         view.open_agents_panel(AgentsTab::Activity, cx);
+        view.open_agents(Some("t1".into()), cx);
     });
     assert!(drawn(cx, "agent-thread"));
     let first = view.read_with(cx, |view, _| {
