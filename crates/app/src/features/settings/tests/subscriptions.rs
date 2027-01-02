@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gentle_core::backend::Backend;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use pi_rpc::desktop_rpc::{AuthStatus, AuthType, ProviderAuth};
+use pi_rpc::desktop_rpc::{AuthStatus, AuthType, PersonaMode, ProviderAuth};
 use pi_rpc::remote::relay::Agent;
 use serde_json::{Value, json};
 
@@ -298,4 +298,52 @@ fn claude_saying_no_wins_over_setup(cx: &mut TestAppContext) {
         });
         assert_eq!(sign_ins(&settings, &cx), says);
     }
+}
+
+/// Claude's own tab has no switch that does nothing, and its persona is chosen
+/// right there, where the harness reads it.
+#[gpui::test]
+fn claudes_tab_chooses_its_persona_and_always_sends_helpers_to_the_background(
+    cx: &mut TestAppContext,
+) {
+    if isolate_test_homes(
+        "features::settings::sign_ins::subscription_tests::claudes_tab_chooses_its_persona_and_always_sends_helpers_to_the_background",
+    ) {
+        return;
+    }
+    let (settings, mut cx) = open(true, Backend::Local, json!({"models": []}), cx);
+    let draw = |cx: &mut VisualTestContext| {
+        settings.update(cx, |s, cx| {
+            s.page = SettingsPage::AgentsGentleAi;
+            cx.notify();
+        });
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+    };
+    // A Gentle Shell tab keeps its switch.
+    draw(&mut cx);
+    assert!(cx.debug_bounds("background-subagents-switch").is_some());
+    assert!(cx.debug_bounds("background-subagents-always").is_none());
+
+    claudes_own_tab(&settings, &mut cx);
+    settings.update(&mut cx, |s, cx| s.adopt_shell(cx));
+    draw(&mut cx);
+    assert!(cx.debug_bounds("background-subagents-switch").is_none());
+    assert!(cx.debug_bounds("background-subagents-always").is_some());
+    let persona = |cx: &VisualTestContext| {
+        settings.read_with(cx, |s, _| s.snapshot.as_ref().unwrap().persona.clone())
+    };
+    assert_eq!(persona(&cx).as_deref(), Some("gentleman"));
+
+    settings.update(&mut cx, |s, cx| s.set_persona(PersonaMode::Neutral, cx));
+    assert_eq!(persona(&cx).as_deref(), Some("neutral"));
+    assert_eq!(pi_rpc::harness::binaries::chosen_persona(), "neutral");
+    settings.read_with(&cx, |s, _| {
+        let note = s.shell_config.persona_note.as_deref();
+        assert_eq!(note, Some("Saved. New sessions use this persona."));
+    });
 }

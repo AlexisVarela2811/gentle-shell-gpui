@@ -541,8 +541,11 @@ impl SettingsView {
     /// Show what the active tab's Gentle Shell reported over what the files
     /// said; whatever it does not serve keeps the files' read.
     fn adopt_shell(&mut self, cx: &mut Context<Self>) {
+        let subscription = self.subscription_tab_here(cx);
         if let Some(snapshot) = self.snapshot.as_mut() {
-            if let Some(state) = self
+            if subscription {
+                snapshot.persona = Some(pi_rpc::harness::binaries::chosen_persona().into());
+            } else if let Some(state) = self
                 .shell_config
                 .state(pi_rpc::desktop_rpc::ConfigStore::Persona)
             {

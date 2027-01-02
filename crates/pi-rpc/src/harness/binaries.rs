@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use ring::digest::{SHA256, digest};
 
 use crate::LaunchSpec;
+use crate::desktop_rpc::PersonaMode;
 
 /// The gentle-ai to generate with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +45,21 @@ fn persona(config: &Path) -> &'static str {
         Some("neutral") => "neutral",
         _ => "gentleman",
     }
+}
+
+/// The persona new sessions of Claude and Antigravity begin with.
+pub fn chosen_persona() -> &'static str {
+    persona(&crate::home::this_computer_homes().config)
+}
+
+/// Keeps the choice of `mode` where Gentle Shell keeps it.
+pub fn choose_persona(mode: PersonaMode) -> std::io::Result<()> {
+    keep_persona(&crate::home::this_computer_homes().config, mode)
+}
+
+fn keep_persona(config: &Path, mode: PersonaMode) -> std::io::Result<()> {
+    let file = format!("{{\n  \"mode\": \"{}\"\n}}\n", mode.as_str());
+    crate::remote::write_private(config, "persona.json", file.as_bytes())
 }
 
 /// Gentle Design's skill and the one it reads. They come with gentle-pi:
@@ -537,6 +553,10 @@ mod tests {
         ] {
             dir.write("persona.json", file);
             assert_eq!(persona(&dir.0), expected, "{file}");
+        }
+        for mode in [PersonaMode::Neutral, PersonaMode::Gentleman] {
+            keep_persona(&dir.0, mode).unwrap();
+            assert_eq!(persona(&dir.0), mode.as_str());
         }
     }
 
