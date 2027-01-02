@@ -406,7 +406,6 @@ impl RemoteSession {
         }
         if self.incoming.try_send(item).is_err() {
             // The tab stopped reading: the host stops sending for it.
-            self.notify_detach(link);
             self.end_locked(link, "This tab stopped reading its session.".into());
         }
     }

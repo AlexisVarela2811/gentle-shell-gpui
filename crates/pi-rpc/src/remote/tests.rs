@@ -1686,6 +1686,67 @@ mod remote_session {
         assert_eq!(next(&served), relay::detach("s"));
     }
 
+    /// A tab that stops reading with room left in its queue releases its hold
+    /// with one detach, not two.
+    #[test]
+    fn a_tab_that_stops_reading_with_room_lets_go_of_its_hold_once() {
+        let temp = TempDir::new("session-hold-reader-room");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let client = Arc::new(client);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(client.clone());
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        tab.hold(client.clone());
+        assert_eq!(next(&served), relay::hold("s"));
+        drop(rx);
+        tab.deliver(&relay::event("s", json!({"type": "message_update"})));
+        assert!(!tab.following());
+        assert_eq!(next(&served), relay::detach("s"));
+        assert!(
+            first_within(served.incoming(), Duration::from_millis(200)).is_none(),
+            "a second detach went out"
+        );
+        tab.hold(client.clone());
+        assert!(
+            first_within(served.incoming(), Duration::from_millis(200)).is_none(),
+            "held after ending"
+        );
+    }
+
+    /// A refused attach releases its hold once; a resync with the reader gone
+    /// releases it once.
+    #[test]
+    fn a_refused_attach_and_a_resync_without_a_reader_let_go_once() {
+        for refused_or_too_large in [false, true] {
+            let temp = TempDir::new("session-hold-end-once");
+            let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+            let client = Arc::new(client);
+            let (tab, rx) = RemoteSession::new("s");
+            tab.attach(client.clone());
+            assert_eq!(next(&served), relay::paged_attach("s"));
+            snapshot(&tab);
+            tab.hold(client.clone());
+            assert_eq!(next(&served), relay::hold("s"));
+            if refused_or_too_large {
+                drop(rx);
+                tab.deliver(&json!({
+                    "type": "error", "session": "s", "message": relay::RECORD_TOO_LARGE,
+                }));
+            } else {
+                tab.deliver(&json!({
+                    "type": "error", "session": "s", "message": "that session hibernated",
+                }));
+            }
+            assert!(!tab.following());
+            assert_eq!(next(&served), relay::detach("s"));
+            assert!(
+                first_within(served.incoming(), Duration::from_millis(200)).is_none(),
+                "a second frame followed the ending"
+            );
+        }
+    }
+
     /// The host answers some requests itself, before the snapshot its agent
     /// is still to give; a late answer to the previous attachment's is no one's.
     #[test]
