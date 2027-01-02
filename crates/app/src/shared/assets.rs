@@ -56,6 +56,13 @@ gpui_kit::assets::icon_assets!(
         Paperclip,
         // The Command center.
         Radar,
+        // Named by the code, one by one.
+        BellOff,
+        FileX,
+        FolderClock,
+        GitCompare,
+        LayoutTemplate,
+        MessageSquareText,
         // Configuration → Agent UI.
         Shapes,
         // Configuration → Water reminder.
@@ -459,5 +466,50 @@ mod tests {
             .unwrap()
             .expect("Agent UI icon is bundled");
         assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
+    }
+
+    /// Every icon the code names is embedded: one that isn't compiles and
+    /// paints an empty button.
+    #[test]
+    fn every_icon_the_code_names_is_embedded() {
+        fn sources(folder: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                let path = entry.path();
+                match path.is_dir() {
+                    true => sources(&path, found),
+                    false if path.extension().is_some_and(|it| it == "rs") => found.push(path),
+                    false => {}
+                }
+            }
+        }
+        let mut files = Vec::new();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        sources(&root.join("src"), &mut files);
+        let named = regex::Regex::new(r"\bIconName::([A-Z][A-Za-z0-9]*)\b").unwrap();
+        let mut missing = std::collections::BTreeSet::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for name in named.captures_iter(&text) {
+                // The list of them all.
+                if &name[1] == "ALL" {
+                    continue;
+                }
+                let mut path = String::new();
+                let mut last = '-';
+                for letter in name[1].chars() {
+                    let digit = letter.is_ascii_digit() && !last.is_ascii_digit();
+                    if (letter.is_uppercase() || digit) && !path.is_empty() {
+                        path.push('-');
+                    }
+                    path.extend(letter.to_lowercase());
+                    last = letter;
+                }
+                let path = format!("icons/{path}.svg");
+                if !matches!(AppAssets.load(&path), Ok(Some(_))) {
+                    missing.insert(format!("{} ({path})", &name[1]));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
     }
 }
