@@ -1344,7 +1344,8 @@ impl Workspace {
     /// The conversations of `machine` (this computer with none) the window
     /// has open, by id, each with its tab: the ones its agents show or are
     /// about to, those of the tabs not built yet, and, with no tab so far,
-    /// the ones a session is being started for on that machine.
+    /// the ones a session is being started for on that machine. Not those of
+    /// a stopped tab whose session closed there: it can't go on with them.
     fn shown_on(&self, machine: Option<&str>, cx: &App) -> Vec<(String, Option<SessionKey>)> {
         let mut agents: Vec<_> = self
             .panes
@@ -1355,6 +1356,10 @@ impl Workspace {
                     .remote_session()
                     .and_then(|at| another_machine(at, cx))
                     == machine
+            })
+            .filter(|(_, agent)| {
+                let dead = |at| agent.stopped() && all_sessions::closed_there(at, cx);
+                !(machine.is_some() && agent.remote_session().is_some_and(dead))
             })
             .filter_map(|(pane, agent)| Some((pane, agent.conversation_id()?.to_string())))
             .collect();

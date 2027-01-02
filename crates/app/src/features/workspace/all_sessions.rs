@@ -450,7 +450,7 @@ pub(super) fn lists<'a>(machine: &str, cx: &'a App) -> Option<&'a remote::Machin
 }
 
 /// Whether `at` closed on its machine, which is connected and doesn't list it.
-fn closed_there(at: &remote::SessionRef, cx: &App) -> bool {
+pub(super) fn closed_there(at: &remote::SessionRef, cx: &App) -> bool {
     lists(&at.machine, cx).is_some_and(|machine| {
         machine.sessions_known() && machine.sessions.iter().all(|info| info.id != at.session)
     })
