@@ -290,6 +290,11 @@ impl NativeView {
         let _ = self.webview.reload();
     }
 
+    /// The color behind the page.
+    pub(super) fn set_background(&self, color: (u8, u8, u8, u8)) {
+        let _ = self.webview.set_background_color(color);
+    }
+
     pub(super) fn evaluate(&self, script: &str) {
         let _ = self.webview.evaluate_script(script);
     }

@@ -94,6 +94,10 @@ pub struct WebSurface {
     failed: Option<String>,
     /// This view's share of the GTK pump while a native view exists (Linux).
     _pump: Option<Rc<Task<()>>>,
+    /// Paints behind each page the native view loads; see
+    /// [`Self::paint_behind`].
+    #[cfg(not(target_os = "macos"))]
+    _painting: Option<Task<()>>,
     /// Ends the native view of a driven page out of sight once no operation
     /// reached it for [`PARKED_PAGE_IDLE`] (see [`Self::park`]).
     _parking: Option<Task<()>>,
@@ -169,6 +173,8 @@ impl WebSurface {
             creating: false,
             failed: None,
             _pump: None,
+            #[cfg(not(target_os = "macos"))]
+            _painting: None,
             _parking: None,
             _window_moves: None,
             popups: None,
@@ -531,6 +537,44 @@ impl WebSurface {
         self.build(bounds, true, window, cx);
     }
 
+    /// Put behind each page that loads what its color scheme asks for (see
+    /// [`super::loaded_background`]): until then the card's color shows, so
+    /// opening one doesn't flash white. Returns where the native view says
+    /// that a page loaded.
+    #[cfg(not(target_os = "macos"))]
+    fn paint_behind(&mut self, cx: &mut Context<Self>) -> async_channel::Sender<super::Paint> {
+        let (paint, paints) = async_channel::unbounded();
+        let answers = paint.clone();
+        self._painting = Some(cx.spawn(async move |this, cx| {
+            // An answer that a page gave late isn't for the next one.
+            let mut page = 0;
+            while let Ok(step) = paints.recv().await {
+                let answers = answers.clone();
+                if matches!(step, super::Paint::Started) {
+                    page += 1;
+                }
+                let painted = this.update(cx, |surface, _| {
+                    let Some(view) = &surface.view else { return };
+                    match step {
+                        super::Paint::Started => view.set_background(page_background()),
+                        super::Paint::Loaded => {
+                            view.evaluate_with(super::SCHEME_SCRIPT, move |scheme| {
+                                let _ = answers.try_send(super::Paint::Scheme(page, scheme));
+                            });
+                        }
+                        super::Paint::Scheme(of, scheme) if of == page => view
+                            .set_background(super::loaded_background(&scheme, page_background())),
+                        super::Paint::Scheme(..) => {}
+                    }
+                });
+                if painted.is_err() {
+                    break;
+                }
+            }
+        }));
+        paint
+    }
+
     /// Build the native view in a task, then place it at `bounds` (shown when
     /// `shown`, the next frame places a shown one anyway).
     fn build(
@@ -555,9 +599,15 @@ impl WebSurface {
         let script = self.script.clone();
         let sandbox = self.sandbox.clone();
         let profile = self.profile.clone();
+        // WebKit on macOS already puts white behind a page. The app's own
+        // pages (a sandbox's) are made for the card's color.
+        #[cfg(not(target_os = "macos"))]
+        let paint = sandbox.is_none().then(|| self.paint_behind(cx));
         let relays = super::Relays {
             popups: self.popups.clone(),
             escapes: self.escapes.clone(),
+            #[cfg(not(target_os = "macos"))]
+            paint,
         };
         let background = page_background();
         let handle = window.window_handle();

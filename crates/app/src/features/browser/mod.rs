@@ -127,6 +127,18 @@ type Escapes = async_channel::Sender<()>;
 struct Relays {
     popups: Option<Popups>,
     escapes: Option<Escapes>,
+    /// Where a page's loads go; see [`Paint`].
+    #[cfg(not(target_os = "macos"))]
+    paint: Option<async_channel::Sender<Paint>>,
+}
+
+/// What a page tells its surface, to paint behind it.
+#[cfg(not(target_os = "macos"))]
+enum Paint {
+    Started,
+    Loaded,
+    /// What [`SCHEME_SCRIPT`] gave, as JSON, in the page of that count.
+    Scheme(u64, String),
 }
 
 /// Host input only. Never exposed to `relay`, `isolate` or page automation.
@@ -208,6 +220,19 @@ const ESCAPE_MESSAGE: &str = "gentle:escape";
 /// denies them), and Esc the page didn't use. Any page could post that
 /// message itself; all it can do is restore its own card.
 fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBuilder<'a> {
+    #[cfg(not(target_os = "macos"))]
+    let builder = match relays.paint {
+        Some(paint) => builder.with_on_page_load_handler(move |event, url| {
+            let _ = match event {
+                wry::PageLoadEvent::Started => paint.try_send(Paint::Started),
+                wry::PageLoadEvent::Finished if url != "about:blank" => {
+                    paint.try_send(Paint::Loaded)
+                }
+                wry::PageLoadEvent::Finished => return,
+            };
+        }),
+        None => builder,
+    };
     let builder = match relays.popups {
         Some(popups) => builder.with_new_window_req_handler(move |url, _| {
             if url.starts_with("http://") || url.starts_with("https://") {
@@ -335,6 +360,38 @@ fn page_background() -> (u8, u8, u8, u8) {
     let well = Rgba::from(ui::well());
     let byte = |c: f32| (c.clamp(0., 1.) * 255.) as u8;
     (byte(well.r), byte(well.g), byte(well.b), 255)
+}
+
+/// The color schemes a loaded page declares, in CSS or in its `<meta>`, and
+/// whether the system prefers dark.
+#[cfg(not(target_os = "macos"))]
+const SCHEME_SCRIPT: &str = r#"(function(){var m=document.querySelector('meta[name="color-scheme" i]');return[getComputedStyle(document.documentElement).colorScheme||"",m?m.content:"",matchMedia("(prefers-color-scheme: dark)").matches]})()"#;
+
+/// What goes behind a loaded page, from what [`SCHEME_SCRIPT`] gave. A page
+/// that sets no background counts on the browser's white, as its text is
+/// black; one that is dark by its `color-scheme` keeps the card's color when
+/// that is dark, or else gets a browser's own dark one, as its text is white.
+#[cfg(any(not(target_os = "macos"), test))]
+fn loaded_background(scheme: &str, card: (u8, u8, u8, u8)) -> (u8, u8, u8, u8) {
+    let (css, meta, prefers_dark): (String, String, bool) =
+        serde_json::from_str(scheme).unwrap_or_default();
+    // The root's own property wins over the `<meta>`.
+    let declared = if matches!(css.trim(), "" | "normal") {
+        meta
+    } else {
+        css
+    };
+    let has = |name: &str| {
+        declared
+            .split_whitespace()
+            .any(|scheme| scheme.eq_ignore_ascii_case(name))
+    };
+    if has("dark") && (prefers_dark || !has("light")) {
+        let light = u16::from(card.0) + u16::from(card.1) + u16::from(card.2) > 3 * 127;
+        if light { (18, 18, 18, 255) } else { card }
+    } else {
+        (255, 255, 255, 255)
+    }
 }
 
 /// Called once with a page's picture as PNG bytes (on the main thread).
@@ -1883,6 +1940,33 @@ mod tests {
         assert_eq!(pump_interval(true, false), PUMP_EVERY);
         assert_eq!(pump_interval(true, true), PUMP_EVERY);
         assert_eq!(pump_interval(false, false), PUMP_IDLE);
+    }
+
+    /// Only a page that is dark by its own `color-scheme` keeps the card's
+    /// color behind it.
+    #[test]
+    fn a_loaded_page_goes_on_white_unless_its_color_scheme_is_dark() {
+        let card = (20, 21, 22, 255);
+        let white = (255, 255, 255, 255);
+        for (scheme, expected) in [
+            (r#"["normal","",true]"#, white),
+            (r#"["light","",true]"#, white),
+            (r#"["light dark","",false]"#, white),
+            (r#"["light dark","",true]"#, card),
+            (r#"["dark","",false]"#, card),
+            (r#"["only dark","",false]"#, card),
+            (r#"["normal","dark light",true]"#, card),
+            (r#"["normal","Dark",false]"#, card),
+            (r#"["light","dark",true]"#, white),
+            ("null", white),
+            ("", white),
+        ] {
+            assert_eq!(super::loaded_background(scheme, card), expected, "{scheme}");
+        }
+        // A light theme's card would hide a dark page's white text.
+        let light = (246, 248, 250, 255);
+        let dark = super::loaded_background(r#"["dark","",false]"#, light);
+        assert_eq!(dark, (18, 18, 18, 255));
     }
 
     /// The native page monitor's rule: the configured prefix, with or
