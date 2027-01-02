@@ -394,13 +394,7 @@ fn seed(view: &Entity<SessionView>, methods: &[&str], cx: &mut VisualTestContext
     );
 }
 
-/// [`seed`] with `jobs` as the job list.
-fn seed_jobs(
-    view: &Entity<SessionView>,
-    methods: &[&str],
-    jobs: Value,
-    cx: &mut VisualTestContext,
-) {
+fn probe_channel(view: &Entity<SessionView>, methods: &[&str], cx: &mut VisualTestContext) {
     let mut all = vec![
         "capabilities",
         "get_snapshot",
@@ -425,6 +419,19 @@ fn seed_jobs(
             snapshot.request.request_id(),
             json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
         ));
+    });
+}
+
+/// [`seed`] with `jobs` as the job list.
+fn seed_jobs(
+    view: &Entity<SessionView>,
+    methods: &[&str],
+    jobs: Value,
+    cx: &mut VisualTestContext,
+) {
+    probe_channel(view, methods, cx);
+    view.update(cx, |view, _| {
+        let desktop = &mut view.desktop;
         let agents = desktop.supervision_seed().sends.remove(0);
         desktop.supervision_apply(&response(
             agents.request.request_id(),
@@ -441,6 +448,163 @@ fn seed_jobs(
         ));
         assert!(desktop.jobs_ready() && desktop.subagents_ready());
     });
+}
+
+fn reconnect_and_probe(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    use pi_rpc::Incoming;
+
+    view.update_in(cx, |view, window, cx| {
+        let loss = Incoming::Event(json!({"type": pi_rpc::remote::RECONNECTING}));
+        view.handle_batch([loss], window, cx);
+        assert!(view.reconnecting());
+        let snapshot = Incoming::Event(json!({
+            "type": pi_rpc::remote::SNAPSHOT, "messages": [],
+            "state": {"sessionName": "s", "isStreaming": false},
+        }));
+        view.handle_batch([snapshot], window, cx);
+        assert!(!view.reconnecting());
+        assert!(!view.desktop.subagents_ready());
+        assert!(view.desktop.subagents().is_empty());
+        assert!(!view.desktop.jobs_ready());
+        assert!(view.desktop.jobs().is_empty());
+    });
+    cx.run_until_parked();
+    probe_channel(view, &[], cx);
+}
+
+/// Simulate a lost connection, not OS sleep. No legacy widget supplies helpers.
+#[gpui::test]
+fn workers_render_after_repeated_reconnect_list_timeouts(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+    use pi_rpc::desktop_rpc::DesktopMethod;
+
+    let (view, cx) = agents_host(cx);
+    seed_jobs(&view, &[], json!([]), cx);
+    view.update(cx, |_, cx| cx.notify());
+    let observe = |cx: &mut VisualTestContext, selector| {
+        let chip = drawn(cx, "helpers-chip");
+        let row = chip && {
+            click(cx, "helpers-chip");
+            let visible = drawn(cx, selector);
+            click(cx, "helpers-chip");
+            visible
+        };
+        view.read_with(cx, |view, _| {
+            let ids = view
+                .desktop
+                .subagents()
+                .iter()
+                .map(|agent| agent.id.clone())
+                .collect::<Vec<_>>();
+            (view.desktop.subagents_ready(), ids, chip, row)
+        })
+    };
+    let mut observations = vec![observe(cx, "helper-row-agent-1")];
+    for (id, selector) in [
+        ("agent-2", "helper-row-agent-2"),
+        ("agent-3", "helper-row-agent-3"),
+    ] {
+        reconnect_and_probe(&view, cx);
+        view.update_in(cx, |view, window, cx| {
+            let list = view.desktop.supervision_seed().sends.remove(0);
+            assert_eq!(list.request.method(), DesktopMethod::ListSubagents);
+            view.desktop.supervision_expire(list.generation);
+            assert!(view.desktop.session().pending().is_none());
+            let event = widget(json!({
+                "schema": SCHEMA, "kind": "event", "seq": 2, "event": "agents_update",
+                "data": {"agents": [{
+                    "id": id, "agent": "worker", "status": "running",
+                    "model": "anthropic/claude-sonnet-4", "lastStep": "writing",
+                    "usage": {"total": 100, "cost": 0.01},
+                }]},
+            }));
+            view.handle_batch([Incoming::Ui(event)], window, cx);
+        });
+        observations.push(observe(cx, selector));
+    }
+    assert_eq!(
+        observations,
+        ["agent-1", "agent-2", "agent-3"].map(|id| (true, vec![id.to_string()], true, true)),
+        "(ready, ids, helpers chip, worker row) for control and two reconnects"
+    );
+}
+
+#[gpui::test]
+fn an_unsent_list_is_not_a_recoverable_timeout(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    probe_channel(&view, &[], cx);
+    view.update_in(cx, |view, window, cx| {
+        let list = view.desktop.supervision_seed().sends.remove(0);
+        view.send_desktop(vec![list], cx);
+        assert!(view.desktop.session().pending().is_none());
+        let event = widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": 2, "event": "agents_update",
+            "data": {"agents": []},
+        }));
+        view.handle_batch([pi_rpc::Incoming::Ui(event)], window, cx);
+        assert!(!view.desktop.subagents_ready());
+    });
+}
+
+/// Only the structured list supplies jobs; no launch or legacy details.
+#[gpui::test]
+fn jobs_render_after_repeated_reconnect_list_timeouts(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+    use pi_rpc::desktop_rpc::DesktopMethod;
+
+    let (view, cx) = open(&[], cx);
+    view.update(cx, |_, cx| cx.notify());
+    let observe = |cx: &mut VisualTestContext, selector| {
+        let chip = drawn(cx, "jobs-chip");
+        let row = chip && {
+            click(cx, "jobs-chip");
+            let visible = drawn(cx, selector);
+            click(cx, "jobs-chip");
+            visible
+        };
+        view.read_with(cx, |view, _| {
+            let ids = view
+                .desktop
+                .jobs()
+                .iter()
+                .map(|job| job.id.clone())
+                .collect::<Vec<_>>();
+            (view.desktop.jobs_ready(), ids, chip, row)
+        })
+    };
+    let mut observations = vec![observe(cx, "jobs-card-row-job-1")];
+    for (id, selector) in [
+        ("job-2", "jobs-card-row-job-2"),
+        ("job-3", "jobs-card-row-job-3"),
+    ] {
+        reconnect_and_probe(&view, cx);
+        view.update_in(cx, |view, window, cx| {
+            let agents = view.desktop.supervision_seed().sends.remove(0);
+            assert_eq!(agents.request.method(), DesktopMethod::ListSubagents);
+            view.desktop.supervision_apply(&response(
+                agents.request.request_id(),
+                json!({"agents": []}),
+            ));
+            assert!(view.desktop.subagents_ready());
+            let list = view.desktop.supervision_seed().sends.remove(0);
+            assert_eq!(list.request.method(), DesktopMethod::ListJobs);
+            view.desktop.supervision_expire(list.generation);
+            assert!(view.desktop.session().pending().is_none());
+            let event = widget(json!({
+                "schema": SCHEMA, "kind": "event", "seq": 2, "event": "jobs_update",
+                "data": {"jobs": [{
+                    "id": id, "label": "npm test", "status": "running", "startedAt": 1,
+                }]},
+            }));
+            view.handle_batch([Incoming::Ui(event)], window, cx);
+        });
+        observations.push(observe(cx, selector));
+    }
+    assert_eq!(
+        observations,
+        ["job-1", "job-2", "job-3"].map(|id| (true, vec![id.to_string()], true, true)),
+        "(ready, ids, jobs chip, job row) for control and two reconnects"
+    );
 }
 
 /// #703: the server says its stop cut the turn: the tab says so over the
@@ -523,6 +687,7 @@ fn what_a_stop_cut_never_pushes_the_composer_out(cx: &mut TestAppContext) {
         assert!(with.bottom() <= px(height), "{with:?} in {height}");
     }
 }
+
 /// A remote tab that attaches again gets a snapshot of what may be another
 /// agent (its server restarted, or the session woke up), which numbers its
 /// Desktop events from the start again: the tab asks the channel over and

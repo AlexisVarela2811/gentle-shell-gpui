@@ -888,9 +888,16 @@ impl SessionView {
         let generation = send.generation;
         let method = send.request.method();
         if self.link().is_none() {
-            // No backend to answer: drop it like a timeout, silently, in the
-            // slice that owns the request.
-            self.expire_desktop(generation, method, cx);
+            // An unsent list cannot time out. Roll it back silently as unhandled
+            // so a later event cannot stand in for a seed we never sent.
+            if matches!(
+                method,
+                DesktopMethod::ListSubagents | DesktopMethod::ListJobs
+            ) {
+                self.desktop.supervision_outer(generation, false);
+            } else {
+                self.expire_desktop(generation, method, cx);
+            }
             return;
         }
         cx.spawn(async move |this, cx| {
