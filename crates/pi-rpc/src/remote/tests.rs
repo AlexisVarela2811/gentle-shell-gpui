@@ -1663,6 +1663,29 @@ mod remote_session {
         );
     }
 
+    /// A tab that stops following because its agent stopped before the
+    /// snapshot releases the hold it told its server about.
+    #[test]
+    fn a_tab_that_ends_still_lets_go_of_its_hold() {
+        let temp = TempDir::new("session-hold-end");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let client = Arc::new(client);
+        let (tab, _rx) = RemoteSession::new("s");
+        tab.attach(client.clone());
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        tab.hold(client.clone());
+        assert_eq!(next(&served), relay::hold("s"));
+        // Its agent stops before its snapshot: the tab stops following.
+        tab.deliver(&json!({
+            "type": "detached",
+            "session": "s",
+            "reason": "the session's agent stopped",
+        }));
+        assert!(!tab.following());
+        // The hold is released on the same connection.
+        assert_eq!(next(&served), relay::detach("s"));
+    }
+
     /// The host answers some requests itself, before the snapshot its agent
     /// is still to give; a late answer to the previous attachment's is no one's.
     #[test]

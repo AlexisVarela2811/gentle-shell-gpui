@@ -177,6 +177,16 @@ impl RemoteSession {
         let switching_connections = previous
             .as_ref()
             .is_some_and(|old| !Arc::ptr_eq(old, &connection));
+        // Told on a connection that is gone: the new one has to be told
+        // again, as the guard in [`RemoteSession::hold`] compares connections.
+        if switching_connections
+            && link
+                .held
+                .as_ref()
+                .is_some_and(|held| previous.as_ref().is_some_and(|old| Arc::ptr_eq(held, old)))
+        {
+            link.held = None;
+        }
         if previous.is_some() {
             self.emit(link, Incoming::Event(json!({"type": RECONNECTING})));
         }
@@ -358,6 +368,10 @@ impl RemoteSession {
             return;
         }
         link.following = false;
+        // A hold outlives an attachment on the server (its agent stopped, or
+        // it refused this one): the tab tells it the tab is gone, or the
+        // session would stay awake for a hold nobody releases.
+        self.notify_detach(link);
         link.held = None;
         link.disconnect();
         // Every producer holds the link lock. Only these terminal items
@@ -408,7 +422,6 @@ impl RemoteSession {
     /// nobody reads any more stops following.
     fn resync(&self, link: &mut Link) {
         let Some(queued) = self.queued.upgrade() else {
-            self.notify_detach(link);
             self.end_locked(link, "This tab stopped reading its session.".into());
             return;
         };
@@ -425,8 +438,11 @@ impl RemoteSession {
             if connection.send(&wire::detach(&self.session)).is_ok()
                 && connection.send(&wire::paged_attach(&self.session)).is_ok()
             {
-                if was_held {
-                    let _ = connection.send(&wire::hold(&self.session));
+                // A hold whose frame fails is not held: kept, its
+                // once-per-connection guard would never tell the server
+                // again, and the sweep could sleep the tab's session.
+                if was_held && connection.send(&wire::hold(&self.session)).is_err() {
+                    link.held = None;
                 }
                 link.connection = Some(connection);
                 link.stale = true;

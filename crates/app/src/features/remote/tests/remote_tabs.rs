@@ -557,6 +557,48 @@ fn an_awake_hidden_tab_holds_its_session_once_per_connection(cx: &mut TestAppCon
     assert_eq!(second.seen("detach", cx), [wire::detach(SESSION)]);
 }
 
+/// An older server that does not take `hold` (`hello` without
+/// `holdsAsleep`) is sent none: a tab following a sleeping session or an
+/// awake one is told nothing about holding.
+#[gpui_kit::test]
+fn a_server_without_hold_is_not_told_one(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-no-hold");
+    let (machine, _other, _server, cx) = paired(&scratch, vec![hibernated(SESSION, "agent")], cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the snapshot", |cx| {
+        named(&tab, cx).as_deref() == Some("hello")
+    });
+    let (near, far) = super::agents::pair();
+    let mut server = Server::serve_with_list(far, None);
+    let hello = json!({"type": "hello", "version": 1});
+    cx.update(|_, cx| crate::features::remote::reconnect(&machine, Some(near), &hello, cx));
+    until(cx, "the list request", |cx| {
+        !server.seen("list", cx).is_empty()
+    });
+    server.send(wire::sessions(&[
+        hibernated(SESSION, "agent"),
+        session("s2", "other"),
+    ]));
+    until(cx, "the listing", |cx| listed(cx).len() == 2);
+    // Past the wait for a list that never comes.
+    cx.executor().advance_clock(Duration::from_secs(5));
+    let at = SessionRef {
+        machine: machine.clone(),
+        machine_name: "studio".into(),
+        session: "s2".into(),
+        title: "fresh".into(),
+    };
+    let _follower = cx.update(|_, cx| crate::features::remote::follow(&at, cx).unwrap());
+    until(cx, "the barrier", |cx| {
+        !server.seen("attach", cx).is_empty()
+    });
+    assert_eq!(server.seen("attach", cx), [wire::paged_attach("s2")]);
+    assert!(
+        server.seen("hold", cx).is_empty(),
+        "a server that takes no hold was told one"
+    );
+}
+
 /// A list that comes after the wait for it doesn't hold the session again.
 #[gpui_kit::test]
 fn a_late_list_does_not_hold_a_session_twice(cx: &mut TestAppContext) {
