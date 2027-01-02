@@ -438,12 +438,14 @@ impl SettingsView {
     }
 
     fn persona_controls(&self, s: &Snapshot, cx: &mut Context<Self>) -> Div {
+        let subscription = self.subscription_tab(cx);
         let writable = self
             .shell_config
             .state(ConfigStore::Persona)
             .is_some_and(|state| {
                 !state.read_only && state.write_revision(ConfigWriteTarget::Global).is_some()
-            });
+            })
+            || self.subscription_tab_here(cx);
         let pending = self.shell_config.writing(ConfigStore::Persona);
         let selected = match s.persona.as_deref().unwrap_or("gentleman") {
             "gentleman" => Some(0),
@@ -475,7 +477,7 @@ impl SettingsView {
                     }),
                 ))
             })
-            .when(!writable && self.session.is_some(), |d| {
+            .when(!writable && self.session.is_some() && !subscription, |d| {
                 d.child(
                     ActionButton::new("persona-legacy-picker")
                         .secondary()
@@ -489,6 +491,8 @@ impl SettingsView {
                         ),
                 )
             })
+            // Which persona another machine has isn't known here.
+            .when(!writable && subscription, |d| d.child("—"))
             .when(!writable && self.session.is_none(), |d| {
                 d.child(
                     div()
@@ -507,7 +511,7 @@ impl SettingsView {
         // takes no click; the confirmation follows its row.
         let confirming = self.background.confirmation.is_some();
         let waiting = language::text(cx, "settings.agents.background.confirm_below");
-        section(IconName::ShieldCheck, "Gentle AI")
+        let page = section(IconName::ShieldCheck, "Gentle AI")
             .child(setting(
                 language::text(cx, "settings.agents.gentle_ai.persona"),
                 None,
@@ -515,82 +519,99 @@ impl SettingsView {
             ))
             .when_some(self.shell_config.persona_note.clone(), |d, text| {
                 d.child(note(Tone::Info, text))
-            })
-            .child(
-                setting(
-                    language::text(cx, "settings.agents.background.send_helpers"),
-                    Some(language::text(cx, "settings.agents.background.hint").into()),
-                    h_flex()
-                        .gap_2()
-                        .when(self.background.pending, |d| {
-                            d.child(Spinner::new().xsmall())
-                        })
-                        .when(confirming, |d| {
-                            d.child(
-                                div()
-                                    .debug_selector({
-                                        let waiting = waiting.clone();
-                                        move || format!("background-subagents-waiting:{waiting}")
-                                    })
-                                    .text_xs()
-                                    .text_color(ui::muted())
-                                    .child(waiting),
-                            )
-                        })
-                        .child(
-                            div()
-                                .debug_selector(|| "background-subagents-switch".into())
-                                .child(
-                                    switch(
-                                        "background-subagents",
-                                        s.background_subagents.on,
-                                        cx.listener(|this, on: &bool, _, cx| {
-                                            this.set_background(*on, cx)
-                                        }),
-                                    )
-                                    .disabled(confirming),
-                                ),
-                        ),
+            });
+        // Claude and Antigravity don't read the policy: their instructions
+        // always send helpers to the background.
+        if self.subscription_tab(cx) {
+            return page
+                .child(
+                    setting(
+                        language::text(cx, "settings.agents.background.send_helpers"),
+                        Some(language::text(cx, "settings.agents.background.always_hint").into()),
+                        language::text(cx, "settings.agents.background.always"),
+                    )
+                    .debug_selector(|| "background-subagents-always".into()),
                 )
-                .debug_selector(|| "background-subagents-row".into()),
+                .child(row(
+                    language::text(cx, "settings.agents.gentle_ai.permissions"),
+                    or_dash(&s.permission_mode, "normal"),
+                ));
+        }
+        page.child(
+            setting(
+                language::text(cx, "settings.agents.background.send_helpers"),
+                Some(language::text(cx, "settings.agents.background.hint").into()),
+                h_flex()
+                    .gap_2()
+                    .when(self.background.pending, |d| {
+                        d.child(Spinner::new().xsmall())
+                    })
+                    .when(confirming, |d| {
+                        d.child(
+                            div()
+                                .debug_selector({
+                                    let waiting = waiting.clone();
+                                    move || format!("background-subagents-waiting:{waiting}")
+                                })
+                                .text_xs()
+                                .text_color(ui::muted())
+                                .child(waiting),
+                        )
+                    })
+                    .child(
+                        div()
+                            .debug_selector(|| "background-subagents-switch".into())
+                            .child(
+                                switch(
+                                    "background-subagents",
+                                    s.background_subagents.on,
+                                    cx.listener(|this, on: &bool, _, cx| {
+                                        this.set_background(*on, cx)
+                                    }),
+                                )
+                                .disabled(confirming),
+                            ),
+                    ),
             )
-            .when_some(
-                self.background
-                    .confirmation
-                    .as_ref()
-                    .map(|(policy, confirmation)| {
-                        self.background_confirm_card(*policy, confirmation, cx)
-                    }),
-                |d, card| d.child(div().pb_3().child(card)),
-            )
-            .child(row(
-                language::text(cx, "settings.agents.background.title"),
-                describe(&s.background_subagents, cx),
-            ))
-            .child(row(
-                language::text(cx, "settings.agents.gentle_ai.permissions"),
-                or_dash(&s.permission_mode, "normal"),
-            ))
-            // The switch writes the global file; a project file wins over it.
-            .when(
-                s.background_subagents.source == PolicySource::ProjectFile,
-                |d| {
-                    d.child(note(
-                        Tone::Warning,
-                        format!(
-                            "{} {}",
-                            s.background_subagents.project_file.display(),
-                            language::text(cx, "settings.agents.background.project_decides")
-                        ),
-                    ))
-                },
-            )
-            .when_some(self.background.note.clone(), |d, (text, failed)| {
-                d.child(div().pt_2().child(note(
-                    if failed { Tone::Danger } else { Tone::Success },
-                    text,
-                )))
-            })
+            .debug_selector(|| "background-subagents-row".into()),
+        )
+        .when_some(
+            self.background
+                .confirmation
+                .as_ref()
+                .map(|(policy, confirmation)| {
+                    self.background_confirm_card(*policy, confirmation, cx)
+                }),
+            |d, card| d.child(div().pb_3().child(card)),
+        )
+        .child(row(
+            language::text(cx, "settings.agents.background.title"),
+            describe(&s.background_subagents, cx),
+        ))
+        .child(row(
+            language::text(cx, "settings.agents.gentle_ai.permissions"),
+            or_dash(&s.permission_mode, "normal"),
+        ))
+        // The switch writes the global file; a project file wins over it.
+        .when(
+            s.background_subagents.source == PolicySource::ProjectFile,
+            |d| {
+                d.child(note(
+                    Tone::Warning,
+                    format!(
+                        "{} {}",
+                        s.background_subagents.project_file.display(),
+                        language::text(cx, "settings.agents.background.project_decides")
+                    ),
+                ))
+            },
+        )
+        .when_some(self.background.note.clone(), |d, (text, failed)| {
+            d.child(div().pt_2().child(note(
+                if failed { Tone::Danger } else { Tone::Success },
+                text,
+            )))
+        })
     }
 }
 

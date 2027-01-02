@@ -317,8 +317,32 @@ impl SettingsView {
         }
     }
 
+    /// Whether the active tab is Claude's or Antigravity's own. It has no
+    /// Gentle Shell to ask for the settings stores.
+    pub(super) fn subscription_tab(&self, cx: &App) -> bool {
+        (self.session.as_ref()).is_some_and(|session| session.read(cx).agent().is_some())
+    }
+
+    /// Whether that tab's agent runs here, with the harness made from this
+    /// computer's choices.
+    pub(super) fn subscription_tab_here(&self, cx: &App) -> bool {
+        self.subscription_tab(cx)
+            && (self.session.as_ref()).is_some_and(|session| session.read(cx).runs_here())
+    }
+
     /// Use the same guarded settings RPC as notifications; do not write local files for remote agents.
     pub(super) fn set_persona(&mut self, mode: PersonaMode, cx: &mut Context<Self>) {
+        if self.subscription_tab_here(cx) {
+            self.shell_config.persona_note =
+                Some(match pi_rpc::harness::binaries::choose_persona(mode) {
+                    Ok(()) => language::text(cx, "settings.agents.persona.saved_new_session"),
+                    Err(error) => {
+                        format!("{} {error}", language::text(cx, "settings.not_saved"))
+                    }
+                });
+            self.adopt_shell(cx);
+            return;
+        }
         let store = ConfigStore::Persona;
         if self.shell_config.writing(store) {
             return;
