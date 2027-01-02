@@ -19,7 +19,7 @@ use super::guard::{self, Verdict};
 use super::jobs;
 use super::pi::{End, Pi, Usage};
 use super::questions::{Given, Next, Questions};
-use super::subagents::Task;
+use super::subagents::{Task, role};
 use super::tools::{ENGRAM, RUN, text};
 use super::{
     ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, NotSignedIn, Options,
@@ -780,7 +780,7 @@ impl Agy {
         self.writing = true;
         let agent = (name == RUN && !gentle).then(|| {
             let text = |key: &str| args[key].as_str();
-            let agent = text("agent").unwrap_or("self");
+            let agent = text("agent").unwrap_or_else(|| role(None, text("prompt")));
             Task::new(id, agent, text("label"), text("prompt"))
         });
         pi.tool_call(id, name, Some(args));

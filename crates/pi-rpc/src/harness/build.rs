@@ -42,6 +42,9 @@ Leave its `provider` and `model` out, which replace it, unless the user asks for
 - `odd-worker`: the role `gentle-ai-worker`.
 - `odd-verify`: the role `gentle-ai-verify`.
 
+When you use the native mechanism for `odd-explorer`, start the agent `Explore`: the app names each \
+subagent by what it does.
+
 The rest stays as said above: when to delegate, and who does any other task. If `run_agent` isn't \
 there or fails, use the native mechanism and say so. One that failed may have changed files: look \
 at what it did first, and delegate only what is left. What the user denied isn't left to do: \

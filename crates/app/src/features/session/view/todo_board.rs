@@ -528,7 +528,7 @@ impl SessionView {
             .label()
             .filter(|label| !label.trim().is_empty())
             .map_or_else(
-                || helper.agent().to_string(),
+                || helper.shown_agent(),
                 |label| gentle_core::text::first_line(label, 60),
             );
         // The model without its provider, then the step it is on.

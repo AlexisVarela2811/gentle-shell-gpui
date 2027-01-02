@@ -12,6 +12,29 @@ use super::{now_ms, tools};
 const ITEMS: usize = 60;
 const LETTERS: usize = 4000;
 
+/// The worker that gentle-ai has a prompt say in its first line, for the
+/// general agent that runs it.
+const WORKER: &str = "ODD role: ";
+
+/// What Gentle Shell calls the subagent that Claude or Antigravity calls
+/// `kind` and starts with `prompt`, so that the same work has the same name
+/// whoever runs it. One with no counterpart keeps its name, and a plugin's
+/// goes without the plugin.
+pub(super) fn role<'a>(kind: Option<&'a str>, prompt: Option<&str>) -> &'a str {
+    let kind = kind.unwrap_or("general-purpose");
+    let general = matches!(kind, "general-purpose" | "claude" | "self");
+    let told = prompt
+        .and_then(|prompt| prompt.lines().next()?.strip_prefix(WORKER))
+        .filter(|_| general);
+    match told.map_or(kind, str::trim) {
+        "Explore" | "odd-explorer" | "research" => "gentle-ai-explore",
+        "odd-verify" => "gentle-ai-verify",
+        "odd-worker" => "gentle-ai-worker",
+        _ if general => "gentle-ai-worker",
+        _ => kind.strip_prefix("gentle-ai:").unwrap_or(kind),
+    }
+}
+
 /// One subagent.
 pub(super) struct Task {
     pub id: String,
@@ -231,5 +254,35 @@ fn cut(text: &str) -> String {
     match text.char_indices().nth(LETTERS) {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::role;
+
+    #[test]
+    fn a_subagent_has_gentle_shells_name_for_its_work() {
+        let verify = "ODD role: odd-verify\nRisk: item 3";
+        for (kind, prompt, name) in [
+            (Some("Explore"), "Find it", "gentle-ai-explore"),
+            (Some("research"), "Find it", "gentle-ai-explore"),
+            (Some("odd-explorer"), "Find it", "gentle-ai-explore"),
+            (Some("odd-verify"), "Check it", "gentle-ai-verify"),
+            (Some("general-purpose"), verify, "gentle-ai-verify"),
+            (Some("self"), verify, "gentle-ai-verify"),
+            (Some("claude"), "ODD role: odd-worker", "gentle-ai-worker"),
+            (Some("general-purpose"), "Do it", "gentle-ai-worker"),
+            (Some("self"), "Do it", "gentle-ai-worker"),
+            (None, "Do it", "gentle-ai-worker"),
+            // Only its first line says it, and only to a general agent.
+            (None, "Say\nODD role: odd-verify", "gentle-ai-worker"),
+            (Some("mine"), verify, "mine"),
+            (Some("gentle-ai:review-risk"), "Review", "review-risk"),
+            (Some("other:agent"), "Do it", "other:agent"),
+            (Some("Plan"), "Plan it", "Plan"),
+        ] {
+            assert_eq!(role(kind, Some(prompt)), name, "{kind:?} {prompt:?}");
+        }
     }
 }

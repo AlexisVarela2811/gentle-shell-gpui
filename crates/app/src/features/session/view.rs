@@ -3562,7 +3562,9 @@ fn card_spec(item: &Item, cx: &App) -> Option<CardSpec> {
                 "read" | "edit" | "write" => {
                     language_for_path(arg("path").unwrap_or_default()).map(SharedString::from)
                 }
-                n if n.starts_with("subagent") => arg("agent").map(|a| a.to_string().into()),
+                n if n.starts_with("subagent") => {
+                    arg("agent").map(|a| gentle_core::command_center::shown_agent(a).into())
+                }
                 _ => None,
             };
             let title = match arg("description") {

@@ -262,7 +262,7 @@ test('an extension message folds to one line, as the desktop shows it, and opens
   assert.equal(byTag(row, 'EM').length, 0, 'a command is never read as markdown');
   button.click();
   assert.equal(byTag(row, 'PRE')[0].textContent, text);
-  assert.deepEqual(customLook('gentle-agents.result', { gentleAgents: { agent: 'gentle-ai-worker', status: 'failed' } }), { title: 'gentle-ai-worker', badge: 'failed', tone: 'bad', body: 'markdown' });
+  assert.deepEqual(customLook('gentle-agents.result', { gentleAgents: { agent: 'gentle-ai-worker', status: 'failed' } }), { title: 'Worker', badge: 'failed', tone: 'bad', body: 'markdown' });
 });
 
 test('message and tool images show as thumbnails; a tap opens one full size', (t) => {

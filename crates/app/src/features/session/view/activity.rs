@@ -700,7 +700,7 @@ impl SessionView {
             };
             (
                 helper.id().to_string(),
-                helper.agent().to_string(),
+                helper.shown_agent(),
                 helper.status().to_string(),
                 crate::features::session::agents::status_color(helper.status()),
                 about,

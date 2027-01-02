@@ -2171,7 +2171,7 @@ fn subagents_show_apart_and_can_be_stopped() {
     pi.prompt("go");
     let start = pi.until(json!({"type": "tool_execution_start"}));
     assert_eq!(start["toolName"], "subagent_run");
-    assert_eq!(start["args"]["agent"], "Explore");
+    assert_eq!(start["args"]["agent"], "gentle-ai-explore");
     assert_eq!(start["args"]["prompt"], "Read it");
     let activity = loop {
         let part = json!({"method": "setWidget", "widgetKey": "gentle-agents"});
@@ -2187,7 +2187,7 @@ fn subagents_show_apart_and_can_be_stopped() {
     let task = &activity.tasks[0];
     assert_eq!(activity.summary.running, 1);
     assert_eq!(task.summary.id, "a1");
-    assert_eq!(task.summary.agent, "Explore");
+    assert_eq!(task.summary.agent, "gentle-ai-explore");
     assert_eq!(task.summary.label.as_deref(), Some("Read a"));
     assert_eq!(task.summary.prompt.as_deref(), Some("Read it"));
     assert_eq!(task.summary.status, "running");
@@ -2227,7 +2227,10 @@ fn subagents_show_apart_and_can_be_stopped() {
     let end = pi.all("tool_execution_end")[0];
     assert_eq!(end["result"]["content"], json!([text("One line")]));
     assert_eq!(end["result"]["details"]["gentleAgents"]["taskId"], "a1");
-    assert_eq!(end["result"]["details"]["gentleAgents"]["agent"], "Explore");
+    assert_eq!(
+        end["result"]["details"]["gentleAgents"]["agent"],
+        "gentle-ai-explore"
+    );
     // None of it is the main agent's.
     assert_eq!(pi.messages("assistant").len(), 2);
     assert_eq!(pi.messages("user").len(), 1);

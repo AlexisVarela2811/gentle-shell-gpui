@@ -980,7 +980,10 @@ impl PanelView {
             .map(|s| s.agent.clone())
             .filter(|n| !n.is_empty())
             .or_else(|| card.agent.as_ref()?.name.clone())
-            .unwrap_or_else(|| language::text(cx, "genui.kanban.subagent"));
+            .map_or_else(
+                || language::text(cx, "genui.kanban.subagent"),
+                |name| gentle_core::command_center::shown_agent(&name),
+            );
         let (text, color) = match (status, &card.agent_id) {
             (Some(s), _) => {
                 let mut parts = vec![s.status.clone()];

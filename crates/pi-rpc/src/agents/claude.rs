@@ -20,7 +20,7 @@ use super::grants::{self, Guard};
 use super::guard::{self, Verdict};
 use super::pi::{End, Pi, Usage};
 use super::questions::{Next, Questions};
-use super::subagents::Task;
+use super::subagents::{Task, role};
 use super::tools::{ENGRAM, STOPPED, is_memory};
 use super::{
     ALLOW, ALLOW_EDITS, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model,
@@ -613,7 +613,7 @@ impl Claude {
         let text = |key: &str| record[key].as_str();
         let Some(id) = text("task_id") else { return };
         if text("subtype") == Some("task_started") && text("task_type") == Some("local_agent") {
-            let agent = text("subagent_type").unwrap_or("general-purpose");
+            let agent = role(text("subagent_type"), text("prompt"));
             pi.subagents
                 .add(Task::new(id, agent, text("description"), text("prompt")));
             if let Some(call) = text("tool_use_id") {

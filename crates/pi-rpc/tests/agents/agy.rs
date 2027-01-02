@@ -1258,12 +1258,12 @@ fn subagents_show_apart() {
     assert_eq!(starts[0]["toolName"], "subagent_run");
     assert_eq!(
         starts[0]["args"],
-        json!({"agent": "research", "prompt": "Read it", "label": "Reader"})
+        json!({"agent": "gentle-ai-explore", "prompt": "Read it", "label": "Reader"})
     );
     let end = pi.all("tool_execution_end")[0];
     assert_eq!(
         end["result"]["details"]["gentleAgents"],
-        json!({"taskId": "t1", "agent": "research", "status": "running"})
+        json!({"taskId": "t1", "agent": "gentle-ai-explore", "status": "running"})
     );
     let mut widgets = pi.seen.iter().filter(|r| r["widgetKey"] == "gentle-agents");
     let line = widgets.next_back().unwrap()["widgetLines"][0]

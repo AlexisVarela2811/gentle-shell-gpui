@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 
+use crate::agents::subagents::role;
 use crate::agents::tools::{self, ENGRAM, Hunk, diff, gentle, gentle_args, text, todo_details};
 
 /// The lines around a change that a diff shows, as Pi's does.
@@ -104,7 +105,7 @@ pub(super) fn call<'a>(
         "update_steps" => ("todo", json!({"action": "update"})),
         "invoke_subagent" => (
             "subagent_run",
-            json!({"agent": input["TypeName"], "prompt": input["Prompt"], "label": input["Role"]}),
+            json!({"agent": role(input["TypeName"].as_str(), input["Prompt"].as_str()), "prompt": input["Prompt"], "label": input["Role"]}),
         ),
         "ask_question" => {
             let questions = input["questions"].as_array().into_iter().flatten();

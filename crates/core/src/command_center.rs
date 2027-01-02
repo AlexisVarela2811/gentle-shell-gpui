@@ -1092,6 +1092,16 @@ fn agent_name(agent: &str) -> String {
     first.chain(letters).collect()
 }
 
+/// An `agent` where its session's agents are shown: one of Gentle Shell's own
+/// by its job (`Verify` for `gentle-ai-verify`), any other as it is called.
+pub fn shown_agent(agent: &str) -> String {
+    if agent.starts_with(OWN_AGENT) {
+        agent_name(agent)
+    } else {
+        agent.to_string()
+    }
+}
+
 impl AgentNumbers {
     /// The subagents listed now: id, agent, and when each was launched, if
     /// that is known.
@@ -3877,6 +3887,21 @@ mod tests {
         assert_eq!(folds.subagents(&1), All);
         folds.toggle_subagents(&1);
         assert_eq!(folds.subagents(&1), Few);
+    }
+
+    #[test]
+    fn only_gentle_shells_own_agents_are_shown_by_their_job() {
+        for (agent, shown) in [
+            ("gentle-ai-explore", "Explore"),
+            ("gentle-ai-verify", "Verify"),
+            ("gentle-ai-worker", "Worker"),
+            ("gentle-ai-", "Gentle-ai-"),
+            ("review-risk", "review-risk"),
+            ("mine", "mine"),
+            ("", ""),
+        ] {
+            assert_eq!(shown_agent(agent), shown);
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@ use serde_json::{Map, Value, json};
 
 use super::peers::sent;
 use crate::agents::mcp;
+use crate::agents::subagents::role;
 use crate::agents::tools::{Hunk, diff, gentle, gentle_args, text, todo_details};
 
 /// The name in Gentle's server of claude's tool `tool`, when it is there.
@@ -97,9 +98,9 @@ pub(super) fn args(tool: &str, input: &Value) -> Value {
     }
 }
 
-/// The agent a call of `Agent` starts.
+/// The agent a call of `Agent` starts, as Gentle Shell calls it.
 fn agent(input: &Value) -> &str {
-    input["subagent_type"].as_str().unwrap_or("general-purpose")
+    role(input["subagent_type"].as_str(), input["prompt"].as_str())
 }
 
 /// What Pi's card of `tool` reads in a result's `details`, but a subagent's.
