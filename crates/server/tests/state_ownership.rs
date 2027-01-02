@@ -23,8 +23,7 @@ impl Server {
                 server.child.try_wait().unwrap().is_none(),
                 "server exited during startup"
             );
-            let status = command(&server.dir, "status").output().unwrap();
-            if !String::from_utf8_lossy(&status.stdout).starts_with("not running") {
+            if answers(&server.dir) {
                 break;
             }
             assert!(Instant::now() < until, "server did not start");
@@ -46,6 +45,13 @@ fn command(dir: &std::path::Path, action: &str) -> Command {
     let mut command = Command::new(SERVER);
     command.arg(action).env("GENTLE_SHELL_SERVER_DIR", dir);
     command
+}
+
+/// Whether a server runs in `dir` and says how it is. One that is starting holds
+/// the lock before it can answer, and `status` says that it runs all the same.
+fn answers(dir: &std::path::Path) -> bool {
+    let status = command(dir, "status").output().unwrap();
+    String::from_utf8_lossy(&status.stdout).starts_with("running;")
 }
 
 #[test]
@@ -84,8 +90,7 @@ fn rejected_server_does_not_modify_active_state() {
             "rejected server changed {name}"
         );
     }
-    let status = command(&dir, "status").output().unwrap();
-    assert!(!String::from_utf8_lossy(&status.stdout).starts_with("not running"));
+    assert!(answers(&dir));
     drop(server);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -151,8 +156,7 @@ fn concurrent_server_processes_have_one_owner() {
     let winner = 1 - loser;
     assert!(children[winner].try_wait().unwrap().is_none());
     loop {
-        let status = command(&root, "status").output().unwrap();
-        if !String::from_utf8_lossy(&status.stdout).starts_with("not running") {
+        if answers(&root) {
             break;
         }
         assert!(
