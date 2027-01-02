@@ -19,6 +19,7 @@ mod permission_mode;
 mod process;
 mod record;
 pub mod remote;
+pub mod shell_choice;
 mod stderr_tail;
 pub mod workspace_ipc;
 

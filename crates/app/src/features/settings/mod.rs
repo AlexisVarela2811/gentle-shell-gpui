@@ -46,6 +46,7 @@ mod remote;
 mod runs_on;
 mod services;
 mod shell_config;
+pub(crate) mod shell_install;
 mod shell_status;
 mod sign_ins;
 mod snapshot;

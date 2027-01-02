@@ -57,8 +57,8 @@ type Resolved = (Option<Stamp>, Homes);
 /// What the homes change with while the app runs: the launcher config file
 /// (another one once gentle-ai's managed install is chosen), its stamp, and
 /// the install in its own folder, which can appear or go with no config file
-/// before or after.
-type HomesKey = (PathBuf, Option<Stamp>, Option<PathBuf>);
+/// before or after, and the launcher chosen in Configuration.
+type HomesKey = (PathBuf, Option<Stamp>, Option<PathBuf>, Option<PathBuf>);
 
 /// The homes of the backend agents run on (a WSL distro's, as this computer
 /// reaches them), when the app runs them there: see [`use_backend_homes`].
@@ -123,7 +123,12 @@ pub fn this_computer_homes() -> Homes {
     };
     let config = launcher_config_path();
     let stamp = Stamp::of(&config);
-    let key: HomesKey = (config, stamp, crate::launch::bundled_launcher());
+    let key: HomesKey = (
+        config,
+        stamp,
+        crate::launch::bundled_launcher(),
+        crate::shell_choice::saved(),
+    );
     let (read, homes) = memo(&HOMES, key.clone(), resolve);
     if Stamp::of(&homes.agent.join("settings.json")) == read {
         return homes;
@@ -213,8 +218,9 @@ fn config_home_in(agent: &Path, isolated: bool, bundled: Option<PathBuf>, home: 
 /// The config folder of the self-contained install whose launcher the app
 /// runs ([`crate::launch::bundled_launcher`]): `bundledPiConfigDir`.
 fn bundled_home() -> Option<PathBuf> {
-    let bundled = std::env::var_os("GENTLE_SHELL_BIN")
-        .is_none_or(|bin| bin.is_empty())
+    let named = crate::launch::shell_env().or_else(crate::shell_choice::saved);
+    let bundled = named
+        .is_none()
         .then(crate::launch::bundled_launcher)
         .flatten();
     bundled.as_deref().and_then(bundled_config_home)

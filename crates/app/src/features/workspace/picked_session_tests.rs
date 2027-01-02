@@ -385,6 +385,24 @@ impl Played {
     }
 }
 
+/// Agents on an older Gentle Shell than the terminal's are told in the bell,
+/// with both versions.
+#[gpui::test]
+fn an_older_gentle_shell_than_the_terminals_is_told_in_the_bell(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _) = restored(cx);
+    let versions = ("5.1.0".to_owned(), "5.8.0-main.d2c64e0".to_owned());
+    act(&workspace, &mut cx, |ws, _, cx| {
+        ws.notice_older_shell(&versions, false, cx)
+    });
+    workspace.read_with(&cx, |ws, cx| {
+        let notices = ws.notices.read(cx);
+        assert_eq!(notices.unread(), 1);
+        let message = &notices.iter().next().unwrap().message;
+        assert!(message.contains("5.1.0"), "{message}");
+        assert!(message.contains("5.8.0-main.d2c64e0"), "{message}");
+    });
+}
+
 /// Save the conversation `id` of `cwd` in the agent home of this (isolated)
 /// process, as Pi names it.
 fn save(id: &str, cwd: &std::path::Path) -> std::path::PathBuf {

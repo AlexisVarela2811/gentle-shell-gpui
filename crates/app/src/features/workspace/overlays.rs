@@ -208,6 +208,52 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Say in the bell, once the first agents had time to start, when agents
+    /// run an older Gentle Shell than the terminal's: nothing else would.
+    pub(super) fn warn_older_shell(cx: &mut Context<Self>) {
+        use gentle_core::backend::Backend;
+        if cfg!(test) || crate::features::backend::saved() != Backend::Local {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            executor.timer(std::time::Duration::from_secs(15)).await;
+            let behind = executor
+                .spawn(async {
+                    let installs = pi_rpc::shell_choice::Installs::here()?;
+                    Some((installs.behind()?, installs.forced))
+                })
+                .await;
+            let Some((versions, forced)) = behind else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.notice_older_shell(&versions, forced, cx)
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn notice_older_shell(
+        &mut self,
+        versions: &(String, String),
+        forced: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let message = crate::features::settings::shell_install::behind_text(versions, forced, cx);
+        self.notices.update(cx, |store, cx| {
+            store.push(
+                gentle_core::transcript::NoticeLevel::Warning,
+                message,
+                "Gentle Shell".into(),
+                None,
+                std::time::Instant::now(),
+            );
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     /// "Open keymap file": creates it from the template when missing (never
     /// overwrites), then opens it in the file viewer.
     fn open_keymap_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {

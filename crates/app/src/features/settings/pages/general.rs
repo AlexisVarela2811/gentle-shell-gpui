@@ -23,12 +23,18 @@ pub(super) fn shell(
 ) -> Div {
     v_flex()
         .gap_3()
-        .child(gentle_shell_section(
-            snapshot,
-            view.load.probed(),
-            view.shell_status.status.as_ref(),
-            cx,
-        ))
+        .child({
+            let installs = snapshot.installs.as_ref().filter(|_| view.load.probed());
+            let install = installs
+                .map(|(installs, behind)| view.shell_install(installs, behind.as_ref(), cx));
+            gentle_shell_section(
+                snapshot,
+                view.load.probed(),
+                install,
+                view.shell_status.status.as_ref(),
+                cx,
+            )
+        })
         .child(
             section(
                 IconName::CircleCheck,
@@ -44,6 +50,7 @@ pub(super) fn shell(
 fn gentle_shell_section(
     snapshot: &Snapshot,
     probed: bool,
+    install: Option<Div>,
     status: Option<&ShellStatus>,
     cx: &App,
 ) -> Div {
@@ -85,6 +92,7 @@ fn gentle_shell_section(
         } else {
             probing(language::text(cx, "settings.general.shell.launcher"))
         })
+        .children(install)
         .children(status.map(|status| status_block(status, cx)))
         .child(
             actions()

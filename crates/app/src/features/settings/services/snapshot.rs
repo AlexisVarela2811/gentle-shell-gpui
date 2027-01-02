@@ -51,6 +51,12 @@ pub(in crate::features::settings) fn probe_launcher(
     probed.managed = spec
         .as_ref()
         .is_some_and(pi_rpc::LaunchSpec::managed_by_gentle_ai);
+    if choice == gentle_core::backend::Backend::Local {
+        probed.installs = pi_rpc::shell_choice::Installs::here().map(|installs| {
+            let behind = installs.behind();
+            (installs, behind)
+        });
+    }
     (choice, probed)
 }
 

@@ -242,7 +242,8 @@ fn protected_launcher(launcher: &Path, candidates: &[PathBuf]) -> bool {
 
 /// Resolve `gentle-shell` and build the RPC launch for `cwd`.
 ///
-/// Order: `$GENTLE_SHELL_BIN`, then an install in its own folder
+/// Order: `$GENTLE_SHELL_BIN`, then the one chosen in Configuration
+/// ([`crate::shell_choice`]), then an install in its own folder
 /// ([`bundled_launcher`]), then `gentle-shell` on the PATH, then gentle-ai's
 /// Unix managed install ([`pick_launcher`]). GUI launches
 /// (Finder, a desktop entry) inherit a minimal PATH without the user's Node
@@ -454,13 +455,37 @@ fn launch_spec(
 }
 
 /// `$GENTLE_SHELL_BIN`, when set and not empty.
-fn shell_bin() -> Option<PathBuf> {
+pub(crate) fn shell_env() -> Option<PathBuf> {
     std::env::var_os("GENTLE_SHELL_BIN")
         .filter(|bin| !bin.is_empty())
         .map(PathBuf::from)
 }
 
-/// The `gentle-shell` a launch runs: `bin` (`$GENTLE_SHELL_BIN`), else an
+/// The launcher someone named: `$GENTLE_SHELL_BIN`, else the one chosen in
+/// Configuration.
+fn shell_bin() -> Option<PathBuf> {
+    shell_env().or_else(crate::shell_choice::saved)
+}
+
+/// The `gentle-shell` a terminal runs: the first on the PATH.
+pub(crate) fn launcher_on_path() -> Option<PathBuf> {
+    let home = crate::home::home_dir();
+    find_on_path(|path| which::which_in("gentle-shell", Some(path), &home).ok())
+}
+
+/// The version `launcher` says it is. Blocking: runs it unless it is cached.
+pub(crate) fn launcher_version(launcher: &Path) -> Option<String> {
+    let home = crate::home::home_dir();
+    backend_version(&launch_spec(
+        launcher.to_owned(),
+        &home,
+        search_path(),
+        None,
+        &[],
+    ))
+}
+
+/// The `gentle-shell` a launch runs: `bin` ([`shell_bin`]), else an
 /// install in its own folder ([`Installs::own`]), else the one `on_path`
 /// finds (what the person runs in a terminal), else gentle-ai's Unix managed
 /// install ([`Installs::unix_managed`]). A managed install left behind after
@@ -632,7 +657,7 @@ fn unix_managed_candidates(home: &Path, registered: &[PathBuf]) -> Vec<PathBuf> 
 
 /// Read a regular (non-symlink) UTF-8 file up to `max_bytes`, avoiding
 /// unbounded reads or blocking on special files.
-fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<String> {
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<String> {
     use std::io::Read as _;
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() > max_bytes {

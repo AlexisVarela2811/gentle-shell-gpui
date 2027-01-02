@@ -44,6 +44,8 @@ pub struct Snapshot {
     pub update: Option<crate::features::updates::UpdateOffer>,
     /// gentle-ai manages this install, and updates it itself.
     pub managed: bool,
+    /// As [`Probed::installs`].
+    pub installs: Option<(pi_rpc::shell_choice::Installs, Option<(String, String)>)>,
     /// The release "Skip this version" set aside.
     pub skipped_release: Option<String>,
     /// A newer Engram release than the one the app runs.
@@ -190,6 +192,7 @@ pub fn read_snapshot(agent: &Path, config: &Path, cwd: &Path) -> Snapshot {
         claude_code: None,
         update: None,
         managed: false,
+        installs: None,
         skipped_release: None,
         engram_update: None,
     }
@@ -204,6 +207,9 @@ pub struct Probed {
     pub versions: Vec<String>,
     /// gentle-ai manages this install, and updates it itself.
     pub managed: bool,
+    /// The two Gentle Shells of this computer, when it has two and its agents
+    /// run here, and both versions when the one in use is older.
+    pub installs: Option<(pi_rpc::shell_choice::Installs, Option<(String, String)>)>,
 }
 
 impl Snapshot {
@@ -212,6 +218,7 @@ impl Snapshot {
         self.launcher = probed.launcher;
         self.versions = probed.versions;
         self.managed = probed.managed;
+        self.installs = probed.installs;
     }
 
     /// Keep what `previous`'s slower checks found while this read's own run
@@ -221,6 +228,7 @@ impl Snapshot {
         self.launcher = previous.launcher.clone();
         self.versions = previous.versions.clone();
         self.managed = previous.managed;
+        self.installs = previous.installs.clone();
         self.claude_code = previous.claude_code.clone();
         if npm_updates {
             self.update = previous.update.clone();

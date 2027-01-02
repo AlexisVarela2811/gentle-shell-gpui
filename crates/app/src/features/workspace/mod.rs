@@ -1102,6 +1102,7 @@ impl Workspace {
         if !this.checking_setup {
             this.open_welcome(None, window, cx);
         } else {
+            Self::warn_older_shell(cx);
             let words = crate::features::setup::Words::read(cx);
             cx.spawn_in(window, async move |this, cx| {
                 // Not while the first agent's backend boots: on a cold disk the
