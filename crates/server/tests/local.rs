@@ -842,6 +842,26 @@ fn first_host_unreadable_receipts_return_unknown_on_both_operations() {
     );
 }
 
+/// A server that takes connections and says nothing still runs, its sessions
+/// too: `stop` and `status` never say that it doesn't.
+#[cfg(unix)]
+#[test]
+fn a_server_that_does_not_answer_is_not_said_to_be_stopped() {
+    let state = State::new("mute");
+    std::fs::create_dir_all(&state.0).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(state.0.join("server.sock")).unwrap();
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+
+    let stop = state.command("stop").output().unwrap();
+    assert_eq!(stop.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&stop.stdout), "");
+    let said = String::from_utf8_lossy(&stop.stderr).into_owned();
+    assert!(said.contains("runs but was not stopped"), "{said}");
+
+    let status = state.output("status");
+    assert!(status.starts_with("running, but"), "{status}");
+}
+
 #[test]
 fn a_local_server_starts_answers_and_stops() {
     let state = State::new("local");

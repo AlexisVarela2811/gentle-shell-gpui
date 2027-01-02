@@ -720,6 +720,8 @@ gentle-shell-server install --tailnet       # same, also listening on Tailscale
 gentle-shell-server status                  # lists its sessions, and whether it serves the phone
 ```
 
+A server that runs without answering is never called stopped: `status` says `running, but it could not be asked: <reason>`, and `stop` fails with `the server runs but was not stopped: <reason>`. So do `install` and `uninstall` when they have to stop it.
+
 Windows: `irm https://raw.githubusercontent.com/Gentleman-Programming/gentle-shell-gpui/main/packaging/server/install.ps1 | iex`. Gentle Shell and its sign-ins must be set up on that machine: the server starts agents the way the app does (`$GENTLE_SHELL_BIN`, the self-contained install, else `gentle-shell` on the login PATH).
 
 Then in the app: Configuration → Remote access → Machines → **Add a machine** → `ssh://user@host` or `tailscale://host` → **Add**.

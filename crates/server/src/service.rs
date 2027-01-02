@@ -341,11 +341,31 @@ fn keep_std_handles_here() {
     }
 }
 
-/// Ask the server to stop its sessions and exit, and wait until it has.
+/// Whether a server runs here, answering or not. On Windows a taken port
+/// proves nothing (a program that isn't ours may have it since the server
+/// exited), so there only the server's lock does.
+fn runs(paths: &Paths) -> bool {
+    local::lock_held(paths) || (cfg!(unix) && local::connect(paths).is_ok())
+}
+
+/// Ask the server to stop its sessions and exit, and wait until it has. One
+/// that runs without answering is an error, never "not running": its
+/// sessions are still there.
 pub fn stop(paths: &Paths) -> Result<()> {
-    let Ok(connection) = connect(paths) else {
-        println!("not running");
-        return Ok(());
+    let connection = match connect(paths) {
+        Ok(connection) => connection,
+        Err(error) => {
+            // One already on its way out stops answering before it is gone.
+            let until = Instant::now() + ANSWER_DEADLINE;
+            while runs(paths) {
+                if Instant::now() >= until {
+                    bail!("the server runs but was not stopped: {error:#}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            println!("not running");
+            return Ok(());
+        }
     };
     connection.send(&json!({"type": "stop_server"}))?;
     let until = Instant::now() + STOP_DEADLINE;
@@ -362,6 +382,10 @@ pub fn stop(paths: &Paths) -> Result<()> {
 pub fn status(paths: &Paths) -> Result<()> {
     let connection = match connect(paths) {
         Ok(connection) => connection,
+        Err(error) if runs(paths) => {
+            println!("running, but it could not be asked: {error:#}");
+            return Ok(());
+        }
         Err(error) => {
             println!("not running ({error:#})");
             return Ok(());
