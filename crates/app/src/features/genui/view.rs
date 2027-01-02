@@ -21,6 +21,7 @@ use super::diagram::{DiagramEvent, DiagramView, Drag, READABLE_ZOOM, Selection, 
 use super::look;
 use super::motion::{self, MARCH_SPEED};
 use super::paint::{self, EdgeDraw, EdgeLook, Frame, MiniMap};
+use super::panel::{Fit, YIELDS_MIN, note_field, pending_count, pending_row};
 use super::pointer::ZOOM_STEP;
 use crate::shared::{backdrop, language, ui};
 
@@ -1006,6 +1007,35 @@ impl DiagramView {
         )
     }
 
+    /// The note for the agent: its field, or the text that opens it.
+    fn note_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(note) = &self.note {
+            return note_field(note);
+        }
+        let placeholder = language::text(cx, "genui.diagram.add_note");
+        div()
+            .id("genui-add-note")
+            .debug_selector(|| "genui-add-note".into())
+            .flex_1()
+            .min_w(rems(YIELDS_MIN / 16.))
+            .truncate()
+            .cursor_pointer()
+            .text_color(ui::faint())
+            .hover(|d| d.text_color(ui::muted()))
+            .role(Role::Button)
+            .aria_label(placeholder.clone())
+            .child(placeholder)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.note_input(window, cx);
+                if let Some(note) = &this.note {
+                    note.update(cx, |state, cx| state.focus(window, cx));
+                }
+                cx.notify();
+            }))
+            .test_support()
+            .into_any_element()
+    }
+
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let footer = h_flex()
             .px_3()
@@ -1036,66 +1066,24 @@ impl DiagramView {
                     "genui.diagram.changes.other"
                 },
             );
-            return footer
-                .child(ui::chip(
-                    format!("{} {change_unit}", self.pending),
-                    ui::accent(),
-                ))
-                .child(match (&failed, &self.note) {
-                    (Some(error), _) => h_flex()
-                        .id("genui-send-error")
-                        .debug_selector(|| "genui-send-error".into())
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1p5()
-                        .text_color(ui::danger())
-                        .child(Icon::new(IconName::CircleAlert).xsmall().flex_shrink_0())
-                        .child(div().min_w_0().truncate().child(error.clone()))
-                        .tooltip({
-                            let error = error.clone();
-                            move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(error.clone())
-                                    .build(window, cx)
-                            }
-                        })
-                        .into_any_element(),
-                    (None, Some(note)) => ui::field()
-                        .flex_1()
-                        .min_w_0()
-                        .h(rems(26. / 16.))
-                        .child(Input::new(note).appearance(false).xsmall())
-                        .into_any_element(),
-                    (None, None) => div()
-                        .id("genui-add-note")
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .cursor_pointer()
-                        .text_color(ui::faint())
-                        .hover(|d| d.text_color(ui::muted()))
-                        .role(Role::Button)
-                        .aria_label(language::text(cx, "genui.diagram.add_note"))
-                        .child(language::text(cx, "genui.diagram.add_note"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.note_input(window, cx);
-                            if let Some(note) = &this.note {
-                                note.update(cx, |state, cx| state.focus(window, cx));
-                            }
-                            cx.notify();
-                        }))
-                        .test_support()
-                        .into_any_element(),
-                })
-                .child(
+            let count = format!("{} {change_unit}", self.pending);
+            // As the panels' footer: the note yields first ([`Fit`]).
+            let essentials = move |fit: Fit, cx: &mut Context<Self>| {
+                let send = if retry {
+                    language::text(cx, "genui.diagram.retry")
+                } else {
+                    language::text(cx, "genui.diagram.send")
+                };
+                [
+                    pending_count(count.clone()),
                     ActionButton::new("genui-discard")
                         .debug_selector(|| "genui-discard".into())
                         .secondary()
                         .xsmall()
-                        .label(language::text(cx, "genui.diagram.discard"))
+                        .map(|b| fit.discard(b, language::text(cx, "genui.diagram.discard")))
                         .disabled(sending)
-                        .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
-                )
-                .child(
+                        .on_click(cx.listener(|this, _, _, cx| this.discard(cx)))
+                        .into_any_element(),
                     ActionButton::new("genui-send")
                         .debug_selector(|| "genui-send".into())
                         .primary()
@@ -1105,14 +1093,31 @@ impl DiagramView {
                         } else {
                             IconName::Send
                         }))
-                        .label(if retry {
-                            language::text(cx, "genui.diagram.retry")
-                        } else {
-                            language::text(cx, "genui.diagram.send")
-                        })
+                        .map(|button| fit.send(button, send))
                         .loading(sending)
-                        .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
-                );
+                        .on_click(cx.listener(|this, _, _, cx| this.send(cx)))
+                        .into_any_element(),
+                ]
+            };
+            return footer.child(pending_row(
+                self.note.is_some(),
+                cx.processor(move |this, width, window, cx| {
+                    let yields = [1, usize::from(retry)];
+                    let (fit, essentials) = Fit::of(width, yields, essentials.clone(), window, cx);
+                    let [count, discard, send] = essentials;
+                    let middle = match &failed {
+                        Some(error) => Some(send_error(error.clone())),
+                        None => (fit == Fit::Full).then(|| this.note_area(cx)),
+                    };
+                    h_flex()
+                        .size_full()
+                        .gap_2()
+                        .child(count)
+                        .children(middle)
+                        .child(div().ml_auto().child(discard))
+                        .child(send)
+                }),
+            ));
         }
         match &self.send {
             SendState::Sent => footer
@@ -1128,6 +1133,24 @@ impl DiagramView {
                 })),
         }
     }
+}
+
+/// Why the last send failed, in the note's place.
+fn send_error(error: String) -> AnyElement {
+    let tip = error.clone();
+    h_flex()
+        .id("genui-send-error")
+        .debug_selector(|| "genui-send-error".into())
+        .flex_1()
+        .min_w_0()
+        .gap_1p5()
+        .text_color(ui::danger())
+        .child(Icon::new(IconName::CircleAlert).xsmall().flex_shrink_0())
+        .child(div().min_w_0().truncate().child(error))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+        })
+        .into_any_element()
 }
 
 /// A node's card, read top to bottom: its icon badge and title, what the

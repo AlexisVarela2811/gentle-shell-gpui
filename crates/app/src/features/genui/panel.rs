@@ -44,6 +44,91 @@ pub(super) const CHROME: f32 = 38. + 38.;
 /// scrolls inside, or opens expanded.
 pub(super) const MAX_HEIGHT: f32 = 480.;
 
+/// The least the note, and a send error, are worth showing at (px at 100 %).
+pub(super) const YIELDS_MIN: f32 = 48.;
+
+/// What a footer of pending edits has given up for room, in order. The
+/// count, Discard and Send always stay whole; a button that gave up its
+/// label keeps it as its tooltip and its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fit {
+    Full,
+    NoNote,
+    IconDiscard,
+    Icons,
+}
+
+impl Fit {
+    /// The first that fits `width`, with its `essentials` (count, Discard,
+    /// Send). `yields`: how many parts that can be cut (the note, an error)
+    /// go among them, with the note and without it.
+    pub(super) fn of<V>(
+        width: Pixels,
+        yields: [usize; 2],
+        essentials: impl Fn(Fit, &mut Context<V>) -> [AnyElement; 3],
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> (Fit, [AnyElement; 3]) {
+        let gap = 8.;
+        for fit in [Fit::Full, Fit::NoNote, Fit::IconDiscard] {
+            let mut whole = h_flex()
+                .gap(rems(gap / 16.))
+                .children(essentials(fit, cx))
+                .into_any_element();
+            let any = gpui_kit::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+            let whole = whole.layout_as_root(any, window, cx).width;
+            let cut = yields[usize::from(fit != Fit::Full)] as f32 * (YIELDS_MIN + gap);
+            if whole + window.rem_size() * (cut / 16.) <= width {
+                return (fit, essentials(fit, cx));
+            }
+        }
+        (Fit::Icons, essentials(Fit::Icons, cx))
+    }
+
+    pub(super) fn discard(self, button: ActionButton, label: String) -> ActionButton {
+        match self {
+            Fit::Full | Fit::NoNote => button.label(label),
+            _ => button.icon(Icon::new(IconName::Trash)).tooltip(label),
+        }
+    }
+
+    pub(super) fn send(self, button: ActionButton, label: String) -> ActionButton {
+        match self {
+            Fit::Icons => button.tooltip(label),
+            _ => button.label(label),
+        }
+    }
+}
+
+/// A footer's row of pending edits, drawn by `row` for the width it gets;
+/// as tall as its buttons, or as the note's field.
+pub(super) fn pending_row<E: IntoElement>(
+    noting: bool,
+    row: impl Fn(Pixels, &mut Window, &mut App) -> E + 'static,
+) -> ContainerQuery {
+    container_query(move |size, window, cx| row(size.width, window, cx))
+        .h(rems(if noting { 26. } else { 22. } / 16.))
+}
+
+/// How many edits are pending, on one line.
+pub(super) fn pending_count(count: String) -> AnyElement {
+    ui::chip(count, ui::accent())
+        .debug_selector(|| "genui-pending-count".into())
+        .flex_none()
+        .whitespace_nowrap()
+        .into_any_element()
+}
+
+/// The open note's field.
+pub(super) fn note_field(note: &Entity<InputState>) -> AnyElement {
+    ui::field()
+        .flex_1()
+        .min_w(rems(YIELDS_MIN / 16.))
+        .h(rems(26. / 16.))
+        .child(Input::new(note).appearance(false).xsmall())
+        .into_any_element()
+}
+
 /// The words a table's header counts are drawn with.
 const ROWS: Words = Words {
     one: "genui.table.counts.rows.one",
@@ -1045,7 +1130,8 @@ impl PanelView {
     }
 
     /// The pending edits: a count, the note, the send error, Discard and
-    /// the primary action (`send_label`, Retry after a failure).
+    /// the primary action (`send_label`, Retry after a failure). Short of
+    /// room the note yields first, then the actions' labels ([`Fit`]).
     pub(super) fn pending_footer(
         &self,
         footer: Div,
@@ -1054,83 +1140,104 @@ impl PanelView {
         cx: &mut Context<Self>,
     ) -> Div {
         let sending = matches!(self.send, SendState::Sending { .. });
-        let retry = matches!(self.send, SendState::Failed(_));
-        let note_placeholder = language::text(cx, "genui.panel.add_note");
-        let discard = language::text(cx, "genui.panel.discard");
+        let failed = match &self.send {
+            SendState::Failed(error) => Some(error.clone()),
+            _ => None,
+        };
+        let retry = failed.is_some();
         let label = if retry {
             language::text(cx, "genui.panel.retry")
         } else {
             send_label
         };
-        footer
-            .child(ui::chip(count, ui::accent()))
-            .child(match &self.note {
-                Some(note) => ui::field()
-                    .flex_1()
-                    .min_w_0()
-                    .h(rems(26. / 16.))
-                    .child(Input::new(note).appearance(false).xsmall())
-                    .into_any_element(),
-                None => div()
-                    .id("genui-panel-note")
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .cursor_pointer()
-                    .text_color(ui::faint())
-                    .hover(|d| d.text_color(ui::muted()))
-                    .role(Role::Button)
-                    .aria_label(note_placeholder.clone())
-                    .child(note_placeholder)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.note_input(window, cx);
-                        if let Some(note) = &this.note {
-                            note.update(cx, |state, cx| state.focus(window, cx));
-                        }
-                        cx.notify();
-                    }))
-                    .test_support()
-                    .into_any_element(),
-            })
-            .when_some(
-                match &self.send {
-                    SendState::Failed(error) => Some(error.clone()),
-                    _ => None,
-                },
-                |d, error| {
-                    d.child(
-                        div()
-                            .debug_selector(|| "genui-panel-send-error".into())
-                            .max_w(rems(220. / 16.))
-                            .truncate()
-                            .text_color(ui::danger())
-                            .child(error),
-                    )
-                },
-            )
-            .child(
+        let essentials = move |fit: Fit, cx: &mut Context<Self>| {
+            let send = ActionButton::new("genui-panel-send")
+                .primary()
+                .xsmall()
+                .icon(Icon::new(if retry {
+                    IconName::RefreshCw
+                } else {
+                    IconName::Send
+                }))
+                .map(|button| fit.send(button, label.clone()))
+                .loading(sending)
+                .on_click(cx.listener(|this, _, _, cx| this.send(cx)));
+            [
+                pending_count(count.clone()),
                 ActionButton::new("genui-panel-discard")
+                    .debug_selector(|| "genui-panel-discard".into())
                     .secondary()
                     .xsmall()
-                    .label(discard)
+                    .map(|button| fit.discard(button, language::text(cx, "genui.panel.discard")))
                     .disabled(sending)
-                    .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
-            )
-            .child(
-                div().debug_selector(|| "genui-panel-send".into()).child(
-                    ActionButton::new("genui-panel-send")
-                        .primary()
-                        .xsmall()
-                        .icon(Icon::new(if retry {
-                            IconName::RefreshCw
-                        } else {
-                            IconName::Send
-                        }))
-                        .label(label)
-                        .loading(sending)
-                        .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
-                ),
-            )
+                    .on_click(cx.listener(|this, _, _, cx| this.discard(cx)))
+                    .into_any_element(),
+                div()
+                    .debug_selector(|| "genui-panel-send".into())
+                    .flex_none()
+                    .child(send)
+                    .into_any_element(),
+            ]
+        };
+        footer.child(pending_row(
+            self.note.is_some(),
+            cx.processor(move |this, width, window, cx| {
+                let yields = [1 + usize::from(retry), usize::from(retry)];
+                let (fit, essentials) = Fit::of(width, yields, essentials.clone(), window, cx);
+                let [count, discard, send] = essentials;
+                let error = failed.clone().map(|error| {
+                    let tip = error.clone();
+                    div()
+                        .id("genui-panel-send-error")
+                        .debug_selector(|| "genui-panel-send-error".into())
+                        .map(|d| match fit {
+                            Fit::Full => d.max_w(rems(220. / 16.)),
+                            _ => d.flex_1().min_w_0(),
+                        })
+                        .truncate()
+                        .text_color(ui::danger())
+                        .child(error)
+                        .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
+                });
+                h_flex()
+                    .size_full()
+                    .gap_2()
+                    .child(count)
+                    .when(fit == Fit::Full, |d| d.child(this.note_area(cx)))
+                    .children(error)
+                    .child(div().ml_auto().child(discard))
+                    .child(send)
+            }),
+        ))
+    }
+
+    /// The note for the agent: its field, or the text that opens it.
+    fn note_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(note) = &self.note {
+            return note_field(note);
+        }
+        let placeholder = language::text(cx, "genui.panel.add_note");
+        div()
+            .id("genui-panel-note")
+            .debug_selector(|| "genui-panel-note".into())
+            .flex_1()
+            .min_w(rems(YIELDS_MIN / 16.))
+            .truncate()
+            .cursor_pointer()
+            .text_color(ui::faint())
+            .hover(|d| d.text_color(ui::muted()))
+            .role(Role::Button)
+            .aria_label(placeholder.clone())
+            .child(placeholder)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.note_input(window, cx);
+                if let Some(note) = &this.note {
+                    note.update(cx, |state, cx| state.focus(window, cx));
+                }
+                cx.notify();
+            }))
+            .test_support()
+            .into_any_element()
     }
 
     /// The footer's hint while nothing is pending.

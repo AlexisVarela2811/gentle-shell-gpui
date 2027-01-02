@@ -637,7 +637,7 @@ Every button is `shared::button::ActionButton` (`ActionButton::new(id)`), not th
 | Destructive: `danger()` in confirmations (Discard, Delete). | `features/profiles/view/confirm.rs`, `features/session/agents.rs`. |
 | Inline confirm: `secondary()`; cancel: `ghost()` with "Cancel". | Rename profile, custom model. |
 | Pill only for the composer's send/stop. | `features/session/view/composer.rs` |
-| In a narrow panel the footer fits at 100 %: short labels, icon-only secondaries with a tooltip. Labelled buttons still get `.min_w_0().flex_shrink(1.)` so their labels end in an ellipsis instead of spilling past the edge, and a status line is the `flex_1().min_w_0()` spacer itself, so it truncates first. | Commit box in Changes (`features/files/changes.rs`). |
+| In a narrow panel the footer fits at 100 %: short labels, icon-only secondaries with a tooltip. Labelled buttons still get `.min_w_0().flex_shrink(1.)` so their labels end in an ellipsis instead of spilling past the edge, and a status line is the `flex_1().min_w_0()` spacer itself, so it truncates first. A footer that is as often wide as narrow asks its own width (`container_query`) and gives up, in order, its secondary text, the secondary action's label and the primary's, each kept as the button's tooltip and name. | Commit box in Changes (`features/files/changes.rs`); a surface's pending edits (`Fit` in `features/genui/panel.rs`). |
 
 Typical screen footer: `h_flex().px_4().py_3().gap_2().border_t_1().border_color(ui::border())`, with hints (`ui::hint_row` of `ui::hint`s) or a status line on the left.
 

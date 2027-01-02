@@ -9,6 +9,7 @@ use super::diagram::DiagramEvent;
 
 mod canvas;
 mod diagram;
+mod footer;
 mod links;
 mod mode;
 mod panels;
