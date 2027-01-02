@@ -597,7 +597,13 @@ impl Children {
                 .with_context(|| format!("Couldn't write {}", dir.join(&name).display()))?;
         }
         let [prompt, asks] = child.files().map(|(name, _)| dir.join(name));
-        let spec = self.spec(&child.role, &prompt, &asks, &pi.mode)?;
+        let mut spec = self.spec(&child.role, &prompt, &asks, &pi.mode)?;
+        // CLI shims run without the desktop tool extensions, but still need
+        // the same identity across all actions of this child.
+        spec.env.push((
+            "GENTLE_CURSOR_AGENT".into(),
+            format!("child-{}", child.id).into(),
+        ));
         let (process, said) = PiProcess::spawn(&spec)?;
         let (id, input) = (child.id.clone(), self.input.clone());
         std::thread::spawn(move || {

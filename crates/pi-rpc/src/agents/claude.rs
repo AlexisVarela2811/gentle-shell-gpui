@@ -560,7 +560,21 @@ impl Claude {
                 );
             }
             Some("task_started" | "task_progress" | "task_notification") => {
+                if record["subtype"] == "task_notification"
+                    && let Some(id) = record["task_id"].as_str()
+                    && let Some(status) = record["status"].as_str()
+                    && pi.jobs.went(id, status)
+                {
+                    pi.publish_jobs();
+                }
                 self.subagent(record, pi);
+            }
+            // All that runs in the background now.
+            Some("background_tasks_changed") => {
+                let tasks = record["tasks"].as_array();
+                if tasks.is_some_and(|tasks| pi.jobs.at_work(tasks)) {
+                    pi.publish_jobs();
+                }
             }
             _ => {}
         }
@@ -908,7 +922,14 @@ impl Agent for Claude {
         self.ask(link, request, Asked::StopTask { id, reply });
     }
 
+    fn has_jobs(&self) -> bool {
+        true
+    }
+
     fn left(&mut self, pi: &mut Pi) {
+        if pi.jobs.clear() {
+            pi.publish_jobs();
+        }
         if let Some(reply) = self.compact.take() {
             pi.reply(reply, Err("Another conversation was opened".into()));
         }

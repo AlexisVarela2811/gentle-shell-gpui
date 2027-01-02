@@ -37,10 +37,11 @@ const INPUT = {
 };
 
 /** Runs one operation; its `{ok}` or `{error}` answer. */
-async function run(op: Json, signal?: AbortSignal): Promise<Json> {
+async function run(op: Json, agent: string, signal?: AbortSignal): Promise<Json> {
 	const app = await hostPath(APP, signal);
 	const { promise, resolve, reject } = Promise.withResolvers<Json>();
-	execFile(app, ["--screen", "--json", JSON.stringify(op)], { signal, maxBuffer: 8 << 20 }, (error, stdout, stderr) => {
+	const env = op.op === "launch" ? process.env : cursorEnv(app, agent);
+	execFile(app, ["--screen", "--json", JSON.stringify(op)], { env, signal, maxBuffer: 8 << 20 }, (error, stdout, stderr) => {
 		const text = stdout.trim();
 		if (text) {
 			try {
@@ -102,8 +103,9 @@ export default function gentleScreen(pi: ExtensionAPI) {
 		}),
 		// Clicks and keys of one message must not overlap.
 		executionMode: "sequential",
-		async execute(_id, p, signal) {
-			const answer = await run({ ...p }, signal);
+		async execute(_id, p, signal, _onUpdate, ctx) {
+			const agent = ctx?.sessionManager?.getSessionId?.() || String(process.pid);
+			const answer = await run({ ...p }, agent, signal);
 			if (answer.error) throw new Error(JSON.stringify(answer.error));
 			const ok = (answer.ok ?? {}) as Json;
 			// As plain lines: quoted inside JSON, they'd cost the model more to read.

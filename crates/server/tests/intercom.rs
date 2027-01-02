@@ -155,6 +155,9 @@ impl Machine {
             .env("GENTLE_SHELL_SERVER_DIR", self.dir.join("state"))
             .env("GENTLE_SHELL_BIN", self.dir.join("gentle-shell"))
             .env("GENTLE_SHELL_TAILSCALE", self.dir.join("tailscale"))
+            // The profiles it reads are never the user's: one that runs on
+            // Claude would start the real one.
+            .env("GENTLE_PI_CONFIG_HOME", self.dir.join("gentle-ai"))
             .env("GS_HOME", self.dir.join("home"))
             .env("GS_NAME", self.dir.file_name().unwrap());
         for key in relay::LAUNCH_ENV {

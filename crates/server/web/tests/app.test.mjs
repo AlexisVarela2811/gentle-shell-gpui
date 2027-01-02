@@ -10394,6 +10394,24 @@ for (const [what, subagents, tasks] of [
   });
 }
 
+for (const [who, more, buttons] of [['Gentle Shell', ['get_job_output', 'cancel_job'], ['Output', 'Stop']], ['Claude, which only lists them', [], []]]) {
+  test(`the background processes of ${who} offer only what the session does`, async (t) => {
+    const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+    t.mock.method(globalThis, 'fetch', async (path, options) => {
+      const { method } = JSON.parse(options.body);
+      if (method === 'capabilities') return answer({ ok: true, data: { methods: ['list_jobs', ...more], events: [] } });
+      return answer({ ok: true, success: true, data: { jobs: [{ id: 'b1', label: 'Run the suite', status: 'running', startedAt: Date.now(), endedAt: null, exitCode: null }] } });
+    });
+    env.stream.fire('snapshot', { messages: [], state: {}, questions: [] });
+    await settled();
+    await all(env.root).find((n) => n.getAttribute?.('aria-label') === 'Background processes: 1').click();
+    await settled();
+    const [row] = byTag(sheetBodyOf(env), 'LI');
+    assert.match(textOf(row), /Run the suite/);
+    assert.deepEqual(byTag(row, 'BUTTON').map(textOf), buttons);
+  });
+}
+
 test('a subagent that waits for a permission is at work, and can be cancelled', async (t) => {
   const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
   const asked = [];

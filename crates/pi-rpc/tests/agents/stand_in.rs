@@ -417,6 +417,8 @@ impl Translator {
             // Claude's own files are never the real ones: they are in the
             // `.claude` of `home`, or else in a folder that has none.
             .env_remove("CLAUDE_CONFIG_DIR")
+            // A run from inside a Gentle Shell session on Claude inherits it.
+            .env_remove("CLAUDE_CODE_ENABLE_TODO_TOOLS")
             .envs(
                 (folder.home.is_none())
                     .then(|| ("CLAUDE_CONFIG_DIR", folder.dir.join("claude-config"))),

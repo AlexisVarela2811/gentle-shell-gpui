@@ -307,6 +307,8 @@ These tools don't ask for permission: they only show you something, ask you or w
 
 Take your time with a review or a question: after two and a half minutes the agent is told to go on waiting. Your answer also reaches it when its turn ended meanwhile, and it goes on with it by itself. If you answered and stopped the turn before the agent went on, it usually hears it with your next message. A review stays open when you stop the turn: what you decide after that starts a new one. In the app, a surface says **Sent** once your answer was taken. If it wasn't, it says why and you can retry. The phone shows an answer as sent also when the agent had changed that surface meanwhile. The surfaces, designs and questions come from the Gentle Shell on your computer. On a busy computer, an Antigravity tab may have them only from your second message after it opens. If they can't start, the tab says why, the rest works, and your next messages try again, up to three times. A phone you open while the agent already waits for a review shows it once those two and a half minutes pass; one that was open shows it at once.
 
+**Independent sessions.** With a Gentle Shell that supports native peers, you can ask Claude or Antigravity to find another active session in the same local agent home and workspace, read its published metadata or send it a message. For example, ask Claude to have the other tab review a change. The other tab stays independent: an idle agent starts a turn, and a busy one gets the message after its turn. The Command center shows the exchange. Acceptance isn't a reply, and a message from another agent isn't your approval.
+
 `!` commands run in their tabs too, and what they said goes to the agent with your next message (`!!` keeps it from the agent). A new session of theirs starts in Gentle Shell's default permission mode; one you already had keeps its own. What only Gentle Shell has isn't shown while a tab runs on one of them: review mode, fork, clone, export, `/gentle:*` (except `/gentle:design`) and automatic titles. **Use in this session** works in every tab. Their models aren't listed where agents run in WSL or a container: these agents run on the computer itself.
 
 <details>
@@ -417,6 +419,8 @@ Under the slider, **Thinking in the chat** shows or hides the model's thinking i
 ---
 
 ### Dictation — Talk instead of typing
+
+In native Claude Code and Antigravity chats, you can dictate when another open session on this computer offers voice and is free. The microphone uses that session, but your words go only to the draft where you started. Esc cancels the recording and keeps what you typed.
 
 The composer's microphone button, or Ctrl+Shift+Space, writes what you say in your draft; nothing is sent on its own, and the speech is recognized on your computer. **Configuration → Devices → Dictation** chooses the microphone (the system's default otherwise), tests it with a live level that saves nothing, and keeps up to 100 names and terms to write exactly as you list them. If the microphone you chose is not connected, dictation says so instead of recording from another one. The page needs a Gentle Shell that offers these settings.
 

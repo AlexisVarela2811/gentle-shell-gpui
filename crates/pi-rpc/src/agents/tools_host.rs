@@ -1,8 +1,8 @@
 //! gentle_ui, Gentle Design and the questions in a tab of claude or agy: the
 //! extensions Gentle Shell itself runs, in a Node process of the session's
-//! (`tools-host/main.mjs`, where its protocol is). It starts when the agent
-//! first asks which tools there are, and a session without it goes on with
-//! ours alone.
+//! (`tools-host/main.mjs`, where its protocol is). With peer messaging it
+//! listens even before the agent asks for tools. A session without the host
+//! goes on with ours alone.
 //!
 //! A call can wait for the user far longer than a client waits for a call: then
 //! it is answered with an id, and `wait_agent` gives its result, as it does for
@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use super::children::Waits;
 use super::host::{self, Input};
 use super::kept::Kept;
+use super::log::Log;
 use super::mcp::{Call, Server};
 use super::pi::Pi;
 use super::tools::text;
@@ -49,6 +50,7 @@ const EXTENSIONS: [&str; 3] = [
     "ask-user-choice.ts",
     "ask-user-question.ts",
 ];
+const PEERS: &str = "lib/native-orchestrator-peers.ts";
 /// How often one that fell is started again in a session.
 const AGAIN: u8 = 3;
 const UNSURE: &str = "The tool's program ended before it answered: the agent may not know.";
@@ -62,6 +64,9 @@ const DESCRIPTION: usize = 2000;
 const MORE: &str = "The rest of how to use it comes with your first call's result.";
 
 pub(super) enum Event {
+    Peers {
+        start: u32,
+    },
     Open {
         start: u32,
         child: Child,
@@ -207,9 +212,24 @@ impl ToolsHost {
 
     // ── The process ──────────────────────────────────────────────────────
 
-    /// Starts it, when it isn't, with the surfaces of the conversation in
-    /// `session`.
-    fn begin(&mut self, session: &Path) {
+    /// Older installations stay lazy. Look off the RPC thread, as on a tools/list.
+    pub fn listen(&self) {
+        if !matches!(self.state, State::Off) {
+            return;
+        }
+        let (start, input, cwd) = (self.start, self.input.clone(), self.cwd.clone());
+        std::thread::spawn(move || {
+            if let Ok(spec) = crate::resolve_backend(&cwd)
+                && let Some(package) = crate::gentle_pi_root(&spec)
+                && package.join(PEERS).is_file()
+            {
+                let _ = input.send(Input::Tools(Event::Peers { start }));
+            }
+        });
+    }
+
+    /// Starts it, when it isn't, with the surfaces of the conversation in `log`.
+    fn begin(&mut self, log: &Log) {
         if !matches!(self.state, State::Off) {
             return;
         }
@@ -224,8 +244,9 @@ impl ToolsHost {
         let (start, input, cwd) = (self.start, self.input.clone(), self.cwd.clone());
         let mode = self.mode;
         // Pi would write in an empty one.
-        let has_any = std::fs::metadata(session).is_ok_and(|file| file.len() > 0);
-        let session = has_any.then(|| session.to_path_buf());
+        let has_any = std::fs::metadata(&log.path).is_ok_and(|file| file.len() > 0);
+        let session = has_any.then(|| log.path.clone());
+        let session_id = log.id.clone();
         let kept = Kept::new(&self.dir);
         let dir = match &kept {
             Ok(kept) => Ok(kept.dir().to_path_buf()),
@@ -235,7 +256,7 @@ impl ToolsHost {
         // Finding Gentle Shell can take a moment.
         std::thread::spawn(move || {
             let run = || -> Result<String> {
-                let mut child = spawn(&cwd, &dir?, session.as_deref(), mode)?;
+                let mut child = spawn(&cwd, &dir?, session.as_deref(), &session_id, mode)?;
                 let pipe = || anyhow!("Node has no pipes");
                 let stdin = child.stdin.take().ok_or_else(pipe)?;
                 let stdout = child.stdout.take().ok_or_else(pipe)?;
@@ -330,7 +351,7 @@ impl ToolsHost {
             return;
         }
         if self.again() {
-            return self.begin(&pi.log.path);
+            return self.begin(&pi.log);
         }
         self.early.clear();
         self.refuse(UNHEARD, pi);
@@ -363,6 +384,7 @@ impl ToolsHost {
 
     pub fn received(&mut self, event: Event, pi: &mut Pi, server: &mut Server) -> Option<Prompt> {
         match event {
+            Event::Peers { start } if start == self.start => self.begin(&pi.log),
             Event::Open {
                 start,
                 child,
@@ -481,8 +503,8 @@ impl ToolsHost {
 
     /// Takes `call`, which asks for the tools, until there is an answer for it
     /// in [`Self::listed`].
-    pub fn list(&mut self, call: Call, session: &Path) {
-        self.begin(session);
+    pub fn list(&mut self, call: Call, log: &Log) {
+        self.begin(log);
         self.asked.push(call);
     }
 
@@ -750,7 +772,7 @@ impl ToolsHost {
             return pi.reply(reply, handled());
         }
         self.again();
-        self.begin(&pi.log.path);
+        self.begin(&pi.log);
         if matches!(self.state, State::Failed) {
             let error = format!("/{name} isn't available in this session");
             return pi.reply(reply, Err(error));
@@ -768,7 +790,7 @@ impl ToolsHost {
             self.stop("The turn ended.", pi, server);
         } else if self.again() {
             // It hears of the turn as it starts.
-            return self.begin(&pi.log.path);
+            return self.begin(&pi.log);
         }
         self.send(json!({"op": "idle", "value": idle}));
     }
@@ -845,6 +867,7 @@ fn spawn(
     cwd: &Path,
     dir: &Path,
     session: Option<&Path>,
+    session_id: &str,
     mode: Option<mode::Mode>,
 ) -> Result<Child> {
     let spec = crate::resolve_backend(cwd)?;
@@ -867,6 +890,15 @@ fn spawn(
     command.arg("--gentle-pi").arg(&package);
     if let Some(session) = session {
         command.arg("--session").arg(session);
+    }
+    let peers = package.join(PEERS);
+    if peers.is_file() {
+        command.arg("--session-id").arg(session_id).arg(peers);
+        // Node skips the launcher, which sets both keys to the selected home.
+        // A managed install's environment below still takes precedence.
+        let agent = crate::this_computer_homes().agent;
+        command.env("GENTLE_PI_AGENT_HOME", &agent);
+        command.env("PI_CODING_AGENT_DIR", &agent);
     }
     command.arg(dir.join(UI)).args(theirs);
     command.envs(spec.env).current_dir(cwd);

@@ -110,8 +110,9 @@ function folder(t) {
   return dir;
 }
 
-/** What the stand-in engine was told. */
-const seenIn = (work) => (existsSync(join(work, 'seen')) ? readFileSync(join(work, 'seen'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []);
+/** What the stand-in engine was told. Only whole lines: the file is there, but
+ * empty, just before its first one. */
+const seenIn = (work) => (existsSync(join(work, 'seen')) ? readFileSync(join(work, 'seen'), 'utf8').split('\n').slice(0, -1).map((line) => JSON.parse(line)) : []);
 
 async function until(is, what) {
   // A busy computer takes long to start a Gentle Shell.

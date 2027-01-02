@@ -2,9 +2,10 @@
 // It stands in for the part of Pi's API that gentle_ui, Gentle Design and the
 // questions use; anything else they ask for fails with its name.
 //
-// node main.mjs --gentle-pi DIR [--session FILE] EXTENSION.ts...
+// node main.mjs --gentle-pi DIR [--session FILE] [--session-id ID] EXTENSION.ts...
 //   DIR   the gentle-pi package: the extensions' packages come from it
 //   FILE  the session's Pi JSONL, read once to bring back its surfaces
+//   ID    the native conversation's identity, even before FILE exists
 //   The working directory is the project's.
 //
 // JSONL on stdio; diagnostics go to stderr.
@@ -30,10 +31,10 @@ import { parseArgs } from 'node:util';
 
 const { values: options, positionals: paths } = parseArgs({
   allowPositionals: true,
-  options: { 'gentle-pi': { type: 'string' }, session: { type: 'string' } },
+  options: { 'gentle-pi': { type: 'string' }, session: { type: 'string' }, 'session-id': { type: 'string' } },
 });
 if (!options['gentle-pi'] || paths.length === 0) {
-  console.error('usage: node main.mjs --gentle-pi DIR [--session FILE] EXTENSION.ts...');
+  console.error('usage: node main.mjs --gentle-pi DIR [--session FILE] [--session-id ID] EXTENSION.ts...');
   process.exit(2);
 }
 
@@ -58,6 +59,8 @@ const { SessionManager } = await import('@earendil-works/pi-coding-agent');
 
 const cwd = process.cwd();
 const sessionManager = options.session ? SessionManager.open(options.session) : SessionManager.inMemory(cwd);
+// In memory Pi generates an unrelated ID. The translator owns the log and its ID.
+if (options['session-id']) sessionManager.getSessionId = () => options['session-id'];
 const tools = new Map();
 const commands = new Map();
 const handlers = new Map(['session_start', 'session_tree', 'session_shutdown', 'before_agent_start'].map((event) => [event, []]));
@@ -133,7 +136,9 @@ function sendMessage({ customType, content, display, details }, { triggerTurn, d
   record({ type: 'message_end', message: { role: 'custom', customType, content, display, details, timestamp: Date.now() } });
   // As Pi: a busy agent gets it now unless triggerTurn is false; an idle one only when it is true.
   const now = idle ? triggerTurn : triggerTurn !== false;
-  send({ op: 'prompt', text: content, deliverAs: now ? (idle ? undefined : deliverAs ?? 'steer') : 'nextTurn', customType });
+  // Preserve explicit follow-ups: the agent may be busy by the time the translator reads this.
+  const delivery = deliverAs === 'followUp' ? deliverAs : idle ? undefined : deliverAs ?? 'steer';
+  send({ op: 'prompt', text: content, deliverAs: now ? delivery : 'nextTurn', customType });
 }
 
 function sendUserMessage(content, { deliverAs } = {}) {

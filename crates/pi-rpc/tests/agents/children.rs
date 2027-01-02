@@ -1614,6 +1614,12 @@ fn any_other_provider_runs_in_gentle_shell() {
     assert!(asks);
     assert!(env.contains("GENTLE_SHELL_CHILD_MODE=normal\n"));
     assert!(env.contains("GENTLE_PI_AGENTS_CHILD=1\n"));
+    let cursor = env
+        .lines()
+        .find_map(|line| line.strip_prefix("GENTLE_CURSOR_AGENT=child-agent-"))
+        .expect("a child invoking the desktop commands needs its own cursor");
+    assert_eq!(cursor.len(), 8);
+    assert!(cursor.bytes().all(|c| c.is_ascii_hexdigit()));
     assert!(env.contains("GENTLE_PI_PATH_CONSENT_PARENT_ASKS=1\n"));
     assert!(env.contains("GENTLE_SHELL_INTERACTIVE_HOST=0\n"));
     assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));

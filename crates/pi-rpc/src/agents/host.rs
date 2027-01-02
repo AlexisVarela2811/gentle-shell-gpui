@@ -85,6 +85,8 @@ struct Host {
     input: Sender<Input>,
     /// Commands that wait for the agent's first answers.
     early: Vec<Value>,
+    /// A tools/list during initialization can start the peer listener already.
+    early_prompts: Vec<Prompt>,
     /// The question whether to trust the folder, while it waits.
     asking: Option<Asking>,
     /// None in an agent that `run_agent` started.
@@ -172,6 +174,7 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
         sessions,
         input,
         early: Vec::new(),
+        early_prompts: Vec::new(),
         asking: None,
         gentle,
         later: Vec::new(),
@@ -385,7 +388,7 @@ impl Gentle {
             tools,
         } = self;
         match request {
-            Request::Tools(call) => return tools.list(call, &pi.log.path),
+            Request::Tools(call) => return tools.list(call, &pi.log),
             Request::Call { call, tool, args } if tools.takes(&tool, &args) => {
                 return tools.call(call, &tool, args, pi, server);
             }
@@ -594,7 +597,13 @@ impl Host {
     }
 
     /// Does what an extension wants said to the agent.
-    fn prompted(&mut self, Prompt { message, when }: Prompt) {
+    fn prompted(&mut self, prompt: Prompt) {
+        // Next-turn context must be available when the first waiting command starts.
+        if !self.pi.ready && prompt.when != When::NextTurn {
+            self.early_prompts.push(prompt);
+            return;
+        }
+        let Prompt { message, when } = prompt;
         match when {
             When::NextTurn => self.later.push(message),
             _ if !self.pi.busy() => self.go_on(message),
@@ -743,6 +752,7 @@ impl Host {
     }
 
     fn agent_says(&mut self, record: &Value) -> Result<()> {
+        let was_ready = self.pi.ready;
         let next = self.agent.received(record, &mut self.pi, &mut self.link)?;
         if let Some(message) = next {
             self.go_on(message);
@@ -752,9 +762,16 @@ impl Host {
         {
             self.pi.reply(reply, error);
         }
-        if self.pi.ready {
+        if self.pi.ready && !was_ready {
+            if let Some(gentle) = &self.gentle {
+                gentle.tools.listen();
+            }
+            // A peer follow-up must not make the agent busy before a waiting user prompt.
             for command in std::mem::take(&mut self.early) {
                 self.command(command)?;
+            }
+            for prompt in std::mem::take(&mut self.early_prompts) {
+                self.prompted(prompt);
             }
         }
         Ok(())
@@ -1241,6 +1258,7 @@ impl Host {
             gentle.tools.leave(pi, server);
         }
         self.agent.left(&mut self.pi);
+        self.early_prompts.clear();
         self.later.clear();
         self.end_shells();
         self.pi.cut(true);

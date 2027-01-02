@@ -12,7 +12,7 @@ use gpui_kit::*;
 
 use super::{CommandCenter, CommandCenterEvent, Note, Recipient, Talk};
 use crate::features::session::command_center::SessionQuestion;
-use crate::features::session::voice::{Dictated, VoiceOffer};
+use crate::features::session::voice::{Borrower, Dictated, VoiceOffer};
 use crate::features::session::{SessionEvent, SessionView, ToggleVoice};
 use crate::shared::dictation::Provisional;
 use crate::shared::language;
@@ -54,7 +54,10 @@ impl CommandCenter {
     /// The session whose voice is lent here, while it is at something.
     fn lent(&self, cx: &App) -> Option<Entity<SessionView>> {
         let agent = self.voice.as_ref()?.lender.upgrade()?;
-        agent.read(cx).voice_in_use().then_some(agent)
+        agent
+            .read(cx)
+            .voice_in_use(Borrower::Center)
+            .then_some(agent)
     }
 
     /// The session whose voice the button uses, or why there is none.
@@ -107,7 +110,7 @@ impl CommandCenter {
         // Pressed again before it answers, it would be asked to stop twice.
         let ends = matches!(voice.stage, Stage::Ending | Stage::Dropped);
         if before == VoicePhase::Idle || !ends {
-            agent.update(cx, |agent, cx| agent.lend_voice(cx));
+            agent.update(cx, |agent, cx| agent.lend_voice(Borrower::Center, cx));
         } else if before == VoicePhase::Recording && voice.stage == Stage::Dropped {
             // It goes on when it couldn't be dropped: that is asked again.
             agent.update(cx, |agent, cx| agent.cancel_voice(cx));
@@ -137,7 +140,9 @@ impl CommandCenter {
         cx: &mut Context<Self>,
     ) -> Dictation {
         let told = cx.subscribe_in(agent, window, |this, _, event, window, cx| {
-            if let SessionEvent::Dictated(told) = event {
+            if let SessionEvent::Dictated(told) = event
+                && told.to == Borrower::Center
+            {
                 this.dictated(told, window, cx);
             }
         });
@@ -183,8 +188,7 @@ impl CommandCenter {
         let Some(agent) = self.lent(cx) else {
             return false;
         };
-        let phase = agent.read(cx).voice_phase();
-        if !matches!(phase, VoicePhase::Starting | VoicePhase::Recording) {
+        if !agent.read(cx).can_cancel_voice() {
             return false;
         }
         if let Some(voice) = &mut self.voice {

@@ -53,7 +53,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use gentle_core::activity::is_active_status;
-use pi_rpc::desktop_rpc::{DesktopAgent, DesktopRecord, decode_widget};
+use pi_rpc::desktop_rpc::{DesktopAgent, DesktopJob, DesktopRecord, decode_widget};
 use pi_rpc::extensions::{RUN_AGENTS_WIDGET, RunAgents};
 use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::relay::{self as wire, Activity, Agent, DeviceMessage, Launch, SessionInfo};
@@ -246,6 +246,12 @@ const NOT_OWNER_LOGIN: &str = "only this machine's owner may sign in to its prov
 
 /// How long an agent has to say which conversation file it writes.
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The same, for a bot session's agent when the server starts: the other
+/// saved sessions start with it, and often Engram too. Nobody is told of a
+/// failure, and nothing tries again until the next start. Clients wait
+/// meanwhile, so it has an end.
+const RESTORE_FILE_DEADLINE: Duration = Duration::from_secs(20);
 
 const DEFAULT_IDLE_TIMEOUT: u64 = 30 * 60;
 const IDLE_SWEEP_STEP: Duration = Duration::from_secs(1);
@@ -1359,6 +1365,28 @@ fn note_agents_ended(
         }
     }
     ended
+}
+
+/// Keep in `background` the jobs at work of an agent that isn't Gentle Shell,
+/// when `request` says them all (a desktop `jobs_update`). If it changed,
+/// whether one that was there [`was_cut`]. Gentle Shell says its own in its
+/// tools' results ([`note_background`]).
+fn note_jobs(
+    background: &mut std::collections::BTreeSet<String>,
+    request: &UiRequest,
+) -> Option<bool> {
+    let Ok(Some(DesktopRecord::Event(record))) = decode_widget(request) else {
+        return None;
+    };
+    let jobs = record.jobs_update().ok()?.jobs;
+    let before = background.clone();
+    background.retain(|key| !key.starts_with("job:"));
+    let at_work = jobs.iter().filter(|job| job.ended_at.is_none());
+    background.extend(at_work.map(|job| format!("job:{}", job.id)));
+    let cut = |job: &DesktopJob| {
+        was_cut(&json!(job.status)) && before.contains(&format!("job:{}", job.id))
+    };
+    (*background != before).then(|| jobs.iter().any(cut))
 }
 
 /// Keep in `background` the agents of `run_agent` at work, when `request` says
@@ -4338,7 +4366,7 @@ impl Server {
             Some(bot_id) => {
                 retry_failed_login_path();
                 bot_backend(&cwd).and_then(|spec| {
-                    self.spawn_bot(&spec, &bot_id, resume.as_deref())
+                    self.spawn_bot(&spec, &bot_id, resume.as_deref(), FILE_DEADLINE)
                         .map(|(process, incoming, file)| (process, incoming, Some(file)))
                 })
             }
@@ -4992,7 +5020,7 @@ impl Server {
             assignments::save_run(history, assignment_id, run)
         };
         let launch = || {
-            let (process, incoming, file) = self.spawn_bot(&spec, bot_id, None)?;
+            let (process, incoming, file) = self.spawn_bot(&spec, bot_id, None, FILE_DEADLINE)?;
             let start = Start {
                 id: session_id,
                 title: bot.spec.name,
@@ -5102,12 +5130,14 @@ impl Server {
 
     /// Start the agent from `spec`, the account's ordinary launch, in the
     /// permission mode any session of the account starts in, and check its
-    /// conversation file before exposing it or sending any assignment text.
+    /// conversation file, which it has `deadline` to say, before exposing it
+    /// or sending any assignment text.
     fn spawn_bot(
         &self,
         spec: &LaunchSpec,
         bot_id: &str,
         resume: Option<&str>,
+        deadline: Duration,
     ) -> Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>, String), String> {
         let legacy = resume.and_then(|_| self.legacy_bot_sessions(bot_id));
         let mut spec = spec.clone();
@@ -5124,7 +5154,7 @@ impl Server {
         let file_error =
             "the bot session did not report a conversation in this account's sessions folder";
         let state = process
-            .request_blocking(json!({"type":"get_state"}), FILE_DEADLINE)
+            .request_blocking(json!({"type":"get_state"}), deadline)
             .map_err(|_| file_error)?;
         let file = state.data["sessionFile"]
             .as_str()
@@ -5242,13 +5272,17 @@ impl Server {
     }
 
     /// Start a session's agent as `start` says, then list and save it and
-    /// follow its agent.
+    /// follow its agent. A bot's only comes here when the server starts.
     fn start(self: &Arc<Self>, mut start: Start) -> Result<(), String> {
         let (process, incoming) = if let Some(bot_id) = &start.bot_id {
             retry_failed_login_path();
             let spec = bot_backend(&start.cwd)?;
-            let (process, incoming, file) =
-                self.spawn_bot(&spec, bot_id, start.resume.as_deref())?;
+            let (process, incoming, file) = self.spawn_bot(
+                &spec,
+                bot_id,
+                start.resume.as_deref(),
+                RESTORE_FILE_DEADLINE,
+            )?;
             start.resume = Some(file);
             (process, incoming)
         } else {
@@ -5503,7 +5537,7 @@ impl Server {
         engines::stop_and_wait(old);
         let spawned = match bot {
             Some((spec, bot_id)) => self
-                .spawn_bot(&spec, &bot_id, resume.as_deref())
+                .spawn_bot(&spec, &bot_id, resume.as_deref(), FILE_DEADLINE)
                 .map(|(process, incoming, _)| (process, incoming)),
             None => self.spawn_agent(&cwd, launch.as_ref(), agent, resume.as_deref(), None),
         };
@@ -5621,12 +5655,15 @@ impl Server {
                             let unfinished = session.unfinished();
                             let run = note_run_agents(&mut session.background, &request);
                             let ended = note_agents_ended(&mut session.background, &request);
-                            let cut = run == Some(true) || ended == Some(true);
+                            let jobs = (session.agent.is_some())
+                                .then(|| note_jobs(&mut session.background, &request))
+                                .flatten();
+                            let cut = [run, ended, jobs].contains(&Some(true));
                             session.interrupted |= ending && cut;
                             if session.unfinished() != unfinished {
                                 state.persist(&self.saved_path());
                             }
-                            if ended.is_some() || told || run.is_some() {
+                            if ended.is_some() || told || run.is_some() || jobs.is_some() {
                                 state.touched(id);
                             }
                             if allows {
@@ -6978,6 +7015,34 @@ mod tests {
         // So does one waiting for an answer.
         assert!(!note_background(&mut background, &agent("waiting")));
         assert!(!background.is_empty());
+    }
+
+    /// Claude lists its background commands whole: the session works until the
+    /// last one is gone, and only one that was stopped was cut.
+    #[test]
+    fn a_session_works_while_a_background_command_of_its_agent_runs() {
+        let said = |event: &str, jobs: Value| {
+            let line = json!({"schema": pi_rpc::desktop_rpc::SCHEMA, "kind": "event", "seq": 1,
+                "event": event, "data": {"jobs": jobs}});
+            let widget = json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
+                "widgetKey": "gentle-desktop-rpc", "widgetLines": [line.to_string()]});
+            serde_json::from_value::<UiRequest>(widget).unwrap()
+        };
+        let job = |id: &str, status: &str, ended: Option<u64>| {
+            json!({"id": id, "label": "", "status": status, "startedAt": 1, "endedAt": ended,
+                "exitCode": null})
+        };
+        let mut background = std::collections::BTreeSet::from(["agent:t1".to_string()]);
+        let mut note = |jobs: Value| note_jobs(&mut background, &said("jobs_update", jobs));
+        let (a, b) = (job("a", "running", None), job("b", "running", None));
+        assert_eq!(note(json!([a, b])), Some(false));
+        assert_eq!(note(json!([a, b])), None, "no change");
+        assert_eq!(note(json!([job("a", "exited", Some(2)), b])), Some(false));
+        assert_eq!(note(json!([job("b", "stopped", Some(2))])), Some(true));
+        assert_eq!(note(json!([])), None);
+        assert_eq!(background.len(), 1, "its subagent is told apart");
+        let other = said("agents_update", json!([a]));
+        assert_eq!(note_jobs(&mut background, &other), None);
     }
 
     #[test]
