@@ -10,7 +10,9 @@ use std::time::Instant;
 use gentle_core::profiles::{clamp_level, thinking_levels};
 use serde_json::{Value, json};
 
+use super::desktop::JOBS_UPDATE;
 use super::grants::Grants;
+use super::jobs::Jobs;
 use super::log::Log;
 use super::mcp::{Card, Given};
 use super::profile::Profile;
@@ -113,6 +115,7 @@ pub(super) struct Pi {
     pub running: bool,
     pub compacting: bool,
     pub subagents: Subagents,
+    pub jobs: Jobs,
     /// The output is gone: nobody reads any more.
     pub broken: bool,
     /// Nobody reads records: the output is for something else.
@@ -180,6 +183,7 @@ impl Pi {
             running: false,
             compacting: false,
             subagents: Subagents::default(),
+            jobs: Jobs::default(),
             broken: false,
             silent: false,
             then_effort: None,
@@ -553,6 +557,11 @@ impl Pi {
         self.widget("gentle-agents", &activity);
         let list = self.subagents.list();
         self.desktop_event("agents_update", list);
+    }
+
+    pub fn publish_jobs(&mut self) {
+        let list = self.jobs.list();
+        self.desktop_event(JOBS_UPDATE, list);
     }
 
     // ── A run ────────────────────────────────────────────────────────────

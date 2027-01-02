@@ -53,7 +53,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use gentle_core::activity::is_active_status;
-use pi_rpc::desktop_rpc::{DesktopAgent, DesktopRecord, decode_widget};
+use pi_rpc::desktop_rpc::{DesktopAgent, DesktopJob, DesktopRecord, decode_widget};
 use pi_rpc::extensions::{RUN_AGENTS_WIDGET, RunAgents};
 use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::relay::{self as wire, Activity, Agent, DeviceMessage, Launch, SessionInfo};
@@ -1365,6 +1365,28 @@ fn note_agents_ended(
         }
     }
     ended
+}
+
+/// Keep in `background` the jobs at work of an agent that isn't Gentle Shell,
+/// when `request` says them all (a desktop `jobs_update`). If it changed,
+/// whether one that was there [`was_cut`]. Gentle Shell says its own in its
+/// tools' results ([`note_background`]).
+fn note_jobs(
+    background: &mut std::collections::BTreeSet<String>,
+    request: &UiRequest,
+) -> Option<bool> {
+    let Ok(Some(DesktopRecord::Event(record))) = decode_widget(request) else {
+        return None;
+    };
+    let jobs = record.jobs_update().ok()?.jobs;
+    let before = background.clone();
+    background.retain(|key| !key.starts_with("job:"));
+    let at_work = jobs.iter().filter(|job| job.ended_at.is_none());
+    background.extend(at_work.map(|job| format!("job:{}", job.id)));
+    let cut = |job: &DesktopJob| {
+        was_cut(&json!(job.status)) && before.contains(&format!("job:{}", job.id))
+    };
+    (*background != before).then(|| jobs.iter().any(cut))
 }
 
 /// Keep in `background` the agents of `run_agent` at work, when `request` says
@@ -5633,12 +5655,15 @@ impl Server {
                             let unfinished = session.unfinished();
                             let run = note_run_agents(&mut session.background, &request);
                             let ended = note_agents_ended(&mut session.background, &request);
-                            let cut = run == Some(true) || ended == Some(true);
+                            let jobs = (session.agent.is_some())
+                                .then(|| note_jobs(&mut session.background, &request))
+                                .flatten();
+                            let cut = [run, ended, jobs].contains(&Some(true));
                             session.interrupted |= ending && cut;
                             if session.unfinished() != unfinished {
                                 state.persist(&self.saved_path());
                             }
-                            if ended.is_some() || told || run.is_some() {
+                            if ended.is_some() || told || run.is_some() || jobs.is_some() {
                                 state.touched(id);
                             }
                             if allows {
@@ -6990,6 +7015,34 @@ mod tests {
         // So does one waiting for an answer.
         assert!(!note_background(&mut background, &agent("waiting")));
         assert!(!background.is_empty());
+    }
+
+    /// Claude lists its background commands whole: the session works until the
+    /// last one is gone, and only one that was stopped was cut.
+    #[test]
+    fn a_session_works_while_a_background_command_of_its_agent_runs() {
+        let said = |event: &str, jobs: Value| {
+            let line = json!({"schema": pi_rpc::desktop_rpc::SCHEMA, "kind": "event", "seq": 1,
+                "event": event, "data": {"jobs": jobs}});
+            let widget = json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
+                "widgetKey": "gentle-desktop-rpc", "widgetLines": [line.to_string()]});
+            serde_json::from_value::<UiRequest>(widget).unwrap()
+        };
+        let job = |id: &str, status: &str, ended: Option<u64>| {
+            json!({"id": id, "label": "", "status": status, "startedAt": 1, "endedAt": ended,
+                "exitCode": null})
+        };
+        let mut background = std::collections::BTreeSet::from(["agent:t1".to_string()]);
+        let mut note = |jobs: Value| note_jobs(&mut background, &said("jobs_update", jobs));
+        let (a, b) = (job("a", "running", None), job("b", "running", None));
+        assert_eq!(note(json!([a, b])), Some(false));
+        assert_eq!(note(json!([a, b])), None, "no change");
+        assert_eq!(note(json!([job("a", "exited", Some(2)), b])), Some(false));
+        assert_eq!(note(json!([job("b", "stopped", Some(2))])), Some(true));
+        assert_eq!(note(json!([])), None);
+        assert_eq!(background.len(), 1, "its subagent is told apart");
+        let other = said("agents_update", json!([a]));
+        assert_eq!(note_jobs(&mut background, &other), None);
     }
 
     #[test]

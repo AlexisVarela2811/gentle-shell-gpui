@@ -22,6 +22,7 @@ mod engine;
 pub mod grants;
 mod handover;
 mod host;
+mod jobs;
 mod kept;
 mod link;
 mod log;
@@ -469,6 +470,11 @@ trait Agent {
     fn set_mode(&mut self, mode: &str, persist: bool, reply: Reply, pi: &mut Pi, link: &mut Link);
 
     fn stop_subagent(&mut self, id: &str, reply: Reply, pi: &mut Pi, link: &mut Link);
+
+    /// Whether it says what it leaves running in the background (`pi.jobs`).
+    fn has_jobs(&self) -> bool {
+        false
+    }
 
     /// The user answered the dialog `pi.ask` gave the id `dialog`.
     fn answered(&mut self, dialog: &str, answer: Answer, pi: &mut Pi, link: &mut Link);
