@@ -86,7 +86,7 @@ pub(super) fn run(
 ) -> Result<()> {
     let (components, timeout, purpose): (&[&str], _, _) = match engram {
         Some(_) => (
-            &["persona", "engram", "skills"],
+            &["persona", "engram", "skills", "permissions"],
             if setup { SETUP_TIMEOUT } else { TIMEOUT },
             "generate the harness",
         ),
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(
             stand_in.recorded("args"),
             "install\n--agent\nclaude-code\n--agent\nantigravity\n--component\npersona\n\
-             --component\nengram\n--component\nskills\n"
+             --component\nengram\n--component\nskills\n--component\npermissions\n"
         );
         let value = |name: &str| {
             let variables = stand_in.recorded("variables");

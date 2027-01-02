@@ -418,6 +418,14 @@ fn after_flags(text: &str) -> Vec<(usize, &str)> {
     found
 }
 
+/// Whether `path` is the whole path of the home, or all there is in it.
+fn is_home(path: &str) -> bool {
+    let home = normalized(&crate::home::home_dir().to_string_lossy());
+    let path = normalized(path);
+    let path = path.trim_end_matches(['/', '*']);
+    !path.is_empty() && path == home.trim_end_matches('/')
+}
+
 /// Whether `rest`, what follows `rm`, removes by force the whole disk, the
 /// home or the working folder, among whatever else.
 fn removes_everything(rest: &str) -> bool {
@@ -440,6 +448,7 @@ fn removes_everything(rest: &str) -> bool {
             let home = homes.find_map(|home| target.strip_prefix(home));
             everything |= target.strip_prefix('/').is_some_and(all)
                 || home.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                || is_home(target)
                 || [".", ".."].contains(&target);
         }
         // The quote that closes here opened before `rm`, which ends with it.
@@ -1043,7 +1052,7 @@ fn catastrophic(words: &[String], depth: u8) -> Verdict {
                     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
                 });
                 let root = arg.starts_with('/') && arg.trim_start_matches(['/', '*']).is_empty();
-                home || root || [".", "./", "..", "../"].contains(arg)
+                home || root || is_home(arg) || [".", "./", "..", "../"].contains(arg)
             };
             args.contains(&"--no-preserve-root") || recursive && args.iter().any(everything)
         }
@@ -1227,6 +1236,23 @@ mod tests {
         ] {
             assert_eq!(shell(line, 0), Verdict::Allow, "{line}");
         }
+    }
+
+    #[test]
+    fn the_home_counts_by_its_whole_path() {
+        let home = crate::home::home_dir();
+        // As a shell takes it on Windows too.
+        let home = home.to_string_lossy().replace('\\', "/");
+        for end in ["", "/", "/*"] {
+            for line in [
+                format!("rm -rf {home}{end}"),
+                format!("sudo rm -fr \"{home}\"{end}"),
+            ] {
+                assert!(matches!(shell(&line, 0), Verdict::Deny(_)), "{line}");
+            }
+        }
+        let inside = format!("rm -rf {home}/work/app/target");
+        assert_eq!(shell(&inside, 0), Verdict::Allow);
     }
 
     #[test]
