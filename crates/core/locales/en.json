@@ -913,6 +913,7 @@
   "settings.updates.checking": "Checking Gentle Shell for updates…",
   "settings.updates.check": "Check for updates",
   "settings.updates.needs_tab": "Full update status needs an agent tab on “{environment}”.",
+  "settings.updates.open_shell_tab": "Open a Gentle Shell tab for the full update status.",
   "settings.updates.backend.section": "Gentle Shell and Engram",
   "settings.updates.backend.versions": "Versions",
   "settings.updates.backend.checking": "checking…",

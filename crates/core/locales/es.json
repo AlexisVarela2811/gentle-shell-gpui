@@ -913,6 +913,7 @@
   "settings.updates.checking": "Buscando actualizaciones de Gentle Shell…",
   "settings.updates.check": "Buscar actualizaciones",
   "settings.updates.needs_tab": "El estado completo de actualización necesita una pestaña de agente en «{environment}».",
+  "settings.updates.open_shell_tab": "Abre una pestaña de Gentle Shell para ver el estado completo de actualización.",
   "settings.updates.backend.section": "Gentle Shell y Engram",
   "settings.updates.backend.versions": "Versiones",
   "settings.updates.backend.checking": "comprobando…",

@@ -39,6 +39,11 @@ pub(super) fn backend_updates_section(
         ));
     }
     let status = view.shell_updates.status.as_ref();
+    let native_tab = view
+        .session
+        .as_ref()
+        .is_some_and(|session| session.read(cx).agent().is_some());
+    let status_note = shell_tab_note(status.is_some(), native_tab);
     let main = view.shell_update.main_commit(
         status.and_then(|status| main_update_target(&status.gentle_shell, snapshot.managed)),
     );
@@ -64,6 +69,15 @@ pub(super) fn backend_updates_section(
     // another environment has none that speak for this one.
     .when_some(view.status_elsewhere(cx), |card, note| {
         card.child(div().pt_2().text_xs().text_color(ui::muted()).child(note))
+    })
+    .when_some(status_note, |card, key| {
+        card.child(
+            div()
+                .pt_2()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(language::text(cx, key)),
+        )
     })
     .children(
         status
@@ -105,4 +119,27 @@ pub(super) fn backend_updates_section(
         ))
     })
     .child(view.render_engram_update(snapshot.engram_update.clone(), cx))
+}
+
+/// The note that sends a native Claude or Antigravity tab to a Gentle Shell
+/// tab: it doesn't advertise `get_update_status`, so no status arrives and
+/// the card would show only Versions with no reason.
+fn shell_tab_note(status_read: bool, native_tab: bool) -> Option<&'static str> {
+    (!status_read && native_tab).then_some("settings.updates.open_shell_tab")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_tab_note;
+
+    #[test]
+    fn updates_note_for_native_tab_asks_for_a_gentle_shell_tab() {
+        assert_eq!(
+            shell_tab_note(false, true),
+            Some("settings.updates.open_shell_tab")
+        );
+        assert_eq!(shell_tab_note(false, false), None);
+        assert_eq!(shell_tab_note(true, true), None);
+        assert_eq!(shell_tab_note(true, false), None);
+    }
 }
