@@ -26,7 +26,7 @@ impl SessionView {
     }
 
     fn render_dock_list(&self, now: u64, cx: &mut Context<Self>) -> AnyElement {
-        let helpers = self.helpers();
+        let helpers = self.newest_helpers();
         if helpers.is_empty() {
             return empty_state(
                 IconName::Bot,
