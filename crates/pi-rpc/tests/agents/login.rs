@@ -17,6 +17,18 @@ const CODE: &str = "s3cretc0de#st4te-of-it";
 
 // ── The stand-in ─────────────────────────────────────────────────────────
 
+/// Writes `text` to stdout in one go: `print!` tells its last line apart, and a
+/// code could be given between a page and the question for it.
+fn write_at_once(text: &str) {
+    let stdout = std::io::stdout();
+    #[cfg(unix)]
+    let stdout = std::os::fd::AsFd::as_fd(&stdout).try_clone_to_owned();
+    #[cfg(windows)]
+    let stdout = std::os::windows::io::AsHandle::as_handle(&stdout).try_clone_to_owned();
+    let mut stdout = std::fs::File::from(stdout.unwrap());
+    stdout.write_all(text.as_bytes()).unwrap();
+}
+
 /// Plays `login.json`: `{"print": text}` and `{"complain": text}` as they are,
 /// with no newline; `{"read": file}` keeps the line it is given in `file`;
 /// `"leave a helper"`; `{"file": name}` waits for it; `{"pause": ms}`;
@@ -28,8 +40,7 @@ pub fn play(dir: &Path) -> ! {
     let steps: Vec<Value> = serde_json::from_slice(&steps).unwrap();
     for step in steps {
         if let Some(text) = step["print"].as_str() {
-            print!("{text}");
-            std::io::stdout().flush().unwrap();
+            write_at_once(text);
         } else if let Some(text) = step["complain"].as_str() {
             eprint!("{text}");
         } else if let Some(file) = step["read"].as_str() {
