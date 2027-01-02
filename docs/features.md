@@ -667,7 +667,7 @@ A mode keeps its name when you change models, but **Normal** doesn't ask for the
 | **Anthropic · subscription**, **Gemini · subscription** | Editing files and most commands. Claude runs a few that only read, such as `cat`, without asking, and Antigravity writes without asking in a project inside the system's temporary folder. |
 | Any Gentle Shell model | Guarded commands (`git push`, `git rebase`, forced branch deletion, `npm publish` and others that can lose data) and edits outside the project or the system's temporary folder. Other commands, and edits in the project, run without asking. |
 
-In **YOLO**, Claude and Antigravity edit files without asking and still ask before most commands. **Super YOLO** is disabled in the picker of an Antigravity tab, as Antigravity doesn't have it. From your phone, a session's bar shows its mode and lets you choose another for that session.
+In **YOLO**, Claude and Antigravity edit files without asking and still ask before most commands. In **Super YOLO**, a Claude tab never asks for a tool's permission, not even for what Claude guards in every mode, such as a recursive `rm` on a path with a variable; its own questions to you still show. **Super YOLO** is disabled in the picker of an Antigravity tab, as Antigravity doesn't have it. From your phone, a session's bar shows its mode and lets you choose another for that session.
 
 <details>
 <summary><kbd>More</kbd> <strong>Live modes and older Shells</strong></summary>

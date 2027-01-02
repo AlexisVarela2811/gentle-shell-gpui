@@ -22,7 +22,7 @@ use super::subagents::Task;
 use super::tools::{ENGRAM, STOPPED, is_memory};
 use super::{
     ALLOW, ALLOW_EDITS, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model,
-    NotSignedIn, Options, Reply, Spec, permission_title, roles, uuid,
+    NotSignedIn, Options, Reply, SUPER_YOLO, Spec, permission_title, roles, uuid,
 };
 
 pub(super) const SPEC: Spec = Spec {
@@ -274,8 +274,12 @@ impl Claude {
             return;
         }
         // Also where it runs without asking: a rule of the project's, what
-        // claude guards or a policy can make it ask.
-        if self.options.is_super_yolo_role() {
+        // claude guards or a policy can make it ask. The user chose that
+        // nothing does, until they ask for another mode.
+        let is_leaving =
+            |asked: &Asked| matches!(asked, Asked::Mode { mode, .. } if mode != SUPER_YOLO);
+        let is_open = pi.mode == SUPER_YOLO && !self.asked.values().any(is_leaving);
+        if self.options.is_super_yolo_role() || is_open {
             allow(link, id, &input, &[]);
             return;
         }
@@ -1115,7 +1119,7 @@ fn claude_mode(mode: &str) -> &'static str {
         // Edits go by themselves and the rest still asks: the nearest it has
         // to ordinary work running freely.
         "yolo" => "acceptEdits",
-        "super-yolo" => "bypassPermissions",
+        SUPER_YOLO => "bypassPermissions",
         _ => "default",
     }
 }
@@ -1126,7 +1130,7 @@ fn pi_mode(mode: &str) -> &'static str {
     match mode {
         "auto" => "auto",
         "acceptEdits" => "yolo",
-        "bypassPermissions" => "super-yolo",
+        "bypassPermissions" => SUPER_YOLO,
         _ => "normal",
     }
 }

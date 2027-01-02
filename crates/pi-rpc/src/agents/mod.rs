@@ -216,7 +216,7 @@ impl Options {
     /// started with: where the agent can't be left without asking, we answer
     /// for the user.
     fn is_super_yolo_role(&self) -> bool {
-        self.role_prompt.is_some() && self.mode.as_deref() == Some("super-yolo")
+        self.role_prompt.is_some() && self.mode.as_deref() == Some(SUPER_YOLO)
     }
 
     /// Sets one of the options that aren't a path.
@@ -525,6 +525,9 @@ enum Reply {
         set: Option<String>,
     },
 }
+
+/// The permission mode where nothing asks.
+const SUPER_YOLO: &str = "super-yolo";
 
 /// What the user can answer to a tool that asks for permission.
 const ALLOW: &str = "Allow once";
