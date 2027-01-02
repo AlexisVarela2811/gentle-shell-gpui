@@ -1,6 +1,6 @@
 # Integrations
 
-How Gentle Shell GPUI connects to Gentle Shell (the `gentle-shell --mode rpc` backend of each agent tab) and to external services: which process it launches, which protocol it speaks, which files it reads or writes, and who owns them. At the end, how to add a new integration without breaking the boundaries in [`architecture.md`](architecture.md).
+How Gentle Shell GPUI connects to Gentle Shell (the `gentle-shell --mode rpc` backend of an agent tab, unless it runs [your own Claude Code or Antigravity](features.md#claude-and-gemini-by-subscription--two-providers-more)) and to external services: which process it launches, which protocol it speaks, which files it reads or writes, and who owns them. At the end, how to add a new integration without breaking the boundaries in [`architecture.md`](architecture.md).
 
 ## Map
 

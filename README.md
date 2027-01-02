@@ -115,7 +115,7 @@ Donations through <a href="https://github.com/sponsors/Gentleman-Programming"><s
 
 ### One Gentle Shell per tab — The app hosts, Shell does the work
 
-The app does not reimplement [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell). Each agent tab starts `gentle-shell --mode rpc` and talks to it over Pi's [RPC protocol](https://pi.dev/docs/latest/rpc), so el Gentleman, ODD, Gentle Agents, permissions, Engram memory, review, skills and every extension run unchanged. The screens Gentle Shell draws in the terminal are rebuilt natively from the same files and events.
+The app does not reimplement [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell). Each agent tab runs Gentle Shell (`gentle-shell --mode rpc`), or [your own Claude Code or Antigravity](docs/features.md#claude-and-gemini-by-subscription--two-providers-more) with your own sign-in. The app talks to Gentle Shell over Pi's [RPC protocol](https://pi.dev/docs/latest/rpc), so el Gentleman, ODD, Gentle Agents, permissions, Engram memory, review, skills and every extension run unchanged. The screens Gentle Shell draws in the terminal are rebuilt natively from the same files and events.
 
 - **Native, not a webview**: built in Rust with [GPUI](https://gpui.rs) and [GPUI Kit](https://github.com/longbridge/gpui-kit), for macOS, Windows and Linux.
 - **Tern's layout**: translucent glass chrome, tabs in the title bar, a centered composer and tool calls as cards.
@@ -199,7 +199,7 @@ Streaming Markdown, collapsible thinking, and tool cards (`Edit path +12 −3`, 
 
 - **A composer that steers**: Enter sends, or steers the agent while it runs; Esc twice or `⌘.` stops it; `!cmd` runs a shell command; `@` finds files; `/` lists commands and skills.
 - **Attachments**: files and images by 📎, paste or drag and drop; long pastes fold into a chip.
-- **What the session tracks**: helpers, jobs, the context ring, cost and the files this session changed sit in chips above the composer; the task list floats as a Dynamic-Island-style pill (or six other looks). Turn on **Task notices** to get a notification when a task finishes. Blocked tasks stay on the list without a notification.
+- **What the session tracks**: helpers, jobs, the context ring, cost and the files this session changed sit in chips above the composer; the task list floats as a Dynamic-Island-style pill (or seven other looks). Turn on **Task notices** to get a notification when a task finishes. Blocked tasks stay on the list without a notification.
 - **Effort with a show**: each thinking level plays its own surge over the window, up to Gentle Shell's rose bursting out at max.
 
 **[Docs →](docs/features.md#the-conversation)**
@@ -243,7 +243,7 @@ Everything Gentle Shell lets you decide in the terminal, on native screens.
 - **Agents (`⌘⇧A`)**: every helper live, with its model, tokens, cost and thread, and a Stop button; background jobs in their own tab.
 - **Profiles**: a searchable library; model, effort and Fast per job, per agent or for all of them at once, saved through Gentle Shell itself.
 - **Permissions**: Normal, Auto, YOLO or Super YOLO, applied to the live session; review mode (receipt-driven development) one click away.
-- **Providers (🔑)**: sign in with a subscription or an API key from the app, as `/login` does.
+- **Providers (🔑)**: sign in with a subscription or an API key from the app, as `/login` does; your own Claude Code and Antigravity sign-ins [work too](docs/features.md#claude-and-gemini-by-subscription--two-providers-more).
 - **Usage & stats**: subscription windows and local token and cost stats.
 - **Where agents run**: keep the app native and run agents, terminals and git on WSL2, a Linux VM or a container.
 
@@ -355,7 +355,7 @@ Your existing Gentle Shell setup (home, models, profiles, sign-ins, permission m
 
 | Your computer | Download | Then |
 | --- | --- | --- |
-| **macOS** | `gentle-shell-gpui-<version>-macos-aarch64.dmg` (Apple silicon) or `…-macos-x86_64.dmg` (Intel) | Open it and drag **Gentle Shell** onto **Applications**. The app is not notarized, so the first launch is blocked: right-click the app → **Open** → **Open**. |
+| **macOS** | `gentle-shell-gpui-<version>-macos-aarch64.dmg` (Apple silicon) or `…-macos-x86_64.dmg` (Intel) | Open it and drag **Gentle Shell** onto **Applications**. The app is not notarized, so the first launch is blocked: right-click the app → **Open** → **Open**, or on newer macOS System Settings → Privacy & Security → **Open Anyway**. |
 | **Windows** | `gentle-shell-gpui-<version>-windows-x86_64-setup.exe` | Run it; it installs for your user only, without admin rights. If SmartScreen warns: **More info** → **Run anyway**. |
 | **Linux** | `gentle-shell-gpui-<version>-linux-x86_64.tar.gz` | Extract it and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. It needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian or Ubuntu). |
 
@@ -365,7 +365,7 @@ To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. 
 
 ### First run — Setup checks what's missing
 
-On first launch a setup screen checks what the app needs: Node.js, Gentle Shell (`gentle-pi`) and its one-time setup, a signed-in provider, Git, and optionally Engram. What can be installed without your password is installed in place with a live log; what needs `sudo` opens in a terminal tab with the command typed. Nothing touches your system Node or shell profile.
+On first launch a setup screen checks what the app needs: Node.js, Go (Windows only), Gentle Shell (`gentle-pi`) and its one-time setup, a signed-in provider, Git, and optionally Engram. What can be installed without your password is installed in place with a live log; what needs `sudo` opens in a terminal tab with the command typed. Nothing touches your system Node or shell profile.
 
 ---
 
