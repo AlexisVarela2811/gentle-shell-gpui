@@ -642,6 +642,98 @@ mod tests {
         })
     }
 
+    /// Activity draws the tabs apart from the saved list. Move up and
+    /// dragging follow what is drawn and switch to Manual, which keeps every
+    /// workspace as it was drawn and stops activity from reordering.
+    #[::gpui::test]
+    fn moving_a_tab_follows_the_drawn_order_and_switches_to_manual(cx: &mut TestAppContext) {
+        use super::super::super::tab_order;
+        use gentle_core::workspaces::TabOrder;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, cx| {
+            ws.touch_tab(12, cx);
+            ws.touch_tab(22, cx);
+        });
+        draw(cx);
+        assert_eq!(order(&ws, 0, cx), vec![12, 11]);
+        assert_eq!(order(&ws, 1, cx), vec![22, 21]);
+        ws.read_with(cx, |ws, cx| {
+            // Tab 12 (saved second) is drawn first: no Move up for it.
+            assert_eq!(ws.drawn_tab_neighbour(0, 1, -1, cx), None);
+            assert_eq!(ws.drawn_tab_neighbour(0, 1, 1, cx), Some(0));
+            assert_eq!(ws.drawn_tab_neighbour(0, 0, -1, cx), Some(1));
+        });
+        // Tab 11 dropped on tab 12, drawn first.
+        ws.update(cx, |ws, cx| ws.move_tab(11, 1, cx));
+        draw(cx);
+        assert_eq!(order(&ws, 0, cx), vec![11, 12]);
+        assert_eq!(order(&ws, 1, cx), vec![22, 21], "others stay as drawn");
+        assert_eq!(shown(&ws, cx), 11);
+        cx.update(|_, cx| assert_eq!(tab_order::choice(cx), TabOrder::Manual));
+        ws.update(cx, |ws, cx| ws.touch_tab(12, cx));
+        draw(cx);
+        assert_eq!(
+            order(&ws, 0, cx),
+            vec![11, 12],
+            "activity no longer moves it"
+        );
+    }
+
+    /// While a search hides a tab, Move up / Move down step over it: Move
+    /// down on the first of the rows left swaps it with the next one shown.
+    #[::gpui::test]
+    fn moving_a_tab_skips_the_tabs_a_search_hides(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::TabOrder;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        let titled = |id: usize, title: &str| {
+            let mut tab = saved(id);
+            if let TabState::Unbuilt(saved) = &mut tab.state
+                && let crate::shared::pane::PaneTree::Leaf(pane) = &mut saved.layout
+            {
+                pane.title = Some(title.into());
+            }
+            tab
+        };
+        ws.update(cx, |ws, _| {
+            ws.spaces[0].tabs = vec![
+                titled(11, "zebra one"),
+                titled(12, "hidden"),
+                titled(13, "zebra two"),
+            ];
+        });
+        cx.update(|window, cx| {
+            cx.set_global(super::super::super::tab_order::Choice(TabOrder::Manual));
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("zebra", window, cx))
+            })
+        });
+        draw(cx);
+        let rows = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            ws.read_with(cx, |ws, cx| {
+                ws.accordion_tabs(0, cx)
+                    .iter()
+                    .map(|t| t.id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(rows(&ws, cx), vec![11, 13]);
+        ws.read_with(cx, |ws, cx| {
+            assert_eq!(ws.drawn_tab_neighbour(0, 0, 1, cx), Some(2));
+            assert_eq!(ws.drawn_tab_neighbour(0, 2, -1, cx), Some(0));
+            assert_eq!(ws.drawn_tab_neighbour(0, 2, 1, cx), None, "no Move down");
+            // What the tab menu offers when it opens on each row left.
+            assert_eq!(ws.drawn_tab_moves(0, 11, cx), (false, true));
+            assert_eq!(ws.drawn_tab_moves(0, 13, cx), (true, false));
+            assert_eq!(ws.drawn_tab_moves(0, 99, cx), (false, false), "no such tab");
+        });
+        ws.update(cx, |ws, cx| ws.move_tab_by(0, 11, 1, cx));
+        draw(cx);
+        assert_eq!(rows(&ws, cx), vec![13, 11]);
+    }
+
     /// Activity in a tab of another workspace moves only that tab to the
     /// front of its own workspace: the shown workspace and tab, the
     /// keyboard focus and the folds stay. Ordering by opening ignores it.

@@ -1780,7 +1780,7 @@ pub(super) mod tests {
     fn a_press_on_the_sidebar_starts_no_text_selection(cx: &mut TestAppContext) {
         use super::super::tab_panel::tests::space_with;
         use crate::shared::pane::{PaneFactories, PaneItem};
-        let spaces = vec![space_with("A", &[1, 2]), space_with("B", &[3])];
+        let spaces = vec![space_with("A", &[1, 2, 3]), space_with("B", &[4])];
         let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
         cx.update(|window, cx| {
             cx.set_reduce_motion(true);
@@ -1841,15 +1841,24 @@ pub(super) mod tests {
         assert_eq!(workspace.read_with(&cx, |ws, _| ws.tab().unwrap().id), 2);
         cx.simulate_mouse_move(over, None, Modifiers::none());
         assert_eq!(selected_text(&mut cx), "");
+        // Row selectors carry the saved position; Activity draws the newest
+        // first: 3, 2, 1. Dropping tab 2 (`sidebar-tab-0-1`) on tab 1
+        // (`sidebar-tab-0-0`, drawn last) gives 3, 1, 2, unlike both the
+        // saved order and the drawn one, so a drop that only switched to
+        // Manual (which draws the saved 1, 2, 3) fails.
+        let drawn =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, cx| ws.drawn_tab_ids(cx));
+        assert_eq!(drawn(&mut cx), [3, 2, 1]);
         let (from, to) = (
             at(&mut cx, "sidebar-tab-0-1"),
             at(&mut cx, "sidebar-tab-0-0"),
         );
         drag(&mut cx, from, to);
+        assert_eq!(drawn(&mut cx), [3, 1, 2], "the drag reorders the tabs");
         let order: Vec<usize> = workspace.read_with(&cx, |ws, _| {
             ws.spaces[0].tabs.iter().map(|t| t.id).collect()
         });
-        assert_eq!(order, [2, 1], "the drag reorders the tabs");
+        assert_eq!(order, [3, 1, 2], "saved as drawn");
 
         // The text itself still selects with a drag (the wider sidebar moved it).
         let text = cx.debug_bounds("pane-prose").expect("the pane's text");

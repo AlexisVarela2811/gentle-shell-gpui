@@ -34,6 +34,7 @@ fn order_label_key(order: TabOrder) -> &'static str {
     match order {
         TabOrder::Activity => "settings.general.workspaces.choice_order_activity",
         TabOrder::Opened => "settings.general.workspaces.choice_order_opened",
+        TabOrder::Manual => "settings.general.workspaces.choice_order_manual",
     }
 }
 
@@ -41,6 +42,7 @@ fn order_hint_key(order: TabOrder) -> &'static str {
     match order {
         TabOrder::Activity => "settings.general.workspaces.hint_order_activity",
         TabOrder::Opened => "settings.general.workspaces.hint_order_opened",
+        TabOrder::Manual => "settings.general.workspaces.hint_order_manual",
     }
 }
 

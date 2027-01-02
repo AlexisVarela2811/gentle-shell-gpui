@@ -1,12 +1,16 @@
 //! The order of the tabs inside each workspace ([`TabOrder`], `tabOrder` in
 //! the app's `settings.json`): pinned tabs first, then the rest by their last
-//! activity (a message sent, a reply finished) or by when they were opened,
-//! newest first. Only what is drawn follows it: the saved tab list, the
-//! active index and drag targets keep the tabs' own positions.
+//! activity (a message sent, a reply finished), by when they were opened,
+//! newest first, or where the user put them (Manual). Only what is drawn
+//! follows it: the saved tab list and the active index keep the tabs' own
+//! positions. Moving a tab (Move up / Move down, dragging) works on what is
+//! drawn and switches to Manual, so the move stays where the user put it.
 
 use std::collections::HashSet;
 
-use gentle_core::workspaces::{TabOrder, TabStamps, next_stamp, tab_display_order};
+use gentle_core::workspaces::{
+    TabOrder, TabStamps, drawn_neighbour, next_stamp, order_after_move, tab_display_order,
+};
 
 use super::*;
 use crate::shared::themes;
@@ -33,6 +37,10 @@ pub fn choice(cx: &App) -> TabOrder {
 /// Choose and save, written at once like the other choices.
 pub fn set_choice(choice: TabOrder, cx: &mut App) {
     cx.set_global(Choice(choice));
+    // Tests move tabs too; they never write the user's settings file.
+    if cfg!(test) {
+        return;
+    }
     let Some(path) = themes::store_path() else {
         return;
     };
@@ -169,14 +177,106 @@ impl Workspace {
 
     /// Workspace `space`'s tab positions in the order they are drawn.
     pub(super) fn tab_display_order(&self, space: usize, cx: &App) -> Vec<usize> {
-        let Some(space) = self.spaces.get(space) else {
-            return Vec::new();
+        tab_display_order(&self.tab_keys(space), choice(cx))
+    }
+
+    /// Workspace `space`'s tabs as the order reads them: pinned, stamps.
+    fn tab_keys(&self, space: usize) -> Vec<(bool, TabStamps)> {
+        self.spaces.get(space).map_or_else(Vec::new, |space| {
+            space
+                .tabs
+                .iter()
+                .map(|tab| (tab.pinned, self.tab_stamps(tab.id)))
+                .collect()
+        })
+    }
+
+    /// The position of the tab drawn one step up (`-1`) or down (`1`) from
+    /// the tab at `index` of workspace `space`, within its pin group, among
+    /// the sidebar's rows: a tab a search hides or Machines lists is skipped.
+    pub(super) fn drawn_tab_neighbour(
+        &self,
+        space: usize,
+        index: usize,
+        direction: isize,
+        cx: &App,
+    ) -> Option<usize> {
+        let listed = self.sidebar_listed(space, cx);
+        drawn_neighbour(&self.tab_keys(space), choice(cx), &listed, index, direction)
+    }
+
+    /// Whether the tab menu offers Move up and Move down for tab `id` of
+    /// workspace `space`: a neighbour drawn on that side, which the order
+    /// may sort apart from the saved list. Asked when the menu opens, since
+    /// each answer builds the workspace's sidebar rows again.
+    pub(super) fn drawn_tab_moves(&self, space: usize, id: usize, cx: &App) -> (bool, bool) {
+        let Some(index) = self
+            .spaces
+            .get(space)
+            .and_then(|s| s.tabs.iter().position(|tab| tab.id == id))
+        else {
+            return (false, false);
         };
-        let tabs: Vec<(bool, TabStamps)> = space
+        (
+            self.drawn_tab_neighbour(space, index, -1, cx).is_some(),
+            self.drawn_tab_neighbour(space, index, 1, cx).is_some(),
+        )
+    }
+
+    /// Tab `id` of workspace `space` goes where the tab at position `to` is
+    /// drawn; the tabs between shift over and the shown tab stays shown.
+    /// The order becomes Manual: the first time, every workspace's tabs are
+    /// saved as they were drawn, so only the moved tab changes place.
+    pub(super) fn move_tab_drawn(
+        &mut self,
+        space: usize,
+        id: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let order = choice(cx);
+        let Some(from) = self
+            .spaces
+            .get(space)
+            .and_then(|s| s.tabs.iter().position(|tab| tab.id == id))
+        else {
+            return;
+        };
+        let Some(moved) = order_after_move(&self.tab_keys(space), order, from, to) else {
+            return;
+        };
+        if order != TabOrder::Manual {
+            for other in (0..self.spaces.len()).filter(|&other| other != space) {
+                let drawn = self.tab_display_order(other, cx);
+                apply_order(&mut self.spaces[other], &drawn);
+            }
+            set_choice(TabOrder::Manual, cx);
+        }
+        apply_order(&mut self.spaces[space], &moved);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+}
+
+/// Put `space`'s tabs in `order` (their current positions, each once); the
+/// shown tab stays shown.
+fn apply_order(space: &mut Space, order: &[usize]) {
+    let shown = space.tabs.get(space.active).map(|tab| tab.id);
+    let mut slots: Vec<Option<Tab>> = std::mem::take(&mut space.tabs)
+        .into_iter()
+        .map(Some)
+        .collect();
+    space.tabs = order
+        .iter()
+        .filter_map(|&i| slots.get_mut(i).and_then(Option::take))
+        .collect();
+    // Anything `order` missed stays, at the end, rather than vanish.
+    space.tabs.extend(slots.into_iter().flatten());
+    if let Some(shown) = shown {
+        space.active = space
             .tabs
             .iter()
-            .map(|tab| (tab.pinned, self.tab_stamps(tab.id)))
-            .collect();
-        tab_display_order(&tabs, choice(cx))
+            .position(|tab| tab.id == shown)
+            .unwrap_or(0);
     }
 }

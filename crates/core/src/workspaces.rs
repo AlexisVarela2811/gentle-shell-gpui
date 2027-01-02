@@ -288,9 +288,10 @@ impl LastTabClose {
 }
 
 /// How the tabs inside each workspace are ordered: pinned tabs first, in
-/// the order they were pinned, then the rest newest first. The user's
-/// choice in Configuration, saved in the app's `settings.json`
-/// ([`Self::SETTINGS_KEY`]). Workspaces themselves are never reordered.
+/// the order they were pinned, then the rest newest first, or where the
+/// user put them. The user's choice in Configuration, saved in the app's
+/// `settings.json` ([`Self::SETTINGS_KEY`]). Workspaces themselves are
+/// never reordered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TabOrder {
     /// The last message sent or reply finished first.
@@ -298,18 +299,22 @@ pub enum TabOrder {
     Activity,
     /// The most recently opened first; going back to a tab doesn't move it.
     Opened,
+    /// Where the user put them (Move up / Move down, dragging): the saved
+    /// order, which activity never changes.
+    Manual,
 }
 
 impl TabOrder {
     /// Key of the app's `settings.json`.
     pub const SETTINGS_KEY: &'static str = "tabOrder";
-    pub const ALL: [Self; 2] = [Self::Activity, Self::Opened];
+    pub const ALL: [Self; 3] = [Self::Activity, Self::Opened, Self::Manual];
 
     /// What the settings file calls it.
     pub fn id(self) -> &'static str {
         match self {
             Self::Activity => "activity",
             Self::Opened => "opened",
+            Self::Manual => "manual",
         }
     }
 
@@ -347,11 +352,13 @@ impl TabStamps {
     }
 
     /// What `order` sorts by: a tab opened after its last activity counts
-    /// as active since it opened.
+    /// as active since it opened. Manual sorts by nothing: every tab ties,
+    /// so the saved order stands.
     pub fn key(self, order: TabOrder) -> u64 {
         match order {
             TabOrder::Activity => self.active.max(self.opened),
             TabOrder::Opened => self.opened,
+            TabOrder::Manual => 0,
         }
     }
 }
@@ -366,7 +373,7 @@ pub fn next_stamp(last: u64, now_ms: u64) -> u64 {
 /// The order a workspace's tabs are shown in, as indices into `tabs`
 /// (`(pinned, stamps)` in their saved order): pinned ones first in their
 /// saved order, then the rest by `order`, newest first. Equal stamps keep
-/// their saved order.
+/// their saved order, so Manual draws the saved order.
 pub fn tab_display_order(tabs: &[(bool, TabStamps)], order: TabOrder) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..tabs.len()).collect();
     indices.sort_by(|&a, &b| {
@@ -383,6 +390,50 @@ pub fn tab_display_order(tabs: &[(bool, TabStamps)], order: TabOrder) -> Vec<usi
             .then(a.cmp(&b))
     });
     indices
+}
+
+/// The tab drawn next to tab `index` (into `tabs`, as for
+/// [`tab_display_order`]) one step up (`-1`) or down (`1`), as an index
+/// into `tabs`; `None` past the edge of its group (pinned or not). Only
+/// tabs with `listed[i]` count: one a search hides, or that lists
+/// elsewhere, isn't drawn next to anything.
+pub fn drawn_neighbour(
+    tabs: &[(bool, TabStamps)],
+    order: TabOrder,
+    listed: &[bool],
+    index: usize,
+    direction: isize,
+) -> Option<usize> {
+    let drawn: Vec<usize> = tab_display_order(tabs, order)
+        .into_iter()
+        .filter(|&i| i == index || listed.get(i).copied().unwrap_or(false))
+        .collect();
+    let at = drawn.iter().position(|&i| i == index)?;
+    let next = *drawn.get(at.checked_add_signed(direction)?)?;
+    (tabs[next].0 == tabs[index].0).then_some(next)
+}
+
+/// The saved order after the user puts tab `from` where tab `to` is drawn
+/// (indices into `tabs`, as for [`tab_display_order`]): the drawn order
+/// with `from` taken out and put back at `to`'s place, the tabs between
+/// shifting over. Saved this way, [`TabOrder::Manual`] draws what the user
+/// saw. `None` for the same tab, one out of range, or a move across the
+/// pinned group.
+pub fn order_after_move(
+    tabs: &[(bool, TabStamps)],
+    order: TabOrder,
+    from: usize,
+    to: usize,
+) -> Option<Vec<usize>> {
+    if from == to || from >= tabs.len() || to >= tabs.len() || tabs[from].0 != tabs[to].0 {
+        return None;
+    }
+    let mut drawn = tab_display_order(tabs, order);
+    let at = drawn.iter().position(|&i| i == from)?;
+    let target = drawn.iter().position(|&i| i == to)?;
+    let tab = drawn.remove(at);
+    drawn.insert(target, tab);
+    Some(drawn)
 }
 
 /// How many folders opened or closed as workspaces are remembered.
@@ -1215,9 +1266,101 @@ mod tab_order_tests {
             (false, TabStamps::default()),
             (false, stamps(7, 0)),
         ];
-        for order in TabOrder::ALL {
+        for order in [TabOrder::Activity, TabOrder::Opened] {
             assert_eq!(tab_display_order(&tabs, order), vec![2, 0, 1]);
         }
+    }
+
+    /// Manual draws the saved order: pinned first, the rest where the user
+    /// put them, whatever their stamps.
+    #[test]
+    fn manual_draws_the_saved_order() {
+        let tabs = [
+            (false, stamps(1, 90)),
+            (true, stamps(2, 0)),
+            (false, stamps(3, 10)),
+            (false, stamps(9, 50)),
+        ];
+        assert_eq!(tab_display_order(&tabs, TabOrder::Manual), vec![1, 0, 2, 3]);
+    }
+
+    /// Move up / Move down follow the drawn rows, not the saved list, and
+    /// stop at the edge of the tab's group (pinned or not).
+    #[test]
+    fn drawn_neighbour_follows_what_is_drawn() {
+        // Drawn by activity: 0 (pinned), then 3, 1, 2.
+        let tabs = [
+            (true, stamps(1, 0)),
+            (false, stamps(2, 20)),
+            (false, stamps(3, 10)),
+            (false, stamps(4, 30)),
+        ];
+        let order = TabOrder::Activity;
+        let all = [true; 4];
+        assert_eq!(drawn_neighbour(&tabs, order, &all, 1, -1), Some(3));
+        assert_eq!(drawn_neighbour(&tabs, order, &all, 1, 1), Some(2));
+        // First unpinned row: nothing above in its group.
+        assert_eq!(drawn_neighbour(&tabs, order, &all, 3, -1), None);
+        assert_eq!(drawn_neighbour(&tabs, order, &all, 2, 1), None);
+        assert_eq!(drawn_neighbour(&tabs, order, &all, 0, 1), None);
+        assert_eq!(drawn_neighbour(&tabs, order, &all, 9, 1), None);
+    }
+
+    /// A tab the list leaves out (a search hides it, or it lists under
+    /// Machines) is skipped: Move down on A over A, hidden B, C swaps A
+    /// with C, which then draws C, A. The pinned group still stops it.
+    #[test]
+    fn drawn_neighbour_skips_tabs_not_listed() {
+        let tabs = [
+            (true, stamps(1, 0)),
+            (false, stamps(2, 0)),
+            (false, stamps(3, 0)),
+            (false, stamps(4, 0)),
+        ];
+        let order = TabOrder::Manual;
+        let listed = [true, true, false, true];
+        assert_eq!(drawn_neighbour(&tabs, order, &listed, 1, 1), Some(3));
+        assert_eq!(drawn_neighbour(&tabs, order, &listed, 3, -1), Some(1));
+        let moved = order_after_move(&tabs, order, 1, 3).unwrap();
+        let shown: Vec<usize> = moved.into_iter().filter(|&i| listed[i]).collect();
+        assert_eq!(shown, vec![0, 3, 1]);
+        // Never into the pinned group, nor onto a hidden pinned tab.
+        assert_eq!(drawn_neighbour(&tabs, order, &listed, 1, -1), None);
+        let hidden_pin = [false, true, true, true];
+        assert_eq!(drawn_neighbour(&tabs, order, &hidden_pin, 1, -1), None);
+        // Nothing listed past it: no move.
+        assert_eq!(
+            drawn_neighbour(&tabs, order, &[true, true, false, false], 1, 1),
+            None
+        );
+    }
+
+    /// A moved tab takes the drawn place of the target and the tabs between
+    /// shift over; the result, saved under Manual, draws as seen.
+    #[test]
+    fn move_starts_from_the_drawn_order() {
+        // Drawn by activity: 0 (pinned), then 3, 1, 2.
+        let tabs = [
+            (true, stamps(1, 0)),
+            (false, stamps(2, 20)),
+            (false, stamps(3, 10)),
+            (false, stamps(4, 30)),
+        ];
+        let order = TabOrder::Activity;
+        // Tab 2 (drawn last) dropped on tab 3 (drawn first unpinned).
+        let moved = order_after_move(&tabs, order, 2, 3).unwrap();
+        assert_eq!(moved, vec![0, 2, 3, 1]);
+        // Move up on tab 1 swaps it with tab 3 as drawn.
+        assert_eq!(order_after_move(&tabs, order, 1, 3), Some(vec![0, 1, 3, 2]));
+        let saved: Vec<(bool, TabStamps)> = moved.iter().map(|&i| tabs[i]).collect();
+        assert_eq!(
+            tab_display_order(&saved, TabOrder::Manual),
+            vec![0, 1, 2, 3]
+        );
+        // Never across the pinned group, onto itself or out of range.
+        assert_eq!(order_after_move(&tabs, order, 1, 0), None);
+        assert_eq!(order_after_move(&tabs, order, 1, 1), None);
+        assert_eq!(order_after_move(&tabs, order, 1, 9), None);
     }
 
     #[test]
@@ -1232,6 +1375,10 @@ mod tab_order_tests {
         for order in TabOrder::ALL {
             assert_eq!(TabOrder::from_json(&order.to_json()), order);
         }
+        assert_eq!(
+            TabOrder::from_json(&Value::from("manual")),
+            TabOrder::Manual
+        );
         assert_eq!(
             TabOrder::from_json(&Value::from("nope")),
             TabOrder::Activity

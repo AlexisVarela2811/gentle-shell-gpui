@@ -184,8 +184,24 @@ impl Workspace {
         self.with_reordered_tabs(space, |tabs| toggle_pin(tabs, id), cx);
     }
 
-    fn move_tab_by(&mut self, space: usize, id: usize, direction: isize, cx: &mut Context<Self>) {
-        self.with_reordered_tabs(space, |tabs| move_by(tabs, id, direction), cx);
+    /// Move up / Move down: tab `id` swaps with the tab drawn next to it.
+    pub(super) fn move_tab_by(
+        &mut self,
+        space: usize,
+        id: usize,
+        direction: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .spaces
+            .get(space)
+            .and_then(|s| s.tabs.iter().position(|tab| tab.id == id))
+        else {
+            return;
+        };
+        if let Some(to) = self.drawn_tab_neighbour(space, index, direction, cx) {
+            self.move_tab_drawn(space, id, to, cx);
+        }
     }
 
     /// One of the sidebar footer's two new-tab tiles: a `surface` button the
@@ -743,20 +759,6 @@ fn toggle_pin(tabs: &mut Vec<Tab>, id: usize) {
     tabs.insert(boundary, tab);
 }
 
-/// Swap tab `id` with its neighbour in `direction`, never across the pinned
-/// boundary.
-fn move_by(tabs: &mut [Tab], id: usize, direction: isize) {
-    let Some(index) = tabs.iter().position(|tab| tab.id == id) else {
-        return;
-    };
-    let Some(target) = index.checked_add_signed(direction) else {
-        return;
-    };
-    if target < tabs.len() && tabs[index].pinned == tabs[target].pinned {
-        tabs.swap(index, target);
-    }
-}
-
 /// Pin or unpin `ids` together: if any is unpinned they all get pinned,
 /// otherwise they all get unpinned. Pinned tabs stay ahead, each group in
 /// its previous order.
@@ -973,7 +975,7 @@ pub(super) mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Space, Tab, TabState, after_removal, move_by, pin_tabs, pruned_selection, record_previous,
+        Space, Tab, TabState, after_removal, pin_tabs, pruned_selection, record_previous,
         remap_selection_space, reorder_keeping_active, toggle_pin,
     };
     use crate::features::workspaces::{SavedPane, SavedTab};
@@ -1062,27 +1064,13 @@ pub(super) mod tests {
         assert_eq!(ids(&tabs), [3, 1, 2]);
     }
 
-    /// Moving swaps neighbours of the same group only, and stops at the ends.
-    #[test]
-    fn move_swaps_within_a_group_and_stops_at_edges() {
-        let mut tabs = vec![unbuilt(1, true), unbuilt(2, false), unbuilt(3, false)];
-        move_by(&mut tabs, 2, -1);
-        assert_eq!(ids(&tabs), [1, 2, 3], "no crossing the pinned boundary");
-        move_by(&mut tabs, 2, 1);
-        assert_eq!(ids(&tabs), [1, 3, 2]);
-        move_by(&mut tabs, 2, 1);
-        assert_eq!(ids(&tabs), [1, 3, 2], "no move past the end");
-        move_by(&mut tabs, 1, -1);
-        assert_eq!(ids(&tabs), [1, 3, 2], "no move before the start");
-    }
-
     /// Reordering a workspace's tabs never changes which tab is the active one.
     #[test]
     fn reordering_keeps_the_active_tab() {
         let mut space = Space::new("w".into(), PathBuf::from("/w"));
         space.tabs = vec![unbuilt(1, false), unbuilt(2, false), unbuilt(3, false)];
         space.active = 2;
-        reorder_keeping_active(&mut space, |tabs| move_by(tabs, 3, -1));
+        reorder_keeping_active(&mut space, |tabs| tabs.swap(1, 2));
         assert_eq!(ids(&space.tabs), [1, 3, 2]);
         assert_eq!(space.tabs[space.active].id, 3);
         reorder_keeping_active(&mut space, |tabs| toggle_pin(tabs, 2));
