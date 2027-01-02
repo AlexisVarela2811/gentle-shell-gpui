@@ -451,16 +451,15 @@ impl SettingsView {
 
     /// Devices › Dictation.
     pub(super) fn dictation_page(&self, cx: &mut Context<Self>) -> Div {
-        let support = self
-            .session
-            .as_ref()
-            .map(|session| session.read(cx).read_support(DesktopMethod::VoiceSettings));
+        let support = self.session.as_ref().map(|session| {
+            let session = session.read(cx);
+            (
+                session.read_support(DesktopMethod::VoiceSettings),
+                session.agent().is_some(),
+            )
+        });
         let text = |key: &'static str| language::text(cx, key);
-        let unavailable = match support {
-            None => Some("settings.dictation.open_a_tab"),
-            Some(ReadSupport::Legacy) => Some("settings.dictation.update_needed"),
-            _ => None,
-        };
+        let unavailable = unavailable_note(support);
         let page = v_flex().gap_3();
         let microphone = section_described(
             IconName::Mic,
@@ -754,6 +753,19 @@ fn error_text(error: &MicrophoneError, cx: &App) -> String {
     }
 }
 
+/// The catalog key of the note under Microphone when the page can't read
+/// dictation settings: no tab at all, an old Gentle Shell, or a native Claude
+/// or Antigravity tab (one that doesn't advertise `voice_settings`; an open
+/// Gentle Shell tab provides them).
+fn unavailable_note(support: Option<(ReadSupport, bool)>) -> Option<&'static str> {
+    match support {
+        None => Some("settings.dictation.open_a_tab"),
+        Some((ReadSupport::Legacy, true)) => Some("settings.dictation.open_a_shell_tab"),
+        Some((ReadSupport::Legacy, false)) => Some("settings.dictation.update_needed"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/dictation_saves.rs"]
 mod saves_tests;
@@ -765,7 +777,8 @@ mod tests {
         VoiceSettingsChange,
     };
 
-    use super::{Dictation, Message, Test, writable};
+    use super::{Dictation, Message, Test, unavailable_note, writable};
+    use crate::features::session::ReadSupport;
 
     fn microphone(id: &str) -> VoiceMicrophone {
         VoiceMicrophone {
@@ -917,5 +930,23 @@ mod tests {
         let settings = page.settings.unwrap();
         assert_eq!(settings.microphones.unwrap().len(), 2);
         assert_eq!(settings.vocabulary, ["b"]);
+    }
+
+    #[test]
+    fn dictation_note_for_native_tab_asks_for_a_gentle_shell_tab() {
+        assert_eq!(
+            unavailable_note(Some((ReadSupport::Legacy, true))),
+            Some("settings.dictation.open_a_shell_tab")
+        );
+        assert_eq!(
+            unavailable_note(Some((ReadSupport::Legacy, false))),
+            Some("settings.dictation.update_needed")
+        );
+        assert_eq!(
+            unavailable_note(None),
+            Some("settings.dictation.open_a_tab")
+        );
+        assert_eq!(unavailable_note(Some((ReadSupport::Rpc, true))), None);
+        assert_eq!(unavailable_note(Some((ReadSupport::NotReady, true))), None);
     }
 }

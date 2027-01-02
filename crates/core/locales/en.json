@@ -5119,6 +5119,7 @@
   "settings.devices.browser.system_default": "System default",
   "settings.dictation.open_a_tab": "Open an agent tab to change dictation.",
   "settings.dictation.update_needed": "Update Gentle Shell to choose the microphone and the words here.",
+  "settings.dictation.open_a_shell_tab": "Open a Gentle Shell tab to choose the microphone and the words here.",
   "settings.dictation.checking": "Asking Gentle Shell…",
   "settings.dictation.not_installed": "Dictation is not installed yet. The microphone button in the composer installs it.",
   "settings.dictation.microphone.section": "Microphone",

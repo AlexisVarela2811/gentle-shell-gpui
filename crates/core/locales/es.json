@@ -5119,6 +5119,7 @@
   "settings.devices.browser.system_default": "Predeterminado del sistema",
   "settings.dictation.open_a_tab": "Abre una pestaña de agente para cambiar el dictado.",
   "settings.dictation.update_needed": "Actualiza Gentle Shell para elegir aquí el micrófono y las palabras.",
+  "settings.dictation.open_a_shell_tab": "Abre una pestaña de Gentle Shell para elegir aquí el micrófono y las palabras.",
   "settings.dictation.checking": "Consultando a Gentle Shell…",
   "settings.dictation.not_installed": "El dictado aún no está instalado. El botón del micrófono, junto al mensaje, lo instala.",
   "settings.dictation.microphone.section": "Micrófono",
