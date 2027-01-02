@@ -2196,16 +2196,18 @@ fn glow_image(rgb: u32, alpha: f64, window: &mut Window) -> Option<Arc<RenderIma
 
 /// A glow's falloff as straight-alpha BGRA pixels: what the 28 discs
 /// stacked, each `alpha` × 0.085 and a 28th smaller than the last, came to
-/// at each distance, without their steps.
+/// at each distance, without their steps. Its last pixel is clear all around
+/// ([`glow_picture_bounds`]).
 fn glow_picture(rgb: u32, alpha: f64) -> Option<RenderImage> {
     const RINGS: f64 = 28.;
     let each = alpha * 0.085;
     let half = f64::from(GLOW_SIZE) / 2.;
+    let radius = half - 1.;
     let [_, r, g, b] = rgb.to_be_bytes();
     let mut bgra = Vec::with_capacity((GLOW_SIZE * GLOW_SIZE * 4) as usize);
     for y in 0..GLOW_SIZE {
         for x in 0..GLOW_SIZE {
-            let d = (f64::from(x) + 0.5 - half).hypot(f64::from(y) + 0.5 - half) / half;
+            let d = (f64::from(x) + 0.5 - half).hypot(f64::from(y) + 0.5 - half) / radius;
             // How many discs cover this distance.
             let discs = if d <= 1. {
                 (RINGS * (1. - d) + 1.).min(RINGS)
@@ -2218,6 +2220,13 @@ fn glow_picture(rgb: u32, alpha: f64) -> Option<RenderImage> {
     }
     let buffer = image::RgbaImage::from_raw(GLOW_SIZE, GLOW_SIZE, bgra)?;
     Some(RenderImage::new(vec![image::Frame::new(buffer)]))
+}
+
+/// Where a glow's whole picture goes for its `disc` to be drawn from inside
+/// the picture's last pixel: GPUI packs the pictures with no room between
+/// them, so a strip of its neighbour shows in the edge of one scaled up.
+fn glow_picture_bounds(disc: Bounds<Pixels>) -> Bounds<Pixels> {
+    disc.dilate(disc.size.width / (GLOW_SIZE - 2) as f32)
 }
 
 /// The subpaths of a path command's `count` points from `start` (`kit.js`:
@@ -2341,7 +2350,8 @@ fn paint_run(
                     at(c[1] - r, c[2] - r),
                     size(px(r as f32 * 2.), px(r as f32 * 2.)),
                 );
-                let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
+                let picture = glow_picture_bounds(bounds);
+                let _ = window.paint_image(bounds, picture, Corners::default(), image, 0, false);
             }
             // gradient: x, y, w, h, angle, from, to, from alpha, to alpha
             5 => {
@@ -2411,9 +2421,9 @@ fn paint_run(
 mod tests {
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
     use super::{
-        AppState, Motion, MotionChoice, Power, PowerNow, QUIET, STRIDE, Shell, UNFOCUSED_KEY,
-        WORKING_KEY, eased, lets_move, read_animate_unfocused, read_animate_while_working, run_end,
-        scene_moves, work_rest,
+        AppState, GLOW_SIZE, Motion, MotionChoice, Power, PowerNow, QUIET, STRIDE, Shell,
+        UNFOCUSED_KEY, WORKING_KEY, eased, glow_picture, glow_picture_bounds, lets_move,
+        read_animate_unfocused, read_animate_while_working, run_end, scene_moves, work_rest,
     };
     use std::time::{Duration, Instant};
 
@@ -2682,6 +2692,30 @@ mod tests {
         // Held still again on another frame, that one is a picture too.
         cx.update(|_, cx| cx.set_global(MotionChoice(Motion::Still)));
         redrawn_until("still again", &shell, cx, |quads| quads < 100);
+    }
+
+    /// What is beside a glow's picture in GPUI's atlas mixes into what is
+    /// drawn of its edge.
+    #[test]
+    fn a_glow_draws_nothing_of_its_pictures_edge() {
+        let picture = glow_picture(0xffffff, 1.).unwrap();
+        let (pixels, side) = (picture.as_bytes(0).unwrap(), GLOW_SIZE as usize);
+        for i in 0..side {
+            for (x, y) in [(i, 0), (i, side - 1), (0, i), (side - 1, i)] {
+                assert_eq!(pixels[(y * side + x) * 4 + 3], 0, "{x}, {y}");
+            }
+        }
+        let disc = Bounds::new(point(px(-200.), px(100.)), size(px(620.), px(620.)));
+        let whole = glow_picture_bounds(disc);
+        let pixel = whole.size.width / GLOW_SIZE as f32;
+        for side in [
+            disc.left() - whole.left(),
+            whole.right() - disc.right(),
+            disc.top() - whole.top(),
+            whole.bottom() - disc.bottom(),
+        ] {
+            assert!(side >= pixel * 0.99, "{side:?} of {pixel:?}");
+        }
     }
 
     #[test]
