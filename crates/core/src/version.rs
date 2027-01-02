@@ -65,6 +65,11 @@ pub fn current_from_versions(versions: &[String]) -> Option<&str> {
         .map(str::trim)
 }
 
+/// Whether `version` is a build of the main channel (`5.8.0-main.d2c64e0`).
+pub fn is_main_build(version: &str) -> bool {
+    version.contains("-main.")
+}
+
 /// Whether `version` comes before `other`, by their numbers alone: a main
 /// build (`5.8.0-main.d2c64e0`) counts as the release it follows. One that
 /// can't be read is never behind.

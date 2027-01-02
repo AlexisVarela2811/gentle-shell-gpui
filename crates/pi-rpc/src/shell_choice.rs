@@ -1,6 +1,6 @@
-//! Which of this computer's Gentle Shells runs, when it has two: the one
-//! installed in its own folder, which goes first, or the one a terminal finds
-//! on its PATH (a main channel's, say).
+//! Which of this computer's Gentle Shells runs, for people on the main
+//! channel: the one installed in its own folder, which goes first, or the main
+//! build a terminal finds on its PATH. Everyone else always runs the first.
 //!
 //! The choice is a file in the server's state folder, so that the app, its
 //! server and the agents' translators agree without sharing an environment:
@@ -80,7 +80,14 @@ fn choose_in(dir: &Path, launcher: Option<&Path>) -> std::io::Result<()> {
     crate::remote::write_private(dir, FILE, text.as_bytes())
 }
 
-/// The two Gentle Shells of a computer that has both.
+/// Whether `launcher` is a main build, the only kind offered beside the own
+/// one. Blocking: it runs it with `--version`.
+fn is_main(launcher: &Path) -> bool {
+    launch::launcher_version(launcher)
+        .is_some_and(|version| gentle_core::version::is_main_build(&version))
+}
+
+/// The two Gentle Shells of a computer that has its own and a main build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installs {
     /// The one in its own folder.
@@ -94,19 +101,19 @@ pub struct Installs {
 }
 
 impl Installs {
-    /// The ones here; `None` unless there are two. Blocking: it looks along
-    /// the PATH.
+    /// The ones here; `None` unless a terminal runs a main build or another
+    /// was chosen. Blocking: it looks along the PATH and runs what it finds.
     pub fn here() -> Option<Self> {
         let own = launch::bundled_launcher()?;
         Self::of(
             own,
-            launch::launcher_on_path(),
+            launch::launcher_on_path().filter(|launcher| is_main(launcher)),
             launch::shell_env(),
             saved(),
         )
     }
 
-    /// With the launcher `on_path` that a terminal runs.
+    /// With the main build `on_path` that a terminal runs.
     fn of(
         own: PathBuf,
         on_path: Option<PathBuf>,
@@ -224,6 +231,22 @@ mod tests {
                 (path.clone(), Some(true))
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_main_build_is_offered() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = Folder::new("main");
+        for (version, main) in [("5.8.0", false), ("5.8.0-main.d2c64e09ed71", true)] {
+            let launcher = dir.0.join(version);
+            let script = format!("#!/bin/sh\necho 'gentle-shell {version}'\n");
+            std::fs::write(&launcher, script).unwrap();
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(is_main(&launcher), main, "{version}");
+        }
+        assert!(!is_main(&dir.0.join("gone")));
     }
 
     /// fnm's folder on the PATH is a link that goes when its terminal ends.
