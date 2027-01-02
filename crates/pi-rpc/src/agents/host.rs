@@ -1309,7 +1309,8 @@ impl Host {
     fn state(&self) -> Value {
         let pi = &self.pi;
         json!({"sessionId": pi.log.id, "sessionFile": pi.log.path, "sessionName": pi.log.name,
-            "model": pi.model_info(), "thinkingLevel": pi.thinking_level(),
+            // By which the agent's other sessions know it.
+            "nativeSessionId": pi.log.native, "model": pi.model_info(), "thinkingLevel": pi.thinking_level(),
             "isStreaming": pi.running, "isCompacting": pi.compacting,
             "messageCount": pi.log.totals.messages})
     }

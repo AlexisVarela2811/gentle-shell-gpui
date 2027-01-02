@@ -334,11 +334,28 @@ fn the_model_is_read_again_when_the_models_arrive(cx: &mut TestAppContext) {
         let models = json!({"type": "response", "command": "get_available_models",
             "success": true, "data": {"models": [{"provider": "anthropic", "id": "m",
             "name": "M", "contextWindow": 200000}]}});
-        let answer = relay::response(SESSION, &id, models);
-        played.session.deliver(&answer);
+        let models = relay::response(SESSION, &id, models);
+        played.session.deliver(&models);
         played.settle(&view, cx);
         let after = asked(&played, "get_state").len();
         assert_eq!(after - before, times, "{agent:?}");
+        if times == 0 {
+            continue;
+        }
+        // One that waited for the user's trust has its own id only then.
+        view.update(cx, |view, _| view.apply_state(&json!({"sessionId": "s1"})));
+        for (id, known) in [("another", false), ("s1", true)] {
+            let state = json!({"sessionId": id, "nativeSessionId": "n1"});
+            view.update(cx, |view, cx| view.refresh_model(cx));
+            played.settle(&view, cx);
+            answer(
+                &played,
+                "get_state",
+                json!({"success": true, "data": state}),
+            );
+            played.settle(&view, cx);
+            assert_eq!(view.read_with(cx, |view, _| view.answers_to("n1")), known);
+        }
     }
 }
 

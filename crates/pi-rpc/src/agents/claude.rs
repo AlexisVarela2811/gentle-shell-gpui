@@ -3,13 +3,14 @@
 //! (`initialize`, `set_model`, `interrupt`, ...). Its login is its own: it is
 //! never read here, and claude says itself when there is none.
 
+mod peers;
 mod project;
 mod tools;
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead as _, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use super::subagents::Task;
 use super::tools::{ENGRAM, STOPPED, is_memory};
 use super::{
     ALLOW, ALLOW_EDITS, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model,
-    NotSignedIn, Options, Reply, SUPER_YOLO, Spec, permission_title, roles, uuid,
+    NotSignedIn, Options, Reply, SUPER_YOLO, Spec, now_ms, permission_title, roles, uuid,
 };
 
 pub(super) const SPEC: Spec = Spec {
@@ -507,6 +508,11 @@ impl Claude {
     /// Results of tools, or a message claude takes in. Everything else in a
     /// `user` record is claude talking to the model.
     fn user(&mut self, record: &Value, pi: &mut Pi) {
+        // Another session wrote it, not the user.
+        if let Some(message) = peers::received(&record["origin"], now_ms()) {
+            pi.custom(message);
+            return;
+        }
         if record["isReplay"] == true {
             if let Some(id) = record["uuid"].as_str() {
                 pi.delivered(id);
@@ -712,9 +718,7 @@ impl Claude {
 /// all that was said too: nothing else of it is to be told.
 fn saved_cost(native: &str) -> f64 {
     let saved = || {
-        let own = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty());
-        let own = own.map(PathBuf::from);
-        let own = own.or_else(|| Some(std::env::home_dir()?.join(".claude")))?;
+        let own = peers::config_dir()?;
         let name = format!("{native}.jsonl");
         let mut projects = std::fs::read_dir(own.join("projects")).ok()?.flatten();
         let file = projects.find_map(|project| File::open(project.path().join(&name)).ok())?;

@@ -2470,3 +2470,90 @@ fn the_apps_process_runs_it() {
     }
     assert!(folder.agent_ends(1));
 }
+
+// ── Claude's sessions write to each other ─────────────────────────────────
+
+/// As seen with 2.1.358: what one writes to another has its name and the same
+/// id at both ends, and who it is among those that run is in claude's folder.
+#[test]
+fn what_claudes_sessions_write_to_each_other_is_told_as_between_pis() {
+    let mut folder = with_claude();
+    let config = folder.dir.join("own");
+    std::fs::create_dir_all(config.join("sessions")).unwrap();
+    for (file, id, name) in [
+        ("1.json", "n1", "One"),
+        ("2.json", "n2", "Two"),
+        ("3.json", "n3", "Twins"),
+        ("4.json", "n4", "Twins"),
+    ] {
+        let socket = format!("/tmp/{id}.sock");
+        let peer = json!({"sessionId": id, "name": name, "messagingSocketPath": socket});
+        std::fs::write(config.join("sessions").join(file), peer.to_string()).unwrap();
+    }
+    folder.vars.push(("CLAUDE_CONFIG_DIR", config.into()));
+    let to = [
+        ("t1", "One", json!("m1")),
+        ("t2", "uds:/tmp/n2.sock", json!("m2")),
+        ("t3", "One [6c8d01]", json!("m3")),
+        ("t4", "Twins", json!("m4")),
+        ("t5", "a-subagent", Value::Null),
+    ];
+    let mut steps = vec![want_user("p"), replay("p")];
+    let calls = to
+        .iter()
+        .map(|(id, to, _)| tool(id, "SendMessage", json!({"to": to, "message": "Go on"})));
+    steps.extend(message("m", &calls.collect::<Vec<_>>()));
+    for (id, _, sent) in &to {
+        let result = json!({"success": true, "message": "Sent", "msg_id": sent});
+        steps.push(tool_result(id, json!("Sent"), result));
+    }
+    let heard = |from: &str, kind: &str| {
+        json!({"say": {"type": "user", "isReplay": true, "isSynthetic": true, "uuid": "u",
+            "message": {"role": "user", "content": "<cross-session-message>Done</cross-session-message>"},
+            "origin": {"kind": kind, "from": from, "msg_id": "m9", "name": "Two", "body": "Done"}}})
+    };
+    steps.push(heard("uds:/tmp/n2.sock", "peer"));
+    steps.push(heard("uds:/tmp/gone.sock", "peer"));
+    steps.push(heard("uds:/tmp/n2.sock", "task"));
+    steps.extend(message("n", &[text("Good")]));
+    steps.push(done(0.25));
+    let mut pi = folder.script(1, &steps).start();
+    let file = pi.file();
+    pi.prompt("Hi");
+    pi.settled();
+
+    let ends = pi.all("tool_execution_end").into_iter();
+    let ends: Vec<_> = ends
+        .map(|end| end["result"]["details"]["gentleAgents"].clone())
+        .collect();
+    let sent = |id: &str, to: &str, name: &str| json!({"messageId": id, "recipientSessionId": to, "recipientLabel": name});
+    let want = [
+        sent("m1", "n1", "One"),
+        sent("m2", "n2", "Two"),
+        sent("m3", "n1", "One"),
+        sent("m4", "Twins", "Twins"),
+        Value::Null,
+    ];
+    assert_eq!(ends, want);
+
+    let heard: Vec<_> = pi.messages("custom").into_iter().cloned().collect();
+    let about = |from: &str| {
+        json!({"gentleAgents": {"agent": "Two", "senderLabel": "Two",
+        "senderSessionId": from, "correlationId": "m9", "message": "Done"}})
+    };
+    let about = [about("n2"), about("uds:/tmp/gone.sock")];
+    assert_eq!(heard.len(), 2);
+    for (message, about) in heard.iter().zip(&about) {
+        assert_eq!(message["customType"], "gentle-agents.orchestrator-message");
+        assert_eq!(message["content"], "Done");
+        assert_eq!(message["display"], true);
+        assert_eq!(&message["details"], about);
+    }
+    let kept = entries(&file);
+    let kept = kept.iter().filter(|one| one["type"] == "custom_message");
+    assert_eq!(kept.count(), 2);
+
+    // What the others know this one by.
+    let state = pi.get(json!({"type": "get_state"}));
+    assert_eq!(state["nativeSessionId"], native_of(&file));
+}
