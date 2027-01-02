@@ -93,6 +93,9 @@ struct Host {
     gentle: Option<Gentle>,
     /// What the agent has to know with the next message.
     later: Vec<Message>,
+    /// The rules of the user's profile that the agent was told since it started,
+    /// and after how many of [`Pi::losses`].
+    told: (Option<&'static str>, u32),
     /// The commands of the user that run, and how many there were.
     shells: Vec<(Shell, Reply)>,
     ran: u32,
@@ -178,6 +181,7 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
         asking: None,
         gentle,
         later: Vec::new(),
+        told: (None, 0),
         shells: Vec::new(),
         ran: 0,
         stop_by: None,
@@ -716,6 +720,7 @@ impl Host {
         }
         self.agent = (self.options.spec.new)(self.options.clone());
         self.start += 1;
+        self.told.0 = None;
         let agent = &mut *self.agent;
         let (child, link) = start(agent, &mut self.pi, &self.cwd, self.start, &self.input)?;
         (self.child, self.link) = (Some(child), link);
@@ -808,8 +813,38 @@ impl Host {
                 message.text += &format!("\n\n{}", later.text);
                 message.images.extend(later.images);
             }
+            if let Some(rules) = self.new_rules() {
+                message.text += &format!("\n\n{rules}");
+            }
         }
         self.agent.prompt(&message, &mut self.link);
+    }
+
+    /// How the user's profile has the work done, when the agent doesn't know.
+    fn new_rules(&mut self) -> Option<String> {
+        let rules = self.gentle.as_ref()?.children.workflow().orchestrator();
+        let (told, losses) = self.told;
+        let forgot = !rules.is_empty() && losses != self.pi.losses;
+        self.told = (Some(rules), self.pi.losses);
+        let had = self.pi.log.has_rules;
+        let knows = match told {
+            Some(told) => told == rules && !forgot,
+            // A conversation that goes on can still have some.
+            None => rules.is_empty() && !had,
+        };
+        if knows {
+            return None;
+        }
+        if had == rules.is_empty() {
+            self.pi.has_rules(!had);
+        }
+        Some(match rules {
+            "" => "The rules given before from the user's profile no longer hold.".into(),
+            rules => format!(
+                "From the user's profile, and instead of any other given before from it, until \
+                told otherwise:\n\n{rules}"
+            ),
+        })
     }
 
     fn command(&mut self, mut command: Value) -> Result<()> {
@@ -1241,6 +1276,7 @@ impl Host {
         }
         (self.child, self.link) = (Some(child), link);
         self.agent = agent;
+        self.told.0 = None;
         self.agent.started(&mut self.pi, &mut self.link);
         self.pi.reply(reply, Ok(json!({"cancelled": false})));
         if let Some(notice) = notice {

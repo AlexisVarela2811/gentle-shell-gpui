@@ -240,6 +240,11 @@ pub(super) fn named(name: &str, config: &Path) -> Result<Option<Profile>, String
     Ok(take(&mut file, drops, store, name, CHOSEN))
 }
 
+/// The user's profiles, when they can be read.
+pub(super) fn file(config: &Path) -> Option<ProfilesFile> {
+    load(config).ok()?.map(|(file, ..)| file)
+}
+
 fn load(config: &Path) -> Result<Option<(ProfilesFile, Drops, PathBuf)>, String> {
     let store = config.join("profiles.json");
     let text = match std::fs::read_to_string(&store) {

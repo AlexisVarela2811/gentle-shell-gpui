@@ -26,6 +26,7 @@ use super::profile::{self, Profile};
 use super::roles::{self, Choice, Places, Role, Runner};
 use super::subagents::Task;
 use super::tools::{CANCEL_AGENT, RUN_AGENT, WAIT_AGENT, text};
+use super::workflow::Workflow;
 use super::{Options, agy, claude, engine, trust, uuid};
 use crate::remote::write_private;
 use crate::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiMethod, UiRequest};
@@ -367,6 +368,14 @@ impl Children {
         }
     }
 
+    /// How the session's profile has the work done.
+    pub fn workflow(&self) -> Workflow {
+        let places = self.places();
+        let profile = self.profile(&places).ok().flatten();
+        let name = profile.and_then(|profile| profile.name);
+        Workflow::of(name.as_deref(), &places.config)
+    }
+
     fn profile(&self, places: &Places) -> Result<Option<Profile>, String> {
         match &self.profile {
             Some(profile) => profile.clone().map(Some),
@@ -395,10 +404,17 @@ impl Children {
         };
         let places = self.places();
         let profile = self.profile(&places);
-        let role = match roles::resolve(&role, asked, session, &profile, &places) {
+        let mut role = match roles::resolve(&role, asked, session, &profile, &places) {
             Ok(role) => role,
             Err(error) => return server.answer(&call, text(&error), true),
         };
+        let workflow = self.workflow();
+        if let Some(why) = workflow.refuses(&role.name, &task) {
+            return server.answer(&call, text(why), true);
+        }
+        if let Some(rules) = workflow.role(&role.name) {
+            role.prompt += &format!("\n\n{rules}");
+        }
         let id = format!("agent-{}", &uuid()[..8]);
         let mut shown = Task::new(&id, &role.name, None, Some(&task));
         shown.is_ours();

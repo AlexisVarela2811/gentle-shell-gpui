@@ -41,6 +41,7 @@ mod subagents;
 mod tools;
 mod tools_host;
 mod trust;
+mod workflow;
 
 pub use log::last_agent;
 pub use login::changed as sign_in_changed;

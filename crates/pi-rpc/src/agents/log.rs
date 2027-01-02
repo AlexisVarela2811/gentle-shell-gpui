@@ -27,6 +27,8 @@ const COST: &str = "gentle-agent.cost";
 const CONTEXT: &str = "gentle-agent.context";
 /// The permission mode the user chose, in Gentle Shell's names; the same way.
 const MODE: &str = "gentle-agent.mode";
+/// Our entry that says whether the agent has rules of the profile.
+const RULES: &str = "gentle-agent.profile-rules";
 
 /// What the messages of a session add up to.
 #[derive(Default)]
@@ -66,6 +68,8 @@ pub(super) struct Log {
     pub chosen_mode: Option<String>,
     /// The last entry that says the session's profile: its kind and data.
     pub profile: Option<(String, Value)>,
+    /// Whether the agent was told rules of a profile that still hold.
+    pub has_rules: bool,
     /// The model that last answered.
     pub last_model: Option<String>,
     pub totals: Totals,
@@ -98,6 +102,7 @@ impl Log {
             chosen_effort: None,
             chosen_mode: None,
             profile: None,
+            has_rules: false,
             last_model: None,
             totals: Totals::default(),
             own_cost: 0.0,
@@ -217,6 +222,12 @@ impl Log {
             }
             Some("custom") if entry["customType"] == CONTEXT => {
                 self.totals.context = entry["data"]["tokens"].as_u64();
+            }
+            Some("custom") if entry["customType"] == RULES => {
+                // Another agent's says nothing of what this one was told.
+                if entry["data"]["kind"] == self.kind {
+                    self.has_rules = entry["data"]["hold"] == true;
+                }
             }
             Some("custom") if entry["customType"] == MODE => {
                 self.chosen_mode = text(&entry["data"]["mode"]);
@@ -378,6 +389,11 @@ impl Log {
     pub fn profile_is(&mut self, profile: &profile::Profile) -> Result<()> {
         let record = profile.record(self.profile.as_ref());
         self.custom(profile::RECORD, record)
+    }
+
+    /// Whether the agent has rules of the profile from now on.
+    pub fn rules(&mut self, hold: bool) -> Result<()> {
+        self.custom(RULES, json!({"kind": self.kind, "hold": hold}))
     }
 
     /// The user chose the permission mode `mode`.

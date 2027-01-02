@@ -24,6 +24,7 @@ mod stand_in;
 mod super_yolo;
 mod tools_host;
 mod trust;
+mod workflow;
 
 /// Not a test: the translator, when a test starts this program as one.
 #[test]
