@@ -1384,6 +1384,10 @@ const sessionName = (machine, id) => {
   return session ? sessionTitle(session) : ui('this_session');
 };
 
+// The session just closed from its conversation, by its `key`, until the next
+// Command center: its card isn't opened again there. Its machine may still list it.
+let justClosed = null;
+
 // Leave this screen for the one it was opened from.
 function goBack() {
   if (history.state?.from) history.back();
@@ -3492,6 +3496,8 @@ export function center(was) {
   };
   const screenOf = centerScreen;
   cards = globalThis.history?.state?.cards || [];
+  if (cards.length && key(cards[0].machine, cards[0].session) === justClosed) openCards([]);
+  justClosed = null;
   if (cards.length) {
     // Back from a conversation opened in it: the card as it was.
     const { machine, session, agent, one } = cards.at(-1);
@@ -5625,6 +5631,7 @@ export function conversation(machineId, sessionId) {
       await request('api/close', { machine: machineId, session: sessionId });
       if (left) return;
       sheet.close();
+      justClosed = key(machineId, sessionId);
       goBack();
     });
   }
