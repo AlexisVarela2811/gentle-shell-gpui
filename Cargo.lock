@@ -2597,6 +2597,7 @@ dependencies = [
  "webview2-com",
  "wgpu",
  "windows 0.62.2",
+ "windows-registry",
  "wry",
  "x11rb",
  "zip",
