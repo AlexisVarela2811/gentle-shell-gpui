@@ -24,15 +24,16 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How much of gentle-ai's output an error shows.
 const OUTPUT_LINES: usize = 20;
 
-/// Generates the base in `destination`, an existing empty folder, and returns
-/// where it is, by its real path. A failed run removes its folder. With
-/// `setup` Engram also sets itself up for Claude, which takes the network: when
-/// that run fails, the base is made without it, in a new folder beside
-/// `destination`. Blocks until gentle-ai ends.
+/// Generates the base with `persona` in `destination`, an existing empty
+/// folder, and returns where it is, by its real path. A failed run removes its
+/// folder. With `setup` Engram also sets itself up for Claude, which takes the
+/// network: when that run fails, the base is made without it, in a new folder
+/// beside `destination`. Blocks until gentle-ai ends.
 pub fn base(
     gentle_ai: &GentleAi,
     engram: Option<&Path>,
     setup: bool,
+    persona: &str,
     destination: &Path,
 ) -> Result<PathBuf> {
     let engram = engram
@@ -51,7 +52,7 @@ pub fn base(
         );
     }
     let generate = |setup, home: &Path| {
-        run(gentle_ai, Some(engram), setup, home).map_err(|error| {
+        run(gentle_ai, Some((engram, persona)), setup, home).map_err(|error| {
             match std::fs::remove_dir_all(home) {
                 Ok(()) => error,
                 Err(kept) => anyhow!("{error}\nCouldn't remove {}: {kept}", home.display()),
@@ -75,16 +76,16 @@ pub fn base(
     Ok(home)
 }
 
-/// Has gentle-ai generate the base in `home`, an empty folder, with `engram`;
-/// or, without one, only install Engram. With `setup`, Engram's own for Claude
-/// runs too.
+/// Has gentle-ai generate the base in `home`, an empty folder, with an Engram
+/// and a persona; or, without them, only install Engram. With `setup`, Engram's
+/// own for Claude runs too.
 pub(super) fn run(
     gentle_ai: &GentleAi,
-    engram: Option<&Path>,
+    with: Option<(&Path, &str)>,
     setup: bool,
     home: &Path,
 ) -> Result<()> {
-    let (components, timeout, purpose): (&[&str], _, _) = match engram {
+    let (components, timeout, purpose): (&[&str], _, _) = match with {
         Some(_) => (
             &["persona", "engram", "skills", "permissions"],
             if setup { SETUP_TIMEOUT } else { TIMEOUT },
@@ -109,6 +110,7 @@ pub(super) fn run(
             "antigravity",
         ])
         .args(components.iter().flat_map(|name| ["--component", name]))
+        .args(with.iter().flat_map(|(_, persona)| ["--persona", persona]))
         .current_dir(&run)
         .env("PATH", crate::child_path())
         .env("HOME", home)
@@ -126,8 +128,8 @@ pub(super) fn run(
         .env("GENTLE_AI_NO_SELF_UPDATE", "1")
         .stdin(Stdio::null())
         .stderr(stderr);
-    match engram {
-        Some(engram) => command
+    match with {
+        Some((engram, _)) => command
             .env("GENTLE_AI_ENGRAM_BIN", engram)
             .env("GENTLE_AI_TODO_HOST", "gpui"),
         // The user's own would keep it from installing, or have Go build it.
@@ -218,6 +220,7 @@ mod tests {
                 &self.gentle_ai,
                 Some(Path::new("/opt/engram")),
                 false,
+                "neutral",
                 &self.base,
             )
         }
@@ -297,7 +300,7 @@ mod tests {
         assert_eq!(
             stand_in.recorded("args"),
             "install\n--agent\nclaude-code\n--agent\nantigravity\n--component\npersona\n\
-             --component\nengram\n--component\nskills\n--component\npermissions\n"
+             --component\nengram\n--component\nskills\n--component\npermissions\n--persona\nneutral\n"
         );
         let value = |name: &str| {
             let variables = stand_in.recorded("variables");
@@ -343,7 +346,7 @@ mod tests {
         std::fs::create_dir(&home).unwrap();
         run(
             &stand_in.gentle_ai,
-            Some(Path::new("/opt/engram")),
+            Some((Path::new("/opt/engram"), "gentleman")),
             true,
             &home,
         )
@@ -413,9 +416,15 @@ mod tests {
     fn a_missing_engram_is_an_error() {
         let stand_in = StandIn::new("records");
         assert_eq!(
-            base(&stand_in.gentle_ai, None, false, &stand_in.base)
-                .unwrap_err()
-                .to_string(),
+            base(
+                &stand_in.gentle_ai,
+                None,
+                false,
+                "gentleman",
+                &stand_in.base
+            )
+            .unwrap_err()
+            .to_string(),
             "The harness needs Engram, and none was found. Install Engram and try again."
         );
         assert_eq!(
@@ -455,6 +464,7 @@ mod tests {
             &found.gentle_ai,
             found.engram.as_deref(),
             found.engram_setup,
+            found.persona,
             &destination,
         )
         .unwrap();

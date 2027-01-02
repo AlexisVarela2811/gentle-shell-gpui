@@ -137,7 +137,11 @@ fn claude(
         .map_err(|error| anyhow!("Claude: {error}"))?;
     // The persona block leaves the tone to the active output style. That one
     // is a setting of the user's, so its text goes with the instructions.
-    let style = read(&home.join("output-styles").join("gentleman.md"))?;
+    // gentle-ai only writes the one of the persona it was given.
+    let settings = json(&home.join("settings.json"))?;
+    let style = settings["outputStyle"].as_str().unwrap_or("Gentleman");
+    let style = format!("{}.md", style.to_lowercase());
+    let style = read(&home.join("output-styles").join(style))?;
     let style = style
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---\n"))
@@ -153,7 +157,6 @@ fn claude(
     write_json(&out.join("mcp.json"), &json!({ "mcpServers": servers }))?;
 
     let path = home.join("settings.json");
-    let settings = json(&path)?;
     let mut hooks = settings
         .get("hooks")
         .cloned()
@@ -601,6 +604,32 @@ mod tests {
                 "gentle-ai"
             );
         }
+    }
+
+    /// gentle-ai only writes the output style of the persona it was given.
+    #[test]
+    fn claude_gets_the_output_style_of_the_persona() {
+        let (_dir, base, out) = generated(base_5_4_0);
+        let home = base.join(".claude");
+        std::fs::remove_file(home.join("output-styles").join("gentleman.md")).unwrap();
+        write(
+            &base,
+            ".claude/output-styles/neutral.md",
+            "---\nname: Neutral\n---\n\n# Neutral Output Style\n",
+        );
+        let path = home.join("settings.json");
+        let mut settings = json(&path).unwrap();
+        settings["outputStyle"] = json!("Neutral");
+        write_json(&path, &settings).unwrap();
+
+        let program = Path::new(GENTLE_AI);
+        build(&base, &out, program, program, Path::new(ENGRAM), &[]).unwrap();
+        let prompt = read(&out, "claude/prompt.md");
+        assert!(
+            prompt.contains("\n\n# Neutral Output Style\n\n"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Gentleman Output Style"), "{prompt}");
     }
 
     /// gentle-ai has Claude delegate to subagents of its own, by a table of

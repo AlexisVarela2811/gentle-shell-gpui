@@ -153,7 +153,7 @@ mod tests {
         let mut user = None;
         let mut overlay: &[(&str, &str)] = &[];
         type Change = fn(&mut StandIn, &mut Option<&Path>, &mut &[(&str, &str)]);
-        let changes: [(&str, Change); 12] = [
+        let changes: [(&str, Change); 13] = [
             ("nothing generated yet", |_, _, _| {}),
             ("gentle-ai's version", |s, _, _| {
                 s.binaries.gentle_ai.version = "5.4.0".into();
@@ -169,6 +169,7 @@ mod tests {
             ("what Engram's setup needs", |s, _, _| {
                 s.binaries.engram_setup = true;
             }),
+            ("the persona", |s, _, _| s.binaries.persona = "neutral"),
             ("the hooks' gentle-ai", |_, user, _| {
                 *user = Some(Path::new("/my/gentle-ai"));
             }),

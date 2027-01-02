@@ -344,6 +344,7 @@ impl StandIn {
                 engram: Some("/opt/engram".into()),
                 design: None,
                 engram_setup: false,
+                persona: "gentleman",
             },
             dir,
         }

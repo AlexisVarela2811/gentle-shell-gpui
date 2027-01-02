@@ -60,6 +60,7 @@ pub fn update(
             &binaries.gentle_ai,
             binaries.engram.as_deref(),
             binaries.engram_setup,
+            binaries.persona,
             &base,
         )?;
         let engram = binaries
@@ -116,6 +117,7 @@ fn made_with(binaries: &Binaries, user: Option<&Path>, overlay: &[(&str, &str)])
         "designSkillsSha256": binaries.design.as_ref().map(|skills| &skills.sha256),
         "hooksGentleAi": text(hooks(binaries, user)),
         "engramSetup": binaries.engram_setup,
+        "persona": binaries.persona,
         "overlay": overlay,
     });
     format!("{record:#}\n")

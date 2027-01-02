@@ -31,6 +31,19 @@ pub struct Binaries {
     pub design: Option<DesignSkills>,
     /// Whether there is all that Engram needs to set itself up for Claude.
     pub engram_setup: bool,
+    /// The persona the user chose for Gentle Shell, as gentle-ai names it.
+    pub persona: &'static str,
+}
+
+/// The persona chosen in `config`, Gentle Shell's config folder. All the
+/// projects share the harness, so a project's own choice isn't in it.
+fn persona(config: &Path) -> &'static str {
+    let chosen = std::fs::read(config.join("persona.json")).ok();
+    let chosen = chosen.and_then(|file| serde_json::from_slice::<serde_json::Value>(&file).ok());
+    match chosen.as_ref().and_then(|chosen| chosen["mode"].as_str()) {
+        Some("neutral") => "neutral",
+        _ => "gentleman",
+    }
 }
 
 /// Gentle Design's skill and the one it reads. They come with gentle-pi:
@@ -65,6 +78,7 @@ pub fn find(cwd: &Path) -> Result<Binaries> {
             .iter()
             .all(|name| crate::find_program(name).is_some())
             && crate::agents::bash().is_ok(),
+        persona: persona(&crate::home::this_computer_homes().config),
     })
 }
 
@@ -509,6 +523,21 @@ mod tests {
         let spec = dir.spec("bin/gentle-shell", None);
         dir.write("runtime/engram-3.7.2/engram", "");
         assert_eq!(engram(None, &spec, false), None);
+    }
+
+    #[test]
+    fn the_persona_is_the_one_chosen_for_gentle_shell() {
+        let dir = TempDir::new();
+        assert_eq!(persona(&dir.0), "gentleman");
+        for (file, expected) in [
+            (r#"{"mode": "neutral"}"#, "neutral"),
+            (r#"{"mode": "gentleman"}"#, "gentleman"),
+            (r#"{"mode": "another"}"#, "gentleman"),
+            ("not json", "gentleman"),
+        ] {
+            dir.write("persona.json", file);
+            assert_eq!(persona(&dir.0), expected, "{file}");
+        }
     }
 
     /// They may be missing from the PATH.
