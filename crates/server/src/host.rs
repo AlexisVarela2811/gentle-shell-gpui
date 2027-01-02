@@ -628,8 +628,8 @@ pub fn hello(terminals: bool) -> Value {
     hello["intercom"] = json!(true);
     // It says what its desktop app wears (wire::supports_theme).
     hello["theme"] = json!(true);
-    // It takes `hold` from a tab left on a sleeping session
-    // (wire::supports_hold).
+    // It takes `hold` from a client with a tab on one of its sessions
+    // (wire::supports_hold): the idle sweep skips it while the client is here.
     hello["holdsAsleep"] = json!(true);
     // It runs sessions on other agents (wire::supports_agents).
     hello["agents"] = json!(true);
@@ -1446,7 +1446,8 @@ struct Client {
     number: u64,
     connection: Arc<Connection>,
     attached: Vec<Attachment>,
-    /// The sleeping sessions its tabs are on without being attached (`hold`).
+    /// The sessions its tabs are on (`hold`), awake or asleep: the idle
+    /// sweep skips them while this client is connected.
     held: HashSet<String>,
     /// It read or set the idle timeout, as the desktop app does on connecting,
     /// and `close_asleep`, which only an app that sends `hold` knows.
@@ -1698,7 +1699,7 @@ impl State {
     }
 
     /// Whether a client is on session `id`: attached to it, or with a tab on
-    /// it left asleep (`hold`).
+    /// it (`hold`).
     fn followed(&self, id: &str) -> bool {
         self.clients.iter().any(|client| {
             client.held.contains(id) || client.attached.iter().any(|a| a.session == id)
@@ -1736,7 +1737,8 @@ impl State {
     }
 
     /// Whether session `id` is quiet and has no busy work, and during an
-    /// automatic sweep whether its idle time exceeds the effective timeout.
+    /// automatic sweep whether its idle time exceeds the effective timeout
+    /// and no client holds it.
     fn may_hibernate(
         &mut self,
         launching: &HashMap<String, String>,
@@ -1745,6 +1747,11 @@ impl State {
     ) -> Result<(), String> {
         if launching.values().any(|session| session == id) {
             return Err("that session is starting a bot assignment".into());
+        }
+        // Only the sweep leaves a held session alone: an explicit `hibernate`
+        // still sleeps it.
+        if sweep && self.clients.iter().any(|client| client.held.contains(id)) {
+            return Err("that session is held by a connected client".into());
         }
         let (timeout, stopping) = (self.sweep_timeout(), self.stopping);
         let session = self.session(id).ok_or(NO_SESSION)?;
@@ -3088,10 +3095,7 @@ impl Server {
             DeviceMessage::Hold { session } => {
                 let mut state = self.state.lock().unwrap();
                 state.session(&session).ok_or(NO_SESSION)?;
-                // Attached, it is on it already.
-                if let Some(client) = state.client(number)
-                    && !client.attached.iter().any(|a| a.session == session)
-                {
+                if let Some(client) = state.client(number) {
                     client.held.insert(session);
                 }
                 Ok(None)
@@ -4619,12 +4623,18 @@ impl Server {
     }
 
     /// Observe replies even from agents without attached clients, whether
-    /// or not automatic hibernation is enabled. No shared state or other
-    /// session's wake lock is held during an agent probe.
+    /// or not automatic hibernation is enabled. A session any client holds
+    /// is left awake. No shared state or other session's wake lock is held
+    /// during an agent probe.
     fn sweep_idle(self: &Arc<Self>) {
         let due: Vec<_> = {
             let mut state = self.state.lock().unwrap();
             let timeout = state.sweep_timeout();
+            let held: HashSet<String> = state
+                .clients
+                .iter()
+                .flat_map(|client| client.held.iter().cloned())
+                .collect();
             state
                 .sessions
                 .iter_mut()
@@ -4632,6 +4642,7 @@ impl Server {
                     session.sync_work();
                     let backed_off = session.work.skip_probe();
                     (!backed_off
+                        && !held.contains(&session.id)
                         && session.idle_past(timeout)
                         && session.hibernate_refusal().is_none())
                     .then(|| session.id.clone())
@@ -5857,15 +5868,20 @@ impl Server {
     fn detach(&self, number: u64, session: &str) -> Result<Option<Value>, String> {
         let mut state = self.state.lock().unwrap();
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
-        // Its tab was only on it, asleep: nothing was sent that must end.
-        if client.held.remove(session) {
-            return Ok(None);
-        }
-        let at = client
+        // Its tab was only on it, awake or asleep: nothing was sent that
+        // must end.
+        let held = client.held.remove(session);
+        let Some(at) = client
             .attached
             .iter()
             .position(|attachment| attachment.session == session)
-            .ok_or(NOT_ATTACHED)?;
+        else {
+            return if held {
+                Ok(None)
+            } else {
+                Err(NOT_ATTACHED.into())
+            };
+        };
         client.attached.remove(at);
         Ok(Some(wire::detached(session, "the client detached")))
     }
@@ -5963,10 +5979,6 @@ impl Server {
         // made: a hibernate never slips between the two.
         let gate = self.wake_gate(session)?;
         let _attaching = gate.lock().unwrap();
-        // Attached, it is no longer only held.
-        if let Some(client) = self.state.lock().unwrap().client(number) {
-            client.held.remove(session);
-        }
         self.wake_locked(number, session, None)?;
         let mut state = self.state.lock().unwrap();
         let change = state.session(session).and_then(|s| s.change.as_ref());
@@ -7043,6 +7055,121 @@ mod tests {
         assert_eq!(background.len(), 1, "its subagent is told apart");
         let other = said("agents_update", json!([a]));
         assert_eq!(note_jobs(&mut background, &other), None);
+    }
+
+    /// A hold counts for the idle sweep even from a client attached to the
+    /// session, and `detach` releases the hold and the attachment together;
+    /// an explicit `hibernate` is not refused for a held session.
+    #[test]
+    fn a_hold_from_an_attached_client_counts_for_the_sweep_and_detach_releases_it() {
+        #[cfg(unix)]
+        let server = test_server("hold-sweep", None);
+        #[cfg(not(unix))]
+        let server = test_server("hold-sweep");
+        server.restore_hibernated(
+            &Saved {
+                id: "work".into(),
+                title: "work".into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                agent: None,
+                bot_id: None,
+                hibernated: true,
+                asleep_since: None,
+                permissions: Permissions::default(),
+                profile: None,
+                interrupted: false,
+            },
+            PathBuf::new(),
+            None,
+        );
+        let (client, _hello, task) = join(&server, Via::Local);
+        let deadline = Instant::now() + HELLO_DEADLINE;
+        let number = loop {
+            let listed = server
+                .state
+                .lock()
+                .unwrap()
+                .clients
+                .first()
+                .map(|client| client.number);
+            if let Some(number) = listed {
+                break number;
+            }
+            assert!(Instant::now() < deadline, "the client was never listed");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        // Attached already, as a tab that reconnected on it is.
+        {
+            let mut state = server.state.lock().unwrap();
+            let client = state.client(number).unwrap();
+            client.attached.push(Attachment {
+                session: "work".into(),
+                number: 1,
+                pending: Pending::default(),
+                paging: None,
+                forwarding: None,
+            });
+        }
+        client.send(&wire::hold("work")).unwrap();
+        // Its `list` is answered after the hold was handled.
+        client.send(&json!({"type": "list"})).unwrap();
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap()["type"],
+            "sessions"
+        );
+        let launching = HashMap::new();
+        {
+            let mut state = server.state.lock().unwrap();
+            let client = state.client(number).unwrap();
+            assert!(
+                client.held.contains("work"),
+                "the hold was ignored while attached"
+            );
+            assert_eq!(
+                state.may_hibernate(&launching, "work", true),
+                Err("that session is held by a connected client".into())
+            );
+            // Explicit hibernate is not refused for a held session.
+            assert_eq!(state.may_hibernate(&launching, "work", false), Ok(()));
+        }
+        // One detach releases the hold and the attachment, answering as
+        // detaching an attachment does.
+        client.send(&wire::detach("work")).unwrap();
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+            wire::detached("work", "the client detached")
+        );
+        {
+            let mut state = server.state.lock().unwrap();
+            let client = state.client(number).unwrap();
+            assert!(!client.held.contains("work"), "the hold stayed");
+            assert!(client.attached.is_empty(), "the attachment stayed");
+            assert_eq!(
+                state.may_hibernate(&launching, "work", true),
+                Err("that session is no longer due to hibernate".into())
+            );
+        }
+        // A client that only held the session lets go of it without an answer;
+        // a second detach is refused.
+        client.send(&wire::hold("work")).unwrap();
+        client.send(&wire::detach("work")).unwrap();
+        client.send(&wire::detach("work")).unwrap();
+        let error = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+        assert_eq!(error["type"], "error", "{error}");
+        assert_eq!(
+            error["message"],
+            "this client is not attached to that session"
+        );
+        {
+            let mut state = server.state.lock().unwrap();
+            let client = state.client(number).unwrap();
+            assert!(!client.held.contains("work"), "the hold stayed");
+        }
+        drop(client);
+        task.join().unwrap();
+        let _ = std::fs::remove_dir_all(server.dir());
     }
 
     #[test]

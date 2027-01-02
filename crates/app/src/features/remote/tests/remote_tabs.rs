@@ -442,9 +442,10 @@ fn a_hidden_tab_left_asleep_holds_its_session_until_it_closes(cx: &mut TestAppCo
     assert_eq!(server.seen("detach", cx), [wire::detach(SESSION)]);
 }
 
-/// One hold per connection, however its lists come, and none for a session
-/// that is gone. The attach to `s2` is a wire barrier: what the lists before
-/// it made the app send arrives first.
+/// One hold per connection for each followed session, however its lists come,
+/// and none for a session that is gone; a tab that starts following after the
+/// listing is held too. The attach to `s2` is a wire barrier: what the lists
+/// before it made the app send arrives first.
 #[gpui_kit::test]
 fn a_hidden_tab_holds_its_session_once_and_not_when_it_is_gone(cx: &mut TestAppContext) {
     let scratch = Scratch::new("tabs-hold-once");
@@ -484,13 +485,76 @@ fn a_hidden_tab_holds_its_session_once_and_not_when_it_is_gone(cx: &mut TestAppC
         server.seen("hold", cx)
     };
     let list = |title: &str| vec![hibernated(SESSION, "agent"), session("s2", title)];
-    assert_eq!(held([list("one"), list("two")], cx), [wire::hold(SESSION)]);
-    assert_eq!(
-        held([list("three"), list("four")], cx),
-        [wire::hold(SESSION)]
-    );
+    let both = [wire::hold(SESSION), wire::hold("s2")];
+    assert_eq!(held([list("one"), list("two")], cx), both);
+    assert_eq!(held([list("three"), list("four")], cx), both);
     let gone = |title: &str| vec![session("s2", title)];
-    assert!(held([gone("five"), gone("six")], cx).is_empty());
+    assert_eq!(held([gone("five"), gone("six")], cx), [wire::hold("s2")]);
+}
+
+/// An awake hidden tab's session is held on each connection, whether the tab
+/// was already following when it connected or starts after the listing; a
+/// later list neither holds nor attaches it again, sessions no tab follows
+/// are not held, and closing the tab tells the server it went.
+#[gpui_kit::test]
+fn an_awake_hidden_tab_holds_its_session_once_per_connection(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-hold-awake");
+    let (machine, _other, _server, cx) = paired(
+        &scratch,
+        vec![session(SESSION, "agent"), session("s2", "other")],
+        cx,
+    );
+    let connect = |title: &str, cx: &mut VisualTestContext| {
+        let (near, far) = super::agents::pair();
+        let list = vec![session(SESSION, title), session("s2", "other")];
+        let mut server = Server::serve_with_list(far, None);
+        let hello = json!({"type": "hello", "version": 1, "holdsAsleep": true});
+        cx.update(|_, cx| crate::features::remote::reconnect(&machine, Some(near), &hello, cx));
+        until(cx, "the list request", |cx| {
+            !server.seen("list", cx).is_empty()
+        });
+        server.send(wire::sessions(&list));
+        until(cx, "the listing", |cx| listed(cx).len() == 2);
+        server
+    };
+    let mut first = connect("first", cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the hold and attach", |cx| {
+        !first.seen("hold", cx).is_empty() && !first.seen("attach", cx).is_empty()
+    });
+    // Past the wait for a list that never comes; the late list neither holds
+    // nor attaches the tab again.
+    cx.executor().advance_clock(Duration::from_secs(5));
+    first.send(wire::sessions(&[
+        session(SESSION, "again"),
+        session("s2", "other"),
+    ]));
+    until(cx, "the late list", |cx| {
+        listed(cx)
+            .first()
+            .is_some_and(|(_, title)| title == "again")
+    });
+    drop(tab);
+    cx.update(|_, _| ());
+    until(cx, "the detach", |cx| !first.seen("detach", cx).is_empty());
+    assert_eq!(first.seen("hold", cx), [wire::hold(SESSION)]);
+    assert_eq!(first.seen("attach", cx), [wire::paged_attach(SESSION)]);
+    assert_eq!(first.seen("detach", cx), [wire::detach(SESSION)]);
+
+    // A new connection holds the new tab's session once as well.
+    let mut second = connect("second", cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the second hold", |cx| {
+        !second.seen("hold", cx).is_empty()
+    });
+    assert_eq!(second.seen("hold", cx), [wire::hold(SESSION)]);
+    assert_eq!(second.seen("attach", cx), [wire::paged_attach(SESSION)]);
+    drop(tab);
+    cx.update(|_, _| ());
+    until(cx, "the second detach", |cx| {
+        !second.seen("detach", cx).is_empty()
+    });
+    assert_eq!(second.seen("detach", cx), [wire::detach(SESSION)]);
 }
 
 /// A list that comes after the wait for it doesn't hold the session again.

@@ -15,9 +15,11 @@
 //!   stays asleep before the server closes it (`0`: never).
 //! - To a server whose `hello` says `"holdsAsleep": true`
 //!   ([`supports_hold`]), `{"type":"hold","session":"…"}`: a tab of this
-//!   client is on that session, left asleep instead of attached, so the server
-//!   doesn't close it for sleeping too long. It lasts until the client
-//!   attaches, sends `detach`, or its connection ends.
+//!   client is on that session, awake or asleep, so the server's idle sweep
+//!   leaves it running and doesn't close it for sleeping too long while the
+//!   client is connected; an explicit `hibernate` still sleeps it. The app
+//!   sends it once per connection for every session a tab of it follows. It
+//!   lasts until the client sends `detach` or its connection ends.
 //! - To a headless server whose `hello` says `"botDefinitions": true`
 //!   ([`supports_bot_definitions`]), the machine's owner may send
 //!   `{"type":"bot_create","id":"…","bot":{"name":"…","instructions":"…","cwd":"…"}}`
@@ -657,7 +659,8 @@ pub enum DeviceMessage {
         id: String,
         seconds: Option<u64>,
     },
-    /// A tab of the client is on this sleeping session, not attached.
+    /// A tab of the client is on this session, awake or asleep: the idle sweep
+    /// skips it while the client is connected.
     Hold {
         session: String,
     },
@@ -3105,12 +3108,14 @@ pub fn close_asleep_value(id: &str, seconds: u64) -> Value {
     json!({"type": "close_asleep", "id": id, "seconds": seconds})
 }
 
-/// Whether the server takes `hold`.
+/// Whether the server takes `hold`: a tab of a client is on a session, awake
+/// or asleep, so the idle sweep skips it while the client is connected.
 pub fn supports_hold(hello: &Value) -> bool {
     hello["holdsAsleep"] == true
 }
 
-/// `hold`, from a client: a tab of it is on session `session`, left asleep.
+/// `hold`, from a client: a tab of it is on session `session`, awake or asleep,
+/// so the server's idle sweep skips it while the client is connected.
 pub fn hold(session: &str) -> Value {
     json!({"type": "hold", "session": session})
 }

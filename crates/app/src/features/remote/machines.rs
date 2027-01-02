@@ -133,7 +133,8 @@ pub struct Machine {
     /// The same, for how long a session stays asleep before its server
     /// closes it.
     pub(crate) close_asleep: Option<IdleTimeout>,
-    /// Its server takes `hold`, from a tab left on a sleeping session.
+    /// Its server takes `hold`: a tab of this client on a session keeps it
+    /// awake while connected.
     holds_asleep: bool,
     pub(crate) bots: BotInventory,
     assignments_supported: bool,
@@ -970,10 +971,11 @@ impl Machine {
         self.sessions_listed += 1;
     }
 
-    /// Reattach only followers waiting for the list. A sleeping session
-    /// must stay deferred even when attaching would undo a pending close.
+    /// Hold every following tab still listed on this connection, then
+    /// reattach the ones waiting for the list. A sleeping session must stay
+    /// deferred even when attaching would undo a pending close.
     fn reattach_waiting(&mut self) {
-        let Some(connection) = &self.connection else {
+        let Some(connection) = self.connection.clone() else {
             return;
         };
         for follower in &mut self.followers {
@@ -981,6 +983,14 @@ impl Machine {
                 continue;
             };
             let id = session.session();
+            let listed = self.sessions.iter().any(|listed| listed.id == id)
+                || self.closed.iter().any(|(closed, _)| closed == id);
+            // Told once per connection: awake or asleep, its server leaves
+            // the session running while this tab is open. One it no longer
+            // lists is gone.
+            if self.holds_asleep && listed {
+                session.hold(connection.clone());
+            }
             let deferred = match follower.attachment {
                 Attachment::AwaitingList => listed_asleep(&self.sessions, &self.closed, id),
                 Attachment::Deferred => true,
@@ -988,14 +998,6 @@ impl Machine {
             };
             if deferred {
                 follower.attachment = Attachment::Deferred;
-                // Not attached, its server can't see the tab: told, it
-                // doesn't close the session for sleeping too long. One it no
-                // longer lists is gone.
-                let listed = self.sessions.iter().any(|listed| listed.id == id)
-                    || self.closed.iter().any(|(closed, _)| closed == id);
-                if self.holds_asleep && listed {
-                    session.hold(connection.clone());
-                }
             } else {
                 session.attach(connection.clone());
                 follower.attachment = Attachment::Sent;
@@ -3909,6 +3911,11 @@ pub fn follow(
     let attachment = match &machine.connection {
         Some(connection) => {
             follower.attach(connection.clone());
+            // Told once on this connection: its server leaves the session
+            // running while the tab is on it.
+            if machine.holds_asleep {
+                follower.hold(connection.clone());
+            }
             Attachment::Sent
         }
         None => {

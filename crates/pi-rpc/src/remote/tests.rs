@@ -1602,6 +1602,67 @@ mod remote_session {
         changes_attachment(true);
     }
 
+    /// A tab's `hold` goes once per connection while it follows, attached or
+    /// not; a new connection holds it again, a resync's detach takes it
+    /// again, and once the tab stops following nothing is held, while a tab
+    /// that only held the session still tells the host it went.
+    #[test]
+    fn a_tab_holds_its_session_once_per_connection_and_a_resync_takes_it_again() {
+        let temp = TempDir::new("session-hold");
+        let (host, listener, client, served) = both_with(&temp, LIMITS);
+        let client = Arc::new(client);
+        let (tab, _rx) = RemoteSession::new("s");
+        tab.attach(client.clone());
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        // Attached, it is still held: the idle sweep leaves it running.
+        tab.hold(client.clone());
+        assert_eq!(next(&served), relay::hold("s"));
+        // Once per connection: the request after a second hold is the next
+        // message the host hears.
+        tab.hold(client.clone());
+        let _pending = tab.request(json!({"type":"get_state"}));
+        assert_eq!(next(&served)["type"], "request");
+        // Attached again on the same connection, the hold was already told.
+        tab.attach(client.clone());
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        tab.hold(client.clone());
+        let _pending = tab.request(json!({"type":"get_state"}));
+        assert_eq!(next(&served)["type"], "request");
+        // The resync's detach releases the hold on the server; the tab takes
+        // it again, as it still follows the session.
+        let dropped = json!({"type":"error","session":"s","message":relay::RECORD_TOO_LARGE});
+        tab.deliver(&dropped);
+        assert_eq!(next(&served), relay::detach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::hold("s"));
+        // A new connection holds it once more.
+        let new = Arc::new(reconnect(&host, &listener, &device(&temp, "phone")).unwrap());
+        let peer = listener.connections().recv_blocking().unwrap();
+        tab.lost();
+        tab.attach(new.clone());
+        assert_eq!(next(&peer), relay::paged_attach("s"));
+        tab.hold(new.clone());
+        assert_eq!(next(&peer), relay::hold("s"));
+        // A tab that stopped following is not held, and its detach tells the
+        // host.
+        tab.detach();
+        assert_eq!(next(&peer), relay::detach("s"));
+        let held_on = new.clone();
+        tab.hold(new.clone());
+        // A tab that only held the session tells the host it went too.
+        let (held, _only) = RemoteSession::new("only");
+        held.hold(held_on);
+        assert_eq!(next(&peer), relay::hold("only"));
+        held.detach();
+        assert_eq!(next(&peer), relay::detach("only"));
+        assert!(
+            first_within(peer.incoming(), Duration::from_millis(200)).is_none(),
+            "held after it stopped following"
+        );
+    }
+
     /// The host answers some requests itself, before the snapshot its agent
     /// is still to give; a late answer to the previous attachment's is no one's.
     #[test]

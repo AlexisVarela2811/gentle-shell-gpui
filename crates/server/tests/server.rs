@@ -15648,6 +15648,109 @@ fn idle_sweep_retains_an_attachment_and_a_prompt_resumes_the_conversation() {
     );
 }
 
+/// A session a client holds is left awake by the idle sweep while that
+/// client is connected, held though not attached or held by the client
+/// attached to it; the hold released (`detach`), the next sweep sleeps it.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn idle_sweep_leaves_a_held_session_awake_until_its_client_lets_go() {
+    let scratch = Scratch::new("ishold");
+    let project = std::fs::canonicalize(scratch.0.join("project")).unwrap();
+    let client = scratch.client();
+    let holder = scratch.client();
+    assert_idle_timeout(&client, Some(1), 1);
+
+    // Held by a client that isn't attached to it.
+    let held = open_for_sweep(&client, &project);
+    attach_for_sweep(&client, &held);
+    client.send(&relay::detach(&held)).unwrap();
+    next(&client, "detached");
+    let pid = agent_pids(&scratch)
+        .last()
+        .cloned()
+        .expect("an agent started");
+    holder.send(&relay::hold(&held)).unwrap();
+    sweeps();
+    awake_for_sweep(&client, &held, "idle");
+    assert!(running(&pid), "the held session's agent stopped");
+
+    // Its hold gone, the next sweep sleeps it.
+    holder.send(&relay::detach(&held)).unwrap();
+    let asleep = entry_where(&client, &held, |entry| entry["hibernated"] == true);
+    assert_eq!(asleep["id"], held.as_str());
+    assert!(gone(&pid), "the released session's agent still runs");
+    client.send(&relay::close(&held)).unwrap();
+    until_listed(&client, &[]);
+
+    // Held by the client attached to it.
+    let attached = open_for_sweep(&client, &project);
+    attach_for_sweep(&client, &attached);
+    let pid = agent_pids(&scratch)
+        .last()
+        .cloned()
+        .expect("an agent started");
+    client.send(&relay::hold(&attached)).unwrap();
+    sweeps();
+    awake_for_sweep(&client, &attached, "idle");
+    assert!(running(&pid), "the attached held session's agent stopped");
+
+    // One detach lets go of both, idle now and attached to nobody: the sweep
+    // sleeps it.
+    client.send(&relay::detach(&attached)).unwrap();
+    next(&client, "detached");
+    let asleep = entry_where(&client, &attached, |entry| entry["hibernated"] == true);
+    assert_eq!(asleep["id"], attached.as_str());
+    assert!(gone(&pid), "the detached session's agent still runs");
+}
+
+/// Attaching a session the client holds does not let go of the hold: the
+/// sweep still leaves it awake. Once its `detach` releases both, the sweep
+/// sleeps it as an attached or idle session always could.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn attaching_a_held_session_keeps_its_hold() {
+    let scratch = Scratch::new("iholdattach");
+    let project = std::fs::canonicalize(scratch.0.join("project")).unwrap();
+    let client = scratch.client();
+    assert_idle_timeout(&client, Some(1), 1);
+    let session = open_for_sweep(&client, &project);
+    client.send(&relay::hold(&session)).unwrap();
+    attach_for_sweep(&client, &session);
+    let pid = agent_pids(&scratch)
+        .last()
+        .cloned()
+        .expect("an agent started");
+    sweeps();
+    awake_for_sweep(&client, &session, "idle");
+    assert!(running(&pid), "attaching cleared its hold");
+
+    client.send(&relay::detach(&session)).unwrap();
+    next(&client, "detached");
+    let asleep = entry_where(&client, &session, |entry| entry["hibernated"] == true);
+    assert_eq!(asleep["id"], session.as_str());
+    assert!(gone(&pid), "the detached session's agent still runs");
+}
+
+/// An explicit `hibernate` still puts a held session to sleep.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn an_explicit_hibernate_puts_a_held_session_to_sleep() {
+    let scratch = Scratch::new("iholdx");
+    let project = std::fs::canonicalize(scratch.0.join("project")).unwrap();
+    let client = scratch.client();
+    let session = open_for_sweep(&client, &project);
+    attach_for_sweep(&client, &session);
+    let pid = agent_pids(&scratch)
+        .last()
+        .cloned()
+        .expect("an agent started");
+    client.send(&relay::hold(&session)).unwrap();
+    quiet();
+    let entry = hibernated(&client, &session);
+    assert_eq!(entry["id"], session.as_str());
+    assert!(gone(&pid), "the explicit hibernate stopped nothing");
+}
+
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
 fn idle_sweep_skips_a_timed_out_agent_on_the_next_pass() {
@@ -16329,8 +16432,8 @@ fn close_asleep_works_with_the_idle_timeout_off() {
     until_listed(&client, &[&awake]);
 }
 
-/// A `hold` from a client attached already adds nothing: one `detach` lets go
-/// of the session.
+/// A `hold` from a client attached is registered too, and one `detach` lets go
+/// of both the hold and the attachment.
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
 fn a_hold_of_an_attached_session_ends_with_its_detach() {
