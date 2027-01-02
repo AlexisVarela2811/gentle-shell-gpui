@@ -1249,7 +1249,6 @@
   "session.permissions.mode_normal_description": "Pregunta antes de las acciones riesgosas",
   "session.permissions.mode_super_yolo": "Super YOLO",
   "session.permissions.mode_super_yolo_description": "Sin pedidos de permiso; las rutas privadas siguen bloqueadas",
-  "session.permissions.mode_super_yolo_lacks": "Antigravity no lo tiene",
   "session.permissions.mode_yolo": "YOLO",
   "session.permissions.mode_yolo_description": "El trabajo común corre libre; las confirmaciones destructivas se mantienen",
   "session.permissions.normal_by_agent": "En Normal, Claude y Gemini preguntan antes de editar archivos y antes de la mayoría de los comandos; Gentle Shell solo pregunta antes de los comandos protegidos, como git push, y antes de editar archivos fuera del proyecto. En YOLO, Claude y Gemini editan archivos sin preguntar y siguen preguntando antes de la mayoría de los comandos.",

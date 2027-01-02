@@ -6674,11 +6674,15 @@ test('a mode chosen elsewhere while this one is answered is the one the bar keep
   assert.equal(textOf(env.chip('Permission')), 'Normal');
 });
 
-test('a mode Antigravity doesn’t have shows disabled, with why', async (t) => {
+test('Antigravity can be put in every mode, Super YOLO too', async (t) => {
   const env = await modeSheet(t, { provider: 'antigravity' });
   await env.open();
-  assert.deepEqual(env.rows().map(({ off }) => off), [false, false, false, true]);
-  assert.equal(env.rows()[3].says, "Antigravity doesn't have it");
+  assert.deepEqual(env.rows().map(({ off }) => off), [false, false, false, false]);
+  assert.match(env.rows()[3].says, /No permission prompts/);
+  await byTag(env.body(), 'BUTTON')[3].click();
+  await settled();
+  assert.deepEqual(env.asked.filter(([name]) => name === 'set_permission_mode'), [['set_permission_mode', { mode: 'super-yolo' }, 's1']]);
+  assert.equal(textOf(env.chip('Permission')), 'Super YOLO');
 });
 
 test('a mode the session refuses says why, and the bar keeps the one it has', async (t) => {

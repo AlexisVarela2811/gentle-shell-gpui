@@ -15,6 +15,7 @@ use gentle_core::profiles::THINKING_LEVELS;
 use serde_json::{Map, Value, json};
 
 use super::grants;
+use super::guard::{self, Verdict};
 use super::pi::{End, Pi, Usage};
 use super::questions::{Given, Next, Questions};
 use super::subagents::Task;
@@ -466,13 +467,7 @@ impl Agy {
         self.variants = variants.map(String::from).collect();
         self.configured(&result["configOptions"], pi);
         let log = &pi.log;
-        // For the one claude has and agy doesn't, the nearest that asks: what
-        // a role may not do has to be asked, and that one asks for no change.
-        let edits = ["edit", "write"]
-            .iter()
-            .all(|it| self.options.allows(it, it, false));
-        let nearest = if edits { "accept-edits" } else { "default" };
-        let mode = agy_mode(pi.starting_mode()).unwrap_or(nearest);
+        let mode = agy_mode(pi.starting_mode());
         let chosen = [
             ("model", log.chosen_model.clone()),
             ("thought_level", log.chosen_effort.clone()),
@@ -507,7 +502,11 @@ impl Agy {
                 return;
             }
         }
-        let mode = pi_mode(self.current("mode").unwrap_or_default());
+        let current = self.current("mode").unwrap_or_default();
+        let mode = match agy_mode(pi.starting_mode()) == current {
+            true if pi.starting_mode() == "super-yolo" => "super-yolo",
+            _ => pi_mode(current),
+        };
         pi.started_in(mode);
         self.is_set_up = true;
         pi.ready = self.has_commands;
@@ -546,8 +545,18 @@ impl Agy {
         if self.is_set_up
             && let Some(mode) = self.current("mode")
         {
-            pi.mode_is(pi_mode(mode), "external");
+            pi.mode_is(told(pi, mode), "external");
         }
+    }
+
+    /// Whether nothing is to be asked: a role of a `super-yolo` session, or a
+    /// session in it that the user isn't leaving.
+    fn is_super_yolo(&self, pi: &Pi) -> bool {
+        let leaving = self
+            .asked
+            .values()
+            .any(|asked| matches!(asked, Asked::Mode { mode, .. } if mode != "super-yolo"));
+        self.options.is_super_yolo_role() || pi.mode == "super-yolo" && !leaving
     }
 
     // ── A turn ───────────────────────────────────────────────────────────
@@ -778,7 +787,7 @@ impl Agy {
             Some("config_option_update") => self.configured(&update["configOptions"], pi),
             Some("current_mode_update") => {
                 if let Some(mode) = update["currentModeId"].as_str() {
-                    pi.mode_is(pi_mode(mode), "external");
+                    pi.mode_is(told(pi, mode), "external");
                 }
             }
             Some("usage_update") => {
@@ -833,11 +842,22 @@ impl Agy {
                 // Settings of the project, or the user's own that agy loads as
                 // such, could have a server of the same name.
                 let is_known = !tools::is_of_a_server(call) || !project::loads_settings(&self.cwd);
-                if self.options.is_super_yolo_role()
-                    && is_known
-                    && let Some(yes) = of_kind("allow_once")
-                {
-                    return respond(link, &id, choose(yes));
+                if self.is_super_yolo(pi) {
+                    match guard::judge(name, &args, call) {
+                        Verdict::Allow if is_known => {
+                            if let Some(yes) = of_kind("allow_once") {
+                                return respond(link, &id, choose(yes));
+                            }
+                        }
+                        Verdict::Deny(why) => {
+                            // It has no room for the reason: the user reads it.
+                            pi.warn(&why);
+                            let no = of_kind("reject_once").map(choose);
+                            let cancelled = json!({"outcome": {"outcome": "cancelled"}});
+                            return respond(link, &id, no.unwrap_or(cancelled));
+                        }
+                        Verdict::Allow | Verdict::Ask => {}
+                    }
                 }
                 if tools::is_memory(call)
                     && is_known
@@ -1038,12 +1058,8 @@ impl Agent for Agy {
         self.set(link, "thought_level", level, asked);
     }
 
-    fn set_mode(&mut self, mode: &str, persist: bool, reply: Reply, pi: &mut Pi, link: &mut Link) {
-        let Some(theirs) = agy_mode(mode) else {
-            let error = "Antigravity always asks for some things: use yolo or auto";
-            pi.reply(reply, Err(error.into()));
-            return;
-        };
+    fn set_mode(&mut self, mode: &str, persist: bool, reply: Reply, _: &mut Pi, link: &mut Link) {
+        let theirs = agy_mode(mode);
         let mode = mode.into();
         let asked = Asked::Mode {
             mode,
@@ -1130,15 +1146,23 @@ pub(super) fn forget(options: &Options, id: &str) {
     }
 }
 
-/// agy's permission mode for one of Gentle Shell's. There is none for
-/// `super-yolo`: only a flag it starts with never asks.
-fn agy_mode(mode: &str) -> Option<&'static str> {
+/// agy's permission mode for one of Gentle Shell's. It has none that never
+/// asks: `super-yolo` runs where it asks the most, and we answer, so that what
+/// stays blocked in it is.
+fn agy_mode(mode: &str) -> &'static str {
     match mode {
-        "auto" => Some("auto"),
+        "auto" => "auto",
         // Edits go by themselves and the rest still asks, as with claude.
-        "yolo" => Some("accept-edits"),
-        "super-yolo" => None,
-        _ => Some("default"),
+        "yolo" => "accept-edits",
+        _ => "default",
+    }
+}
+
+/// The mode the session is in, now that agy says it is in `theirs`.
+fn told(pi: &Pi, theirs: &str) -> &'static str {
+    match pi.mode == "super-yolo" && theirs == agy_mode("super-yolo") {
+        true => "super-yolo",
+        false => pi_mode(theirs),
     }
 }
 

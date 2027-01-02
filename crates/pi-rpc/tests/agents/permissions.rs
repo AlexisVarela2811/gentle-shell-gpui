@@ -46,7 +46,7 @@ fn a_new_session_begins_in_the_users_default_mode() {
     let folder = with_agy();
     default_is(&folder, &mode_file("super-yolo"));
     let mode = folder.start().desktop("get_permission_mode", json!({}));
-    assert_eq!(mode["data"]["mode"], "yolo", "the nearest it has");
+    assert_eq!(mode["data"]["mode"], "super-yolo");
     assert_eq!(mode["data"]["chosen_mode"], "super-yolo");
 }
 
@@ -89,7 +89,7 @@ fn a_mode_chosen_to_be_kept_is_the_one_new_sessions_begin_in() {
     }
 }
 
-/// As the server tells it when it wakes: Antigravity's can be only the nearest.
+/// As the server tells it when it wakes.
 #[test]
 fn a_mode_only_told_to_a_session_is_no_default() {
     let folder = with_agy();
@@ -107,7 +107,7 @@ fn a_mode_only_told_to_a_session_is_no_default() {
     }
     // One it refuses isn't kept either.
     default_is(&folder, &mode_file("auto"));
-    let refused = json!({"mode": "super-yolo", "persist": true});
+    let refused = json!({"mode": "none", "persist": true});
     let answer = pi.desktop("set_permission_mode", refused);
     assert_eq!(answer["ok"], false);
     assert_eq!(default_in(&folder), mode_file("auto"));

@@ -20,6 +20,7 @@ mod claude;
 mod desktop;
 mod engine;
 pub mod grants;
+mod guard;
 mod handover;
 mod host;
 mod jobs;

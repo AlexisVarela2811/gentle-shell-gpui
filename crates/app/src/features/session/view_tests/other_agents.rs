@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use gentle_core::gentle_state::PermissionMode;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext, px};
 use pi_rpc::desktop_rpc::{ConfigStore, SCHEMA, WIDGET_KEY};
 use pi_rpc::remote::relay::{self, Agent, SessionInfo};
@@ -11,7 +12,7 @@ use serde_json::json;
 
 use super::super::state::BackendStatus;
 use super::super::{SessionEvent, SessionView};
-use super::sleep::{KEY, Played, SESSION, listed, tab as remote_tab};
+use super::sleep::{KEY, Played, SESSION, listed, session_attached, tab as remote_tab};
 use super::{click, composer_text, drawn, press_enter, tab, type_text};
 use crate::features::profiles::{ConfigFailure, ConfigOutcome};
 use crate::features::remote;
@@ -936,31 +937,40 @@ fn the_picker_says_that_more_models_are_on_their_way(cx: &mut TestAppContext) {
     }
 }
 
-/// A mode the tab's agent doesn't have shows in the picker, and neither a
-/// click nor Enter chooses it.
+/// Every agent has every mode: Enter and a click ask the host for Super YOLO,
+/// and close the picker.
 #[gpui::test]
-fn a_mode_the_agent_lacks_is_disabled(cx: &mut TestAppContext) {
-    for (agent, lacks) in [
-        (None, false),
-        (Some(Agent::Claude), false),
-        (Some(Agent::Antigravity), true),
-    ] {
-        let (view, cx) = run_by(agent, cx);
-        let open = |cx: &mut VisualTestContext| {
+fn every_agent_can_choose_super_yolo(cx: &mut TestAppContext) {
+    for agent in [None, Some(Agent::Claude), Some(Agent::Antigravity)] {
+        for by in ["Enter", "click"] {
+            let (view, mut played, cx) = remote_tab(vec![listed_by(agent)], cx);
+            session_attached(&played);
+            played.settle_answering(&view, cx, true);
+            played.sent.clear();
             cx.update(|window, cx| {
-                view.update(cx, |view, cx| view.open_permission_picker(window, cx));
+                view.update(cx, |view, cx| {
+                    // Not the mode this machine has saved.
+                    (view.mode, view.default_mode) = (None, None);
+                    view.open_permission_picker(window, cx);
+                });
             });
-            for mode in ["normal", "auto", "yolo", "super-yolo"] {
-                assert!(drawn(cx, mode), "{agent:?}: {mode}");
+            for mode in PermissionMode::ALL {
+                assert!(drawn(cx, mode.id()), "{agent:?}: {mode:?}");
             }
-        };
-        open(cx);
-        // From the first one, up goes to the last.
-        cx.simulate_keystrokes("up enter");
-        assert_eq!(drawn(cx, "super-yolo"), lacks, "{agent:?}: Enter");
-        open(cx);
-        click(cx, "super-yolo");
-        assert_eq!(drawn(cx, "super-yolo"), lacks, "{agent:?}: click");
+            match by {
+                // From the first one, up goes to the last.
+                "Enter" => cx.simulate_keystrokes("up enter"),
+                _ => click(cx, "super-yolo"),
+            }
+            assert!(!drawn(cx, "super-yolo"), "{agent:?}: {by}");
+            played.settle_answering(&view, cx, true);
+            let asked = played.desktop();
+            let asked = asked
+                .iter()
+                .find(|asked| asked["method"] == "set_permission_mode");
+            let mode = asked.map(|asked| &asked["params"]["mode"]);
+            assert_eq!(mode, Some(&json!("super-yolo")), "{agent:?}: {by}");
+        }
     }
 }
 

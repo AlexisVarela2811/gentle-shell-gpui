@@ -14,6 +14,16 @@ use crate::stand_in::*;
 pub const LONG: &str = "60000,60000";
 pub const NONE: &str = "0,0";
 
+/// What follows an agent that a session's `run_agent` or `wait_agent` isn't
+/// done with.
+fn by_itself(id: &str) -> String {
+    format!(
+        "This is not its result: it arrives by itself, in a message, when it ends. Go on with \
+         independent work or end your turn. Call wait_agent with the id {id} only if your next \
+         step can't go on without it, or cancel_agent to stop it."
+    )
+}
+
 /// The extension that asks in Gentle Shell; `asks.test.mjs` is its own test.
 const ASKS: &str = include_str!("../../src/agents/asks.mjs");
 
@@ -137,6 +147,127 @@ fn a_quick_one_answers_with_its_result() {
     assert!(child.agent_ends(1));
 }
 
+/// A session's answers with no time to wait for it, unless a test gives one.
+#[test]
+fn run_agent_answers_at_once() {
+    for kind in ["claude", "agy"] {
+        let child = Folder::of("claude");
+        child.script(0, &holds("Done"));
+        let folder = session(kind, &[&child]);
+        let mut pi = folder.start();
+        let mut mcp = Mcp::of(&folder, &mut pi);
+        let (said, failed) = mcp.run("run_agent", task("explorer", "Look"));
+        let id = id_in(&said);
+        let running = format!("Agent {id} (explorer) is still running. {}", by_itself(&id));
+        assert_eq!((said, failed), (running, false));
+        // One that can't start says so here.
+        let args = json!({"role": "explorer", "task": "x", "provider": "openai", "model": "gpt"});
+        let (said, failed) = mcp.run("run_agent", args);
+        assert!(
+            said.contains("(explorer) failed: it couldn't start: ") && failed,
+            "{said}"
+        );
+        // And isn't told again.
+        pi.get(json!({"type": "get_state"}));
+        assert!(pi.messages("custom").is_empty());
+
+        let tools = mcp.ask("tools/list", json!({}));
+        let tools = mcp.answer(tools)["result"]["tools"].take();
+        let about = tools[0]["description"].as_str().unwrap();
+        assert!(
+            about.contains(
+                "Answers at once with its id. Its result arrives by itself, in a message"
+            ),
+            "{about}"
+        );
+        assert!(
+            about.contains("go on with independent work or end your turn"),
+            "{about}"
+        );
+        assert!(
+            about.contains("wait_agent only when your next step can't go on without"),
+            "{about}"
+        );
+    }
+}
+
+/// Nobody calls `wait_agent`: a question reaches the user, and a result and a
+/// failure reach the session's agent once it is idle.
+#[test]
+fn what_runs_in_the_background_arrives_by_itself() {
+    for kind in ["claude", "agy"] {
+        let child = Folder::of("claude");
+        let mut steps = Vec::new();
+        asks(&mut steps, "Bash", json!({"command": "ls"}));
+        // It asks once the session's turn is over.
+        steps.insert(1, json!({"file": "go"}));
+        child.script(1, &steps);
+        let error = json!({"say": {"type": "result", "subtype": "error", "is_error": true,
+            "errors": ["No credit left"]}});
+        child.script(2, &[want_user("p"), error]);
+        let folder = session(kind, &[&child]);
+        let turns: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .flat_map(|turn| match kind {
+                "agy" => vec![
+                    agy::want_prompt(turn),
+                    agy::said("Ok"),
+                    agy::done(turn, "end_turn"),
+                ],
+                _ => vec![want_user("p"), claude::replay("p"), claude::done(0.0)],
+            })
+            .collect();
+        folder.script(1, &turns);
+        let heard = || match kind {
+            "agy" => folder.prompts().pop().unwrap(),
+            _ => {
+                let mut sent = folder.received_users();
+                sent.pop().unwrap()["content"].as_str().unwrap().into()
+            }
+        };
+        let mut pi = folder.start();
+        let mut mcp = Mcp::of(&folder, &mut pi);
+        pi.prompt("go");
+        let id = id_in(&mcp.run("run_agent", task("explorer", "One")).0);
+        pi.settled();
+
+        std::fs::write(child.dir.join("go"), "").unwrap();
+        let asked = question(&mut pi);
+        assert_eq!(asked["title"], "explorer: Allow Bash? ls", "{kind}");
+        answer(&mut pi, &asked, "Allow once");
+        pi.settled();
+        assert_eq!(
+            heard(),
+            format!("Agent {id} (explorer) finished.\n\nallow"),
+            "{kind}"
+        );
+
+        let id = id_in(&mcp.run("run_agent", task("explorer", "Two")).0);
+        pi.settled();
+        assert_eq!(
+            heard(),
+            format!("Agent {id} (explorer) failed: No credit left"),
+            "{kind}"
+        );
+    }
+}
+
+/// Gentle Shell hears of no agent by itself: its `run_agent` waits for them.
+#[test]
+fn gentle_shells_run_agent_still_waits_for_the_result() {
+    let folder = session("claude", &[]);
+    let sessions = folder.dir.join("sessions").display().to_string();
+    let args = json!(["gentle-shell", "--mode", "rpc", "--sessions", sessions]);
+    let mut pi = Translator::spawn(&folder, &args.to_string());
+    crate::engine::ask(&mut pi, "l", "tools/list", json!({}));
+    let tools = crate::engine::reply(&mut pi, "l")["result"]["tools"].take();
+    let about = tools[0]["description"].as_str().unwrap();
+    assert!(
+        about.contains("Answers with its result when it is quick"),
+        "{about}"
+    );
+}
+
 #[test]
 fn a_long_one_gives_its_id_and_is_waited_for() {
     let child = Folder::of("claude");
@@ -146,11 +277,7 @@ fn a_long_one_gives_its_id_and_is_waited_for() {
     let mut mcp = Mcp::of(&folder, &mut pi);
     let (said, failed) = mcp.run("run_agent", task("explorer", "Look"));
     let id = id_in(&said);
-    let next = format!(
-        "This is not its result: call wait_agent with the id {id} to get it, or cancel_agent to \
-         stop it."
-    );
-    let running = format!("Agent {id} (explorer) is still running. {next}");
+    let running = format!("Agent {id} (explorer) is still running. {}", by_itself(&id));
     assert_eq!((said, failed), (running.clone(), false));
     assert_eq!(mcp.run("wait_agent", json!({"id": id})), (running, false));
     std::fs::write(child.dir.join("go"), "").unwrap();
@@ -569,8 +696,10 @@ fn a_call_waits_longer_for_the_user_and_says_that_they_see_the_question() {
         said,
         format!(
             "Agent {id} (explorer) hasn't finished: the user already sees its question \
-             \"Allow Bash? ls\" and hasn't answered yet. Don't end your turn and don't ask the \
-             user to tell you: call wait_agent with the id {id} now, which goes on waiting."
+             \"Allow Bash? ls\" and hasn't answered yet. Don't ask the user to tell you: its \
+             result arrives by itself once they answer. Go on with independent work or end your \
+             turn. Call wait_agent with the id {id} only if your next step can't go on without \
+             it."
         )
     );
     assert!(!failed);
@@ -1235,15 +1364,20 @@ fn antigravity_starts_in_the_nearest_mode_that_keeps_the_roles_tools() {
     assert_eq!(modes(&mut mcp, "free"), ["auto"]);
     for mode in ["auto", "yolo", "super-yolo"] {
         pi.desktop("set_permission_mode", json!({"mode": mode}));
+        // In `super-yolo` they stay where it asks the most, for us to answer.
+        let edits: &[&str] = match mode {
+            "super-yolo" => &stays,
+            _ => &["accept-edits"],
+        };
         for role in ["worker", "keeper"] {
-            assert_eq!(modes(&mut mcp, role), ["accept-edits"], "{role} in {mode}");
+            assert_eq!(modes(&mut mcp, role), edits, "{role} in {mode}");
         }
         // It wouldn't ask for the change the role doesn't have.
         for role in ["explorer", "editor", "writer"] {
             assert_eq!(modes(&mut mcp, role), stays, "{role} in {mode}");
         }
     }
-    assert_eq!(modes(&mut mcp, "free"), ["accept-edits"]);
+    assert_eq!(modes(&mut mcp, "free"), stays);
 }
 
 /// The steps of an agy that asks for each of `calls`, as `r1`, `r2`…
@@ -1864,4 +1998,113 @@ fn they_end_when_the_session_changes() {
     pi.get(json!({"type": "new_session"}));
     assert!(child.agent_ends(1));
     assert!(listed(&mut pi, |_| true).is_empty());
+}
+
+/// A turn that takes the prompt and answers it.
+fn turn() -> [Value; 3] {
+    [want_user("p"), claude::replay("p"), claude::done(0.0)]
+}
+
+#[test]
+fn the_agent_hears_once_of_one_the_user_cancels() {
+    let child = Folder::of("claude");
+    child.script(0, &holds("Never said"));
+    let folder = session("claude", &[&child]);
+    folder.script(1, &[turn(), turn(), turn()].concat());
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    pi.prompt("go");
+    let id = id_in(&mcp.run("run_agent", task("explorer", "Look")).0);
+    pi.settled();
+    assert!(soon(|| child.starts() == 1));
+    pi.desktop("cancel_subagent", json!({"id": id}));
+    pi.settled();
+    assert!(child.agent_ends(1));
+    // Nothing more comes before the user's next message.
+    pi.prompt("again");
+    pi.settled();
+    let report =
+        format!("Agent {id} (explorer) was cancelled: the user stopped it. It didn't finish.");
+    let cards = pi.messages("custom");
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["customType"], "gentle-agents.result");
+    assert_eq!(cards[0]["content"], report);
+    let users = folder.received_users();
+    assert_eq!(users.len(), 3, "{users:?}");
+    assert!(users[1].to_string().contains(&report), "{users:?}");
+}
+
+#[test]
+fn one_the_agent_cancels_is_answered_and_not_told_again() {
+    let child = Folder::of("claude");
+    child.script(0, &holds("Never said"));
+    let folder = session("claude", &[&child]);
+    folder.script(1, &[turn(), turn()].concat());
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    pi.prompt("go");
+    let id = id_in(&mcp.run("run_agent", task("explorer", "Look")).0);
+    pi.settled();
+    let (said, _) = mcp.run("cancel_agent", json!({"id": id}));
+    assert!(said.contains("was cancelled: you asked for it."), "{said}");
+    pi.prompt("again");
+    pi.settled();
+    assert!(pi.messages("custom").is_empty());
+    let users = folder.received_users();
+    assert_eq!(users.len(), 2, "{users:?}");
+}
+
+/// An agent of the conversation ends during a turn of it that never does, and
+/// `leave` changes to another conversation, which must hear nothing of it.
+fn hears_nothing_of_another(leave: impl Fn(&std::path::Path) -> Value) {
+    let child = Folder::of("claude");
+    child.script(0, &answers("OLD SECRET RESULT"));
+    let folder = session("claude", &[&child]);
+    folder.script(1, &turn());
+    folder.script(
+        2,
+        &[
+            want_user("p"),
+            claude::replay("p"),
+            json!({"file": "never"}),
+        ],
+    );
+    folder.script(3, &turn());
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    // A saved conversation to come back to, then the one that has the agent.
+    pi.prompt("first");
+    pi.settled();
+    let first = pi.file();
+    pi.get(json!({"type": "new_session"}));
+    pi.prompt("go");
+    let id = id_in(&mcp.run("run_agent", task("explorer", "Look")).0);
+    listed(&mut pi, |agents| are(agents, &["completed"]));
+    pi.get(leave(&first));
+    pi.prompt("again");
+    pi.settled();
+    // A result left over would be told as soon as that turn ends, before
+    // anything else is answered.
+    pi.get(json!({"type": "get_state"}));
+    assert!(
+        pi.messages("custom").is_empty(),
+        "{:?}",
+        pi.messages("custom")
+    );
+    let users = folder.received_users();
+    assert_eq!(users.len(), 3, "{users:?}");
+    assert!(!json!(users).to_string().contains("OLD SECRET RESULT"));
+    // Nor can its agent ask for it, by its id or by what there is.
+    let (said, failed) = mcp.run("wait_agent", json!({"id": id}));
+    assert!(failed && said.ends_with("None was started."), "{said}");
+}
+
+#[test]
+fn a_new_conversation_does_not_get_the_results_of_the_one_before() {
+    hears_nothing_of_another(|_| json!({"type": "new_session"}));
+}
+
+#[test]
+fn a_resumed_conversation_does_not_get_the_results_of_the_one_left() {
+    hears_nothing_of_another(|first| json!({"type": "switch_session", "sessionPath": first}));
 }

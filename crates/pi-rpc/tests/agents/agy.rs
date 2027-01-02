@@ -467,12 +467,11 @@ fn the_permission_mode_changes_live() {
         assert_eq!(sent["configId"], "mode");
         assert_eq!(sent["value"], theirs);
     }
+    // It has no such mode: where it asks, and we answer.
     let answer = pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
-    assert_eq!(answer["error"]["code"], "permission_unavailable");
-    let error = "Antigravity always asks for some things: use yolo or auto";
-    assert_eq!(answer["error"]["message"], error);
-    let answer = pi.desktop("get_permission_mode", json!({}));
-    assert_eq!(answer["data"]["mode"], "auto");
+    assert_eq!(answer["data"]["mode"], "super-yolo");
+    let sent = folder.sent("session/set_config_option").pop().unwrap();
+    assert_eq!(sent["value"], "default");
     // One agy changed, without a name here: the stricter one.
     pi.prompt("go");
     pi.settled();

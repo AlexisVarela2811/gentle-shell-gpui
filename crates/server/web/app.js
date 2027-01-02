@@ -5966,26 +5966,22 @@ export function conversation(machineId, sessionId) {
   }
 
   function showModes() {
-    const antigravity = (bar.model || c.state?.model)?.provider === 'antigravity';
     const sheet = openSheet(ui('details_permissions'), [
-      h('div', { class: 'opts', role: 'radiogroup', 'aria-label': ui('details_permissions') }, MODES.map((mode) => {
-        const lacks = antigravity && mode === 'super-yolo';
-        return h('button', {
-          class: 'opt compact', type: 'button', role: 'radio', 'aria-checked': String(mode === bar.mode), disabled: lacks,
-          onclick: async () => {
-            try {
-              const said = bar.modeSaid;
-              await ask('set_permission_mode', { mode });
-              if (bar.modeSaid === said) bar.mode = mode; // else it was told, or a newer one
-              sheet.close();
-              drawBar();
-            } catch (error) {
-              sheet.body.append(h('p', { class: 'err' }, withNames(error.message)));
-            }
-          },
-        }, h('span', { class: 'ol' }, h('b', {}, modeText(mode)), h('span', { class: 'd' }, modeText(mode, lacks ? '_lacks' : '_description'))),
-        mode === bar.mode ? icon('check', 'go') : null);
-      })),
+      h('div', { class: 'opts', role: 'radiogroup', 'aria-label': ui('details_permissions') }, MODES.map((mode) => h('button', {
+        class: 'opt compact', type: 'button', role: 'radio', 'aria-checked': String(mode === bar.mode),
+        onclick: async () => {
+          try {
+            const said = bar.modeSaid;
+            await ask('set_permission_mode', { mode });
+            if (bar.modeSaid === said) bar.mode = mode; // else it was told, or a newer one
+            sheet.close();
+            drawBar();
+          } catch (error) {
+            sheet.body.append(h('p', { class: 'err' }, withNames(error.message)));
+          }
+        },
+        }, h('span', { class: 'ol' }, h('b', {}, modeText(mode)), h('span', { class: 'd' }, modeText(mode, '_description'))),
+        mode === bar.mode ? icon('check', 'go') : null))),
       h('p', { class: 'hint' }, ui('mode_hint')),
     ]);
   }
