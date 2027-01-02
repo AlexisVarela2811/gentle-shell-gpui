@@ -15,7 +15,7 @@ struct Job {
     status: &'static str,
     started: u64,
     ended: Option<u64>,
-    /// 0 for one claude calls `completed`; it says no other.
+    /// 0 for one claude calls `completed`; it says no other. agy says it.
     code: Option<i32>,
 }
 
@@ -93,6 +93,45 @@ impl Jobs {
         job.ended.is_some()
     }
 
+    /// `id`, which began at `started`, goes on in the background. Whether that
+    /// wasn't known.
+    pub fn goes_on(&mut self, id: &str, label: &str, started: u64) -> bool {
+        if self.knows(id) {
+            return false;
+        }
+        self.list.push(Job {
+            id: id.into(),
+            label: label.into(),
+            status: "running",
+            started,
+            ended: None,
+            code: None,
+        });
+        true
+    }
+
+    pub fn knows(&self, id: &str) -> bool {
+        self.list.iter().any(|job| job.id == id)
+    }
+
+    /// `id` ended with `code`, or was stopped. Whether it was at work.
+    pub fn ends(&mut self, id: &str, code: Option<i32>) -> bool {
+        let at_work = |job: &Job| job.id == id && job.ended.is_none();
+        if !self.list.iter().any(at_work) {
+            return false;
+        }
+        self.keep(ENDED - 1);
+        if let Some(job) = self.list.iter_mut().find(|job| at_work(job)) {
+            job.status = match code {
+                Some(0) => "exited",
+                Some(_) => "failed",
+                None => "stopped",
+            };
+            (job.code, job.ended) = (code, Some(now()));
+        }
+        true
+    }
+
     /// Its agent is gone, and they with it. Whether there were any.
     pub fn clear(&mut self) -> bool {
         !std::mem::take(&mut self.list).is_empty()
@@ -112,7 +151,7 @@ impl Jobs {
     }
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     u64::try_from(now_ms()).unwrap_or_default()
 }
 

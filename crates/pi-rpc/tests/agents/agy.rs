@@ -1603,3 +1603,79 @@ fn an_answer_about_the_limits_in_another_shape_is_left_out() {
     assert_eq!(limits(&mut pi), told);
     assert_eq!(pi.messages("assistant").len(), 2);
 }
+
+/// As seen with 1.6.7: a command in the background is a call that goes on while
+/// the model does, and a server outlives the turn.
+#[test]
+fn commands_it_leaves_running_are_listed_as_jobs() {
+    let folder = with_agy();
+    let command = |id: &str, more: &Value| {
+        let input = json!({"CommandLine": format!("run {id}"), "WaitMsBeforeAsync": 500});
+        tool(id, "run_command", &with(input, more), &json!({}))
+    };
+    let ended = |id: &str, status: &str, code: Value| {
+        let input = json!({"CommandLine": format!("run {id}")});
+        let more = json!({"sessionUpdate": "tool_call_update", "status": status,
+            "rawOutput": {"output": "x", "exit_code": code}});
+        update(call(id, "run_command", &input, &more))
+    };
+    let none = json!({});
+    folder.script(
+        1,
+        &[
+            want_prompt("p"),
+            used(10),
+            // The model waits for these two, which run at once.
+            command("quick", &none),
+            command("slow", &none),
+            ended("quick", "completed", json!(0)),
+            ended("slow", "completed", json!(0)),
+            used(20),
+            command("build", &json!({"toolSummary": "Build it"})),
+            command("server", &none),
+            used(30),
+            command("bad", &none),
+            said("Waiting"),
+            ended("build", "completed", json!(0)),
+            ended("bad", "failed", json!(3)),
+            used(40),
+            done("p", "end_turn"),
+            want_prompt("p2"),
+            ended("server", "failed", json!(-1)),
+            said("Stopped"),
+            used(50),
+            done("p2", "end_turn"),
+        ],
+    );
+    let mut pi = folder.start();
+    let offered = pi.desktop("capabilities", json!({}));
+    let offers = |list: &str, name: &str| {
+        let names = offered["data"][list].as_array().unwrap();
+        names.contains(&json!(name))
+    };
+    assert!(offers("methods", "list_jobs") && offers("events", "jobs_update"));
+    let listed = |pi: &mut Translator| -> Vec<Value> {
+        let list = pi.desktop("list_jobs", json!({}));
+        let jobs = list["data"]["jobs"].as_array().unwrap().iter();
+        jobs.map(|job| json!([job["id"], job["label"], job["status"], job["exitCode"]]))
+            .collect()
+    };
+    pi.prompt("go");
+    pi.settled();
+    let build = json!(["build", "Build it", "exited", 0]);
+    let bad = json!(["bad", "run bad", "failed", 3]);
+    let server = |status: &str| json!(["server", "run server", status, null]);
+    assert_eq!(
+        listed(&mut pi),
+        [build.clone(), server("running"), bad.clone()]
+    );
+    let cards = pi.all("tool_execution_start").len();
+    pi.prompt("stop it");
+    pi.settled();
+    assert_eq!(listed(&mut pi), [build, server("stopped"), bad]);
+    // It has its card already.
+    assert_eq!((cards, pi.all("tool_execution_start").len()), (5, 5));
+
+    pi.get(json!({"type": "new_session"}));
+    assert!(listed(&mut pi).is_empty());
+}

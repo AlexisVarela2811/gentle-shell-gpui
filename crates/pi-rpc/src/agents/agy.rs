@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 
 use super::grants;
 use super::guard::{self, Verdict};
+use super::jobs;
 use super::pi::{End, Pi, Usage};
 use super::questions::{Given, Next, Questions};
 use super::subagents::Task;
@@ -143,6 +144,8 @@ struct Agy {
     usage: Usage,
     context: u64,
     calls: HashMap<String, Call>,
+    /// The commands that run, with what each is called and when it began.
+    commands: Vec<(String, String, u64)>,
     /// The calls of them that the user denied.
     denied: HashSet<String>,
     /// The subagent of each conversation that called a tool.
@@ -191,6 +194,7 @@ impl Agy {
             usage: Usage::default(),
             context: 0,
             calls: HashMap::new(),
+            commands: Vec::new(),
             denied: HashSet::new(),
             children: HashMap::new(),
             role: None,
@@ -621,6 +625,7 @@ impl Agy {
         if !running.is_empty() {
             pi.publish_subagents();
         }
+        self.in_background(pi);
         self.calls.clear();
         self.denied.clear();
         self.requests.clear();
@@ -654,6 +659,7 @@ impl Agy {
     /// The model says or thinks something: in the message it was writing, or
     /// in one that has read what the user sent meanwhile.
     fn says(&mut self, update: &Value, pi: &mut Pi) {
+        self.in_background(pi);
         if self.finished {
             self.end_message(End::Stop, pi);
         }
@@ -666,6 +672,42 @@ impl Agy {
             pi.thinking(text);
         } else {
             pi.text(text);
+        }
+    }
+
+    /// The commands that run go on without the model waiting for them: it took
+    /// another step, or ended its turn. agy doesn't say so, and tells the end of
+    /// each as of any other.
+    fn in_background(&mut self, pi: &mut Pi) {
+        let mut changed = false;
+        for (id, label, started) in self.commands.drain(..) {
+            changed |= pi.jobs.goes_on(&id, &label, started);
+        }
+        if changed {
+            pi.publish_jobs();
+        }
+    }
+
+    /// What `update` tells of a command of the main agent's.
+    fn command_runs(&mut self, update: &Value, pi: &mut Pi) {
+        let id = update["toolCallId"].as_str().unwrap_or_default();
+        if update["status"] == "completed" || update["status"] == "failed" {
+            self.commands.retain(|(known, ..)| known != id);
+            // agy gives -1 to one that was stopped.
+            let code = update["rawOutput"]["exit_code"].as_i64();
+            let code = code.and_then(|code| i32::try_from(code).ok());
+            if pi.jobs.ends(id, code.filter(|code| *code != -1)) {
+                pi.publish_jobs();
+            }
+        } else if !self.turn.is_empty()
+            && update["sessionUpdate"] == "tool_call"
+            && update["name"] == "run_command"
+            && !id.contains(':')
+        {
+            let input = &update["rawInput"];
+            let label = input["toolSummary"].as_str();
+            let label = label.or(input["CommandLine"].as_str()).unwrap_or_default();
+            self.commands.push((id.into(), label.into(), jobs::now()));
         }
     }
 
@@ -766,7 +808,16 @@ impl Agy {
     }
 
     fn update(&mut self, update: &Value, pi: &mut Pi) {
-        match update["sessionUpdate"].as_str() {
+        let kind = update["sessionUpdate"].as_str();
+        if let Some("tool_call" | "tool_call_update") = kind {
+            self.command_runs(update, pi);
+            // The card of one that outlived its turn was left there.
+            let id = update["toolCallId"].as_str().unwrap_or_default();
+            if pi.jobs.knows(id) && !self.calls.contains_key(id) {
+                return;
+            }
+        }
+        match kind {
             Some("available_commands_update") => {
                 let commands = update["availableCommands"].as_array();
                 let commands = commands.into_iter().flatten();
@@ -791,6 +842,8 @@ impl Agy {
                 }
             }
             Some("usage_update") => {
+                // It comes when the model ends a step, before the calls of it.
+                self.in_background(pi);
                 pi.window = update["size"].as_u64().or(pi.window);
                 self.finished = self.writing;
                 self.context = update["used"].as_u64().unwrap_or_default();
@@ -1074,7 +1127,15 @@ impl Agent for Agy {
         pi.reply(reply, Err(error.into()));
     }
 
+    fn has_jobs(&self) -> bool {
+        true
+    }
+
     fn left(&mut self, pi: &mut Pi) {
+        self.commands.clear();
+        if pi.jobs.clear() {
+            pi.publish_jobs();
+        }
         for (_, asked) in self.asked.drain() {
             if let Asked::Model(reply)
             | Asked::SameEffort(reply)
