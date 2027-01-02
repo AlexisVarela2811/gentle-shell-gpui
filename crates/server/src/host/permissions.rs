@@ -2,8 +2,7 @@
 //! the permission mode and each "Allow for this session" ([`Permissions`]).
 //! Whatever starts its agent, or another one, tells it both first.
 //!
-//! What each can take differs. Antigravity has no super-yolo: it runs in the
-//! nearest that isn't freer, and the session keeps its own. Claude's and
+//! What each can take differs. Claude's and
 //! Antigravity's translator go by what was allowed
 //! ([`pi_rpc::agents::grants`]). Gentle Shell can't be told that: its question
 //! about a command allowed before is answered here. What an agent can't
@@ -31,14 +30,6 @@ pub(super) fn known_mode(mode: &Value) -> Option<String> {
     is.then(|| mode.into())
 }
 
-/// The mode `agent` runs in for a session in `mode`.
-fn nearest(agent: Option<Agent>, mode: &str) -> &str {
-    match (agent, mode) {
-        (Some(Agent::Antigravity), "super-yolo") => "yolo",
-        _ => mode,
-    }
-}
-
 impl Server {
     /// What `agent` is told of `permissions` as it starts.
     pub(super) fn told_of(
@@ -48,14 +39,14 @@ impl Server {
     ) -> Result<Told, String> {
         let mut told = Told::default();
         if let Some(mode) = &permissions.mode {
-            let (mode, tag) = (nearest(agent, mode), self.next());
+            let tag = self.next();
             let params = json!({"mode": mode});
             told.commands.push(crate::intercom::desktop(
                 tag,
                 "set_permission_mode",
                 params,
             )?);
-            told.mode = Some((mode.to_string(), tag));
+            told.mode = Some((mode.clone(), tag));
         }
         if agent.is_some() && !permissions.allowed.is_empty() {
             let params = json!({"grants": permissions.allowed});
@@ -167,7 +158,7 @@ impl Session {
         }
         // Gentle Shell's own is the session's however it was chosen, the
         // user's default included. The others' can be freer after an "Allow for
-        // this session", or the nearest to the session's.
+        // this session".
         let is_gentle = self.agent.is_none();
         let told = is_answer || said["event"] == "permission_mode_changed";
         if (chosen || is_gentle && told)

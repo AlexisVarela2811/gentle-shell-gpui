@@ -75,7 +75,7 @@ pub fn base_5_1_0(base: &Path) {
     ]
   },
   "enabledPlugins": {"other": true},
-  "permissions": {"allow": ["Bash"]},
+  "permissions": {"allow": ["Bash"], "defaultMode": "bypassPermissions", "deny": ["Bash(rm -rf ~)", "Read(.env)"]},
   "outputStyle": "Gentleman"
 }"#,
     );

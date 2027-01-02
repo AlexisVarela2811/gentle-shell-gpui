@@ -26,6 +26,10 @@ impl Mcp {
     /// The one the agent of `pi` was given.
     pub fn of(folder: &Folder, pi: &mut Translator) -> Self {
         pi.get(json!({"type": "get_available_models"}));
+        Self::from_config(folder)
+    }
+
+    pub fn from_config(folder: &Folder) -> Self {
         let opened = |line: &Value| line["method"].as_str() == Some("session/new");
         if let Some(opened) = folder.received().iter().find(|line| opened(line)) {
             let servers = opened["params"]["mcpServers"].as_array().unwrap();

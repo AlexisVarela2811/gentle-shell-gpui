@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::agy::{self, allow_or_deny, want_prompt, with_agy};
-use crate::claude::{answers, asks_permission, with_claude};
+use crate::claude::{answers, asks_permission, say_ok, want_control, with_claude};
 use crate::stand_in::*;
 
 /// What the user's Gentle Shell keeps as the mode of new sessions.
@@ -46,7 +46,7 @@ fn a_new_session_begins_in_the_users_default_mode() {
     let folder = with_agy();
     default_is(&folder, &mode_file("super-yolo"));
     let mode = folder.start().desktop("get_permission_mode", json!({}));
-    assert_eq!(mode["data"]["mode"], "yolo", "the nearest it has");
+    assert_eq!(mode["data"]["mode"], "super-yolo");
     assert_eq!(mode["data"]["chosen_mode"], "super-yolo");
 }
 
@@ -89,7 +89,7 @@ fn a_mode_chosen_to_be_kept_is_the_one_new_sessions_begin_in() {
     }
 }
 
-/// As the server tells it when it wakes: Antigravity's can be only the nearest.
+/// As the server tells it when it wakes.
 #[test]
 fn a_mode_only_told_to_a_session_is_no_default() {
     let folder = with_agy();
@@ -107,7 +107,7 @@ fn a_mode_only_told_to_a_session_is_no_default() {
     }
     // One it refuses isn't kept either.
     default_is(&folder, &mode_file("auto"));
-    let refused = json!({"mode": "super-yolo", "persist": true});
+    let refused = json!({"mode": "none", "persist": true});
     let answer = pi.desktop("set_permission_mode", refused);
     assert_eq!(answer["ok"], false);
     assert_eq!(default_in(&folder), mode_file("auto"));
@@ -468,6 +468,71 @@ fn what_claude_guards_is_allowed_only_with_the_same_path() {
         let is = turn(&wants(now.clone()), grants, None).is_some();
         assert_eq!(is, asked, "{now} after {grants}");
     }
+}
+
+/// Real claude 2.1.358 asks in `bypassPermissions` too, for what it guards:
+/// with a `safetyCheck` and nothing to allow for the session.
+#[test]
+fn in_super_yolo_what_claude_guards_is_not_asked() {
+    let input = json!({"command": "rm -rf $OUT/*"});
+    for (mode, asked) in [("super-yolo", false), ("yolo", true)] {
+        let mut steps = asks_permission("Bash", input.clone(), json!([]));
+        because(
+            &mut steps,
+            &json!({"decision_reason_type": "safetyCheck",
+                "decision_reason_code": "wide_removal"}),
+        );
+        steps.splice(
+            0..0,
+            [
+                want_control("set_permission_mode", "m"),
+                say_ok("m", json!({})),
+            ],
+        );
+        let folder = with_claude();
+        folder.script(1, &steps);
+        let mut pi = folder.start();
+        let chosen = pi.desktop("set_permission_mode", json!({"mode": mode}));
+        assert_eq!(chosen["data"]["mode"], mode);
+        pi.prompt("go");
+        if asked {
+            let dialog = pi.dialog(json!({"value": "Allow once"}));
+            assert_eq!(dialog["options"], json!(["Allow once", "Deny"]));
+        }
+        pi.settled();
+        let dialogs = pi.all("extension_ui_request").into_iter();
+        let dialogs = dialogs.filter(|r| r["method"] == "select").count();
+        assert_eq!(dialogs, usize::from(asked), "{mode}");
+        assert_eq!(
+            folder.answered("r1"),
+            json!({"behavior": "allow", "updatedInput": input}),
+            "{mode}"
+        );
+    }
+}
+
+/// The user chose to be asked again, and claude hasn't answered yet.
+#[test]
+fn on_the_way_out_of_super_yolo_it_is_asked() {
+    let input = json!({"command": "rm -rf $OUT/*"});
+    let mut steps = asks_permission("Bash", input.clone(), json!([]));
+    let is_ask = |step: &Value| step["say"]["request"]["subtype"] == "can_use_tool";
+    let at = steps.iter().position(is_ask).unwrap();
+    steps.insert(at + 1, say_ok("n", json!({})));
+    steps.insert(at, want_control("set_permission_mode", "n"));
+    steps.insert(0, say_ok("m", json!({})));
+    steps.insert(0, want_control("set_permission_mode", "m"));
+    let folder = with_claude();
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
+    pi.prompt("go");
+    let chosen = pi.desktop("set_permission_mode", json!({"mode": "normal"}));
+    assert_eq!(chosen["data"]["mode"], "normal");
+    let dialog = pi.dialog(json!({"value": "Deny"}));
+    assert_eq!(dialog["options"], json!(["Allow once", "Deny"]));
+    pi.settled();
+    assert_eq!(folder.answered("r1")["behavior"], "deny");
 }
 
 /// Real claude 2.1.354 on `npm run other | tee ../t3`: no `blocked_path` nor

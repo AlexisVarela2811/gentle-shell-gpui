@@ -11,7 +11,6 @@ use crate::features::session::SessionView;
 use crate::shared::language;
 use crate::shared::ui;
 use gentle_core::gentle_state::PermissionMode;
-use pi_rpc::remote::relay::Agent;
 
 impl SessionView {
     pub(crate) fn open_permission_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -40,10 +39,6 @@ impl SessionView {
         // until then.
         let current = self.mode;
         let default = self.mode_to_be();
-        // Antigravity never stops asking for some things, unless it starts
-        // with a flag.
-        let antigravity = self.agent == Some(Agent::Antigravity);
-        let lacks = move |mode| antigravity && mode == PermissionMode::SuperYolo;
         let pending = default.filter(|d| current.is_some_and(|c| c != *d));
         let folder_edits = self.permission.confirmed().folder_edits;
         let (icon, color) = if folder_edits && current == Some(PermissionMode::Normal) {
@@ -124,21 +119,13 @@ impl SessionView {
                         let (icon, color) = mode_style(Some(mode));
                         let weak = weak.clone();
                         let is_current = default == Some(mode);
-                        let lacks = lacks(mode);
                         let name = language::text(cx, mode.label_key());
-                        let says = match lacks {
-                            true => "session.permissions.mode_super_yolo_lacks",
-                            false => mode.description_key(),
-                        };
-                        let says = language::text(cx, says);
+                        let says = language::text(cx, mode.description_key());
                         h_flex()
                             .id(("mode", i))
                             .debug_selector(move || mode.id().into())
                             .role(Role::ListBoxOption)
-                            .aria_label(match lacks {
-                                true => format!("{name}. {says}"),
-                                false => name.clone(),
-                            })
+                            .aria_label(name.clone())
                             .aria_selected(is_current)
                             // The keyboard's row, apart from the mode in force.
                             .when(i == cursor, |this| this.aria_active_descendant())
@@ -148,10 +135,7 @@ impl SessionView {
                             .px_2()
                             .py_2()
                             .rounded(rems(ui::ISLAND_ROW / 16.))
-                            .map(|this| match lacks {
-                                true => this.cursor_not_allowed().opacity(0.5),
-                                false => this.cursor_pointer(),
-                            })
+                            .cursor_pointer()
                             .on_hover(keys.hover(i))
                             .when(i == cursor, |this| this.bg(ui::surface_hover()))
                             .child(
@@ -192,9 +176,6 @@ impl SessionView {
                             })
                             .on_click(cx.listener(
                                 move |state: &mut PopoverState, _, window, cx| {
-                                    if lacks {
-                                        return;
-                                    }
                                     state.dismiss(window, cx);
                                     let _ = weak
                                         .update(cx, |this, cx| this.choose_mode(mode, window, cx));
@@ -270,9 +251,6 @@ impl SessionView {
                     PermissionMode::ALL.len(),
                     move |i, state, window, cx| {
                         let mode = PermissionMode::ALL[i];
-                        if lacks(mode) {
-                            return;
-                        }
                         state.dismiss(window, cx);
                         let _ = pick.update(cx, |this, cx| this.choose_mode(mode, window, cx));
                     },

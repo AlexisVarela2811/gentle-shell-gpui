@@ -117,6 +117,9 @@ raw-window-handle = "0.6"
 # Pictures of a page an agent drives: WebView2's CapturePreview and its
 # completion handler. The version wry already locks.
 webview2-com = "0.39"
+# The version Windows shows in Installed apps, after an in-app update
+# (app_update::installed). The version GPUI already locks.
+windows-registry = "0.6.1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Globalization",

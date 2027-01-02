@@ -14,6 +14,9 @@ pub struct InstanceRecord {
     pub port: u16,
     pub token: String,
     pub pid: u32,
+    /// Older desktops treat unknown messages as requests to activate.
+    #[serde(default)]
+    pub cursors: bool,
 }
 
 #[derive(Serialize, Deserialize)]

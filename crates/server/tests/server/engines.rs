@@ -107,7 +107,7 @@ while IFS= read -r line; do
             printf '%s took the mode\n' "$who" >> lines; printf '%s' "$mode" > "mode-$who"
             desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"persisted\\\":false}"
           fi) &
-      elif [ -f only ] && [ "$mode" != "$(cat only)" ] || [ -f "keeps-$who" ] || [ "$who $mode" = 'agy super-yolo' ]; then
+      elif [ -f only ] && [ "$mode" != "$(cat only)" ] || [ -f "keeps-$who" ]; then
         desktop '\"ok\":false,\"error\":{\"code\":\"x\",\"message\":\"not here\"}'
       else now=$mode; desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"persisted\\\":false}"; fi ;;
     *gentle:desktop*apply_profile*)
@@ -1003,12 +1003,7 @@ fn the_mode_of_a_session_is_the_same_in_every_direction() {
                 engines.desktop("set_permission_mode", json!({"mode": mode}));
                 for to in [1, 2, 1, 0, 2, 0] {
                     let (name, model) = TO[to];
-                    // Antigravity has the nearest that isn't freer.
-                    let runs = match (name, mode) {
-                        ("agy", "super-yolo") => "yolo",
-                        _ => mode,
-                    };
-                    assert_eq!(engines.change(name, model), runs, "{mode} to {name}");
+                    assert_eq!(engines.change(name, model), mode, "{mode} to {name}");
                 }
                 assert_eq!(engines.read("overlaps"), "");
             });
@@ -1126,14 +1121,13 @@ fn the_mode_goes_on_from_a_session_that_sleeps() {
         engines.sleep();
         let started = engines.started().len();
         let (next, model) = TO[(at + 1) % 3];
-        let nearest = |name| if name == "agy" { "yolo" } else { "super-yolo" };
-        assert_eq!(engines.change(next, model), nearest(next));
+        assert_eq!(engines.change(next, model), "super-yolo");
         assert_eq!(engines.started().len(), started + 1);
         // It is as well when it only sleeps, and in a new server.
         engines.sleep();
-        assert_eq!(engines.told(next), nearest(next));
+        assert_eq!(engines.told(next), "super-yolo");
         let engines = engines.restart();
-        assert_eq!(engines.told(next), nearest(next));
+        assert_eq!(engines.told(next), "super-yolo");
     }
 }
 

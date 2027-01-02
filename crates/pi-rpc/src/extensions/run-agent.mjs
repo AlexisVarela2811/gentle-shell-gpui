@@ -503,6 +503,8 @@ You go on with this same conversation. Before you answer, read what Engram has a
     const ending = engine;
     engine = undefined;
     modes?.dispose();
+    // The next conversation has an adapter of its own: the one of this is gone.
+    modes = undefined;
     closeDialogs();
     // Another conversation has none of these.
     if (shown && ['new', 'resume', 'fork'].includes(reason)) session.ui.setWidget(WIDGET, undefined);

@@ -17,18 +17,30 @@ const CODE: &str = "s3cretc0de#st4te-of-it";
 
 // ── The stand-in ─────────────────────────────────────────────────────────
 
+/// Writes `text` to stdout in one go: `print!` tells its last line apart, and a
+/// code could be given between a page and the question for it.
+fn write_at_once(text: &str) {
+    let stdout = std::io::stdout();
+    #[cfg(unix)]
+    let stdout = std::os::fd::AsFd::as_fd(&stdout).try_clone_to_owned();
+    #[cfg(windows)]
+    let stdout = std::os::windows::io::AsHandle::as_handle(&stdout).try_clone_to_owned();
+    let mut stdout = std::fs::File::from(stdout.unwrap());
+    stdout.write_all(text.as_bytes()).unwrap();
+}
+
 /// Plays `login.json`: `{"print": text}` and `{"complain": text}` as they are,
 /// with no newline; `{"read": file}` keeps the line it is given in `file`;
 /// `"leave a helper"`; `{"file": name}` waits for it; `{"pause": ms}`;
-/// `"flood"` writes and never stops; `{"exit": code}`. Then it waits to be
+/// `"keep asking"` repeats a prompt without reading; `"flood"` writes and
+/// never stops; `{"exit": code}`. Then it waits to be
 /// ended, whatever happens to its input.
 pub fn play(dir: &Path) -> ! {
     let steps = std::fs::read(dir.join("login.json")).unwrap();
     let steps: Vec<Value> = serde_json::from_slice(&steps).unwrap();
     for step in steps {
         if let Some(text) = step["print"].as_str() {
-            print!("{text}");
-            std::io::stdout().flush().unwrap();
+            write_at_once(text);
         } else if let Some(text) = step["complain"].as_str() {
             eprint!("{text}");
         } else if let Some(file) = step["read"].as_str() {
@@ -48,6 +60,14 @@ pub fn play(dir: &Path) -> ! {
             }
         } else if let Some(ms) = step["pause"].as_u64() {
             std::thread::sleep(Duration::from_millis(ms));
+        } else if step == "keep asking" {
+            // An answer clears earlier output. Keep asking across that boundary,
+            // leaving more than the helper's 200 ms quiet gap between questions.
+            while dir.exists() {
+                print!("\nPaste code here > ");
+                std::io::stdout().flush().unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            }
         } else if step == "flood" {
             while dir.exists() {
                 let _ = std::io::stdout().write_all(&[b'x'; 8192]);
@@ -343,23 +363,26 @@ fn killing_it_ends_everything_it_started() {
 fn it_can_always_be_cancelled() {
     let cancel = json!({"type": "cancel"});
     let folder = Folder::of("claude");
-    let mut steps = vec![json!({"print": format!("visit: {PAGE}\n")})];
-    for n in 0..20 {
-        steps.push(json!({"file": format!("ask-{n}")}));
-        steps.push(json!({"print": "\nPaste code here > "}));
-    }
-    folder.signs_in(&steps);
+    folder.signs_in(&[
+        json!({"print": format!("visit: {PAGE}\n")}),
+        json!({"file": "ask"}),
+        json!("keep asking"),
+    ]);
     let mut login = SignIn::start(&folder, "claude", "--login");
+    eprintln!("Waiting for the initial prompt with unread input");
     let mut id = login.asked(PAGE);
     let answer = |id: &Value, length: usize| {
         let code = "c".repeat(length);
         json!({"type": "response", "id": id, "value": code})
     };
     login.send(answer(&id, 8 * 1024 + 1));
+    eprintln!("Waiting for the prompt after an oversized answer");
     id = login.asked_code();
+    // Only the helper itself can re-prompt for the oversized answer above.
+    std::fs::write(folder.dir.join("ask"), "").unwrap();
     for n in 0..20 {
         login.send(answer(&id, 8 * 1024));
-        std::fs::write(folder.dir.join(format!("ask-{n}")), "").unwrap();
+        eprintln!("Waiting for prompt ask-{n} with unread input");
         id = login.asked_code();
     }
     login.send(cancel.clone());
@@ -371,6 +394,7 @@ fn it_can_always_be_cancelled() {
     let folder = Folder::of("claude");
     folder.signs_in(&[json!({"print": format!("visit: {PAGE}\n")}), json!("flood")]);
     let mut login = SignIn::start(&folder, "claude", "--login");
+    eprintln!("Waiting for the initial prompt during the output flood");
     login.asked(PAGE);
     std::thread::sleep(Duration::from_secs(1));
     login.send(cancel);

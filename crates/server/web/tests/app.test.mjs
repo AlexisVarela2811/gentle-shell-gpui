@@ -6674,11 +6674,15 @@ test('a mode chosen elsewhere while this one is answered is the one the bar keep
   assert.equal(textOf(env.chip('Permission')), 'Normal');
 });
 
-test('a mode Antigravity doesn’t have shows disabled, with why', async (t) => {
+test('Antigravity can be put in every mode, Super YOLO too', async (t) => {
   const env = await modeSheet(t, { provider: 'antigravity' });
   await env.open();
-  assert.deepEqual(env.rows().map(({ off }) => off), [false, false, false, true]);
-  assert.equal(env.rows()[3].says, "Antigravity doesn't have it");
+  assert.deepEqual(env.rows().map(({ off }) => off), [false, false, false, false]);
+  assert.match(env.rows()[3].says, /No permission prompts/);
+  await byTag(env.body(), 'BUTTON')[3].click();
+  await settled();
+  assert.deepEqual(env.asked.filter(([name]) => name === 'set_permission_mode'), [['set_permission_mode', { mode: 'super-yolo' }, 's1']]);
+  assert.equal(textOf(env.chip('Permission')), 'Super YOLO');
 });
 
 test('a mode the session refuses says why, and the bar keeps the one it has', async (t) => {
@@ -10391,6 +10395,24 @@ for (const [what, subagents, tasks] of [
     assert.deepEqual(rows.map((li) => classed(li, 'run-task').map(textOf)[0] ?? null), tasks);
     assert.match(textOf(rows[0]), /running bash/);
     assert.match(rule('.runs .run-task'), /text-overflow: ellipsis; white-space: nowrap/);
+  });
+}
+
+for (const [who, more, buttons] of [['Gentle Shell', ['get_job_output', 'cancel_job'], ['Output', 'Stop']], ['Claude, which only lists them', [], []]]) {
+  test(`the background processes of ${who} offer only what the session does`, async (t) => {
+    const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+    t.mock.method(globalThis, 'fetch', async (path, options) => {
+      const { method } = JSON.parse(options.body);
+      if (method === 'capabilities') return answer({ ok: true, data: { methods: ['list_jobs', ...more], events: [] } });
+      return answer({ ok: true, success: true, data: { jobs: [{ id: 'b1', label: 'Run the suite', status: 'running', startedAt: Date.now(), endedAt: null, exitCode: null }] } });
+    });
+    env.stream.fire('snapshot', { messages: [], state: {}, questions: [] });
+    await settled();
+    await all(env.root).find((n) => n.getAttribute?.('aria-label') === 'Background processes: 1').click();
+    await settled();
+    const [row] = byTag(sheetBodyOf(env), 'LI');
+    assert.match(textOf(row), /Run the suite/);
+    assert.deepEqual(byTag(row, 'BUTTON').map(textOf), buttons);
   });
 }
 

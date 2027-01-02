@@ -448,7 +448,7 @@ fn desktop_rpc_answers_every_method() {
     assert_eq!(answer["data"], json!({"sequence": 0, "state": {}}));
     let answer = pi.desktop("list_subagents", json!({}));
     assert_eq!(answer["data"], json!({"agents": []}));
-    let answer = pi.desktop("list_jobs", json!({}));
+    let answer = pi.desktop("cancel_job", json!({}));
     assert_eq!(answer["ok"], false);
     assert_eq!(answer["error"]["code"], "unsupported_method");
 }
@@ -2234,6 +2234,183 @@ fn subagents_show_apart_and_can_be_stopped() {
     assert_eq!(pi.all("tool_execution_start").len(), 1);
 }
 
+/// Real claude 2.1.358 says `completed` only when the command exits with 0,
+/// and says it before it lists what is left; the other way is taken too.
+#[test]
+fn how_a_job_went_is_told_before_or_after_it_ends() {
+    let folder = with_claude();
+    let run = |ids: &[&str]| {
+        let task = |id: &&str| json!({"task_id": id, "task_type": "local_bash", "description": id});
+        let tasks: Vec<_> = ids.iter().map(task).collect();
+        json!({"say": {"type": "system", "subtype": "background_tasks_changed", "tasks": tasks}})
+    };
+    let ended = |id: &str, status: &str| {
+        json!({"say": {"type": "system", "subtype": "task_notification", "task_id": id,
+            "status": status, "summary": "x"}})
+    };
+    let ways = [
+        ("completed", "exited", Some(json!(0))),
+        ("failed", "failed", None),
+        ("stopped", "stopped", None),
+    ];
+    let mut steps = vec![want_user("p"), replay("p")];
+    for (said, ..) in &ways {
+        steps.extend([run(&[said]), ended(said, said), run(&[])]);
+        let late = format!("late {said}");
+        steps.extend([run(&[&late]), run(&[]), ended(&late, said)]);
+    }
+    steps.push(done(0.0));
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    pi.prompt("go");
+    pi.settled();
+    let widgets = pi.seen.iter();
+    let widgets = widgets.filter(|r| r["widgetKey"] == "gentle-desktop-rpc");
+    let events = widgets.map(desktop_payload);
+    let mut events = events.filter(|payload| payload["event"] == "jobs_update");
+    let last = events.next_back().unwrap()["data"].clone();
+    assert_eq!(last, pi.desktop("list_jobs", json!({}))["data"]);
+    for (said, status, code) in ways {
+        for id in [said.to_string(), format!("late {said}")] {
+            let mut jobs = last["jobs"].as_array().unwrap().iter();
+            let job = jobs.find(|job| job["id"] == *id).unwrap();
+            assert_eq!(job["status"], status, "{id}");
+            assert_eq!(job.get("exitCode"), code.as_ref(), "{id}");
+        }
+    }
+}
+
+/// One that took long goes after many that began later and ended before: how
+/// it went is told all the same, and it is the oldest end that leaves. Only
+/// its end says how it went, not its progress.
+#[test]
+fn the_last_jobs_that_ended_are_kept() {
+    let folder = with_claude();
+    let run = |ids: &[&str]| {
+        let task = |id: &&str| json!({"task_id": id, "task_type": "local_bash", "description": id});
+        let tasks: Vec<_> = ids.iter().map(task).collect();
+        json!({"say": {"type": "system", "subtype": "background_tasks_changed", "tasks": tasks}})
+    };
+    let told = |subtype: &str, id: &str, status: &str| {
+        json!({"say": {"type": "system", "subtype": subtype, "task_id": id,
+            "status": status, "summary": "x"}})
+    };
+    let mut steps = vec![want_user("p"), replay("p"), run(&["long"])];
+    let short: Vec<_> = (0..20).map(|n| format!("s{n}")).collect();
+    for id in &short {
+        steps.push(run(&["long", id]));
+        steps.push(told("task_progress", id, "waiting"));
+        steps.push(run(&["long"]));
+    }
+    steps.push(told("task_notification", "long", "failed"));
+    steps.push(run(&[]));
+    steps.push(done(0.0));
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    pi.prompt("go");
+    pi.settled();
+    let list = pi.desktop("list_jobs", json!({}));
+    let jobs = list["data"]["jobs"].as_array().unwrap().iter();
+    let jobs: Vec<_> = jobs
+        .map(|job| (job["id"].clone(), job["status"].clone()))
+        .collect();
+    let mut expected = vec![(json!("long"), json!("failed"))];
+    expected.extend(short[1..].iter().map(|id| (json!(id), json!("exited"))));
+    assert_eq!(jobs, expected);
+}
+
+/// Real claude 2.1.358: a command in the background and a `Monitor` are both
+/// `local_bash`, and each change lists all that run, subagents too.
+#[test]
+fn what_it_leaves_running_is_listed_as_jobs() {
+    let folder = with_claude();
+    let task = |id: &str, kind: &str| {
+        json!({"task_id": id, "task_type": kind, "description": format!("Run {id}"),
+            "start_time": 5})
+    };
+    let run = |tasks: Value| json!({"say": {"type": "system", "subtype": "background_tasks_changed", "tasks": tasks}});
+    let ended = |id: &str, status: &str| {
+        json!({"say": {"type": "system", "subtype": "task_notification", "task_id": id,
+            "status": status, "summary": "x"}})
+    };
+    let (one, two) = (task("b1", "local_bash"), task("b2", "local_bash"));
+    let mut steps = vec![want_user("p"), replay("p")];
+    steps.extend([
+        run(json!([one])),
+        run(json!([one, two, task("a1", "local_agent")])),
+    ]);
+    steps.extend(message("m", &[text("Waiting")]));
+    steps.push(done(0.0));
+    steps.push(want_user("p2"));
+    steps.push(replay("p2"));
+    steps.extend([
+        ended("b1", "completed"),
+        run(json!([two])),
+        ended("b2", "stopped"),
+        run(json!([])),
+        // One that goes on again keeps its id.
+        run(json!([two])),
+    ]);
+    steps.extend(message("m2", &[text("Done")]));
+    steps.push(done(0.0));
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    let offered = pi.desktop("capabilities", json!({}));
+    let offers = |list: &str, name: &str| {
+        let names = offered["data"][list].as_array().unwrap();
+        names.contains(&json!(name))
+    };
+    assert!(offers("methods", "list_jobs") && offers("events", "jobs_update"));
+    assert!(!offers("methods", "cancel_job"));
+    assert_eq!(
+        pi.desktop("list_jobs", json!({}))["data"],
+        json!({"jobs": []})
+    );
+    pi.prompt("go");
+    pi.settled();
+    let states = |data: &Value| -> Vec<String> {
+        let jobs = data["jobs"].as_array().unwrap().iter();
+        jobs.map(|job| {
+            let is_over = !job["endedAt"].is_null();
+            format!("{} {} {is_over}", job["id"], job["status"]).replace('"', "")
+        })
+        .collect()
+    };
+    let list = pi.desktop("list_jobs", json!({}));
+    assert_eq!(
+        states(&list["data"]),
+        ["b1 running false", "b2 running false"]
+    );
+    assert_eq!(list["data"]["jobs"][0]["label"], "Run b1");
+    assert_eq!(list["data"]["jobs"][0]["startedAt"], 5);
+    pi.prompt("and now");
+    pi.settled();
+    let told = |pi: &Translator| -> Vec<Vec<String>> {
+        let widgets = pi.seen.iter();
+        let widgets = widgets.filter(|r| r["widgetKey"] == "gentle-desktop-rpc");
+        let events = widgets.map(desktop_payload);
+        let events = events.filter(|payload| payload["event"] == "jobs_update");
+        events.map(|payload| states(&payload["data"])).collect()
+    };
+    assert_eq!(
+        told(&pi),
+        [
+            vec!["b1 running false"],
+            vec!["b1 running false", "b2 running false"],
+            vec!["b1 exited true", "b2 running false"],
+            vec!["b1 exited true", "b2 stopped true"],
+            vec!["b1 exited true", "b2 running false"],
+        ]
+    );
+    // Another conversation has none of them.
+    pi.get(json!({"type": "new_session"}));
+    assert_eq!(told(&pi).last().unwrap(), &Vec::<String>::new());
+    assert_eq!(
+        pi.desktop("list_jobs", json!({}))["data"],
+        json!({"jobs": []})
+    );
+}
+
 // ── Through the app's own transport ───────────────────────────────────────
 
 #[test]
@@ -2292,4 +2469,91 @@ fn the_apps_process_runs_it() {
         }
     }
     assert!(folder.agent_ends(1));
+}
+
+// ── Claude's sessions write to each other ─────────────────────────────────
+
+/// As seen with 2.1.358: what one writes to another has its name and the same
+/// id at both ends, and who it is among those that run is in claude's folder.
+#[test]
+fn what_claudes_sessions_write_to_each_other_is_told_as_between_pis() {
+    let mut folder = with_claude();
+    let config = folder.dir.join("own");
+    std::fs::create_dir_all(config.join("sessions")).unwrap();
+    for (file, id, name) in [
+        ("1.json", "n1", "One"),
+        ("2.json", "n2", "Two"),
+        ("3.json", "n3", "Twins"),
+        ("4.json", "n4", "Twins"),
+    ] {
+        let socket = format!("/tmp/{id}.sock");
+        let peer = json!({"sessionId": id, "name": name, "messagingSocketPath": socket});
+        std::fs::write(config.join("sessions").join(file), peer.to_string()).unwrap();
+    }
+    folder.vars.push(("CLAUDE_CONFIG_DIR", config.into()));
+    let to = [
+        ("t1", "One", json!("m1")),
+        ("t2", "uds:/tmp/n2.sock", json!("m2")),
+        ("t3", "One [6c8d01]", json!("m3")),
+        ("t4", "Twins", json!("m4")),
+        ("t5", "a-subagent", Value::Null),
+    ];
+    let mut steps = vec![want_user("p"), replay("p")];
+    let calls = to
+        .iter()
+        .map(|(id, to, _)| tool(id, "SendMessage", json!({"to": to, "message": "Go on"})));
+    steps.extend(message("m", &calls.collect::<Vec<_>>()));
+    for (id, _, sent) in &to {
+        let result = json!({"success": true, "message": "Sent", "msg_id": sent});
+        steps.push(tool_result(id, json!("Sent"), result));
+    }
+    let heard = |from: &str, kind: &str| {
+        json!({"say": {"type": "user", "isReplay": true, "isSynthetic": true, "uuid": "u",
+            "message": {"role": "user", "content": "<cross-session-message>Done</cross-session-message>"},
+            "origin": {"kind": kind, "from": from, "msg_id": "m9", "name": "Two", "body": "Done"}}})
+    };
+    steps.push(heard("uds:/tmp/n2.sock", "peer"));
+    steps.push(heard("uds:/tmp/gone.sock", "peer"));
+    steps.push(heard("uds:/tmp/n2.sock", "task"));
+    steps.extend(message("n", &[text("Good")]));
+    steps.push(done(0.25));
+    let mut pi = folder.script(1, &steps).start();
+    let file = pi.file();
+    pi.prompt("Hi");
+    pi.settled();
+
+    let ends = pi.all("tool_execution_end").into_iter();
+    let ends: Vec<_> = ends
+        .map(|end| end["result"]["details"]["gentleAgents"].clone())
+        .collect();
+    let sent = |id: &str, to: &str, name: &str| json!({"messageId": id, "recipientSessionId": to, "recipientLabel": name});
+    let want = [
+        sent("m1", "n1", "One"),
+        sent("m2", "n2", "Two"),
+        sent("m3", "n1", "One"),
+        sent("m4", "Twins", "Twins"),
+        Value::Null,
+    ];
+    assert_eq!(ends, want);
+
+    let heard: Vec<_> = pi.messages("custom").into_iter().cloned().collect();
+    let about = |from: &str| {
+        json!({"gentleAgents": {"agent": "Two", "senderLabel": "Two",
+        "senderSessionId": from, "correlationId": "m9", "message": "Done"}})
+    };
+    let about = [about("n2"), about("uds:/tmp/gone.sock")];
+    assert_eq!(heard.len(), 2);
+    for (message, about) in heard.iter().zip(&about) {
+        assert_eq!(message["customType"], "gentle-agents.orchestrator-message");
+        assert_eq!(message["content"], "Done");
+        assert_eq!(message["display"], true);
+        assert_eq!(&message["details"], about);
+    }
+    let kept = entries(&file);
+    let kept = kept.iter().filter(|one| one["type"] == "custom_message");
+    assert_eq!(kept.count(), 2);
+
+    // What the others know this one by.
+    let state = pi.get(json!({"type": "get_state"}));
+    assert_eq!(state["nativeSessionId"], native_of(&file));
 }

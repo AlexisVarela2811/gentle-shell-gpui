@@ -106,7 +106,7 @@ fn read_user_themes(agent: &Path) -> Vec<Theme> {
 /// modification time, so a poll notices themes (and their scenes and
 /// images) added, edited or removed. Folders (the app's `previews` and
 /// `examples`) don't count: no theme lives in them.
-fn dir_stamp(dir: &Path) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
+pub(crate) fn dir_stamp(dir: &Path) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };

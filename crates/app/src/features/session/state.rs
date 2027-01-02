@@ -3628,8 +3628,10 @@ pub(in crate::features::session) mod desktop {
             }
 
             /// The pending timeout for `generation` fired. The request is
-            /// dropped and the timeout is reported rather than disappearing
-            /// silently.
+            /// dropped and the snapshot keeps the timeout, for the Usage
+            /// screen. Only a refresh, which the user asked for, also reports
+            /// it: the tab asks for the first read by itself, and an agent that
+            /// is still starting answers late.
             pub(in crate::features::session) fn expire(
                 &mut self,
                 session: &mut DesktopSession,
@@ -3638,10 +3640,13 @@ pub(in crate::features::session) mod desktop {
                 if generation != self.generation || !owns_pending(session) {
                     return Applied::default();
                 }
+                let asked = session
+                    .pending()
+                    .is_some_and(|(_, method)| method == DesktopMethod::RefreshSubscriptionUsage);
                 self.rollback(session);
                 self.report = Some(Report::Timeout);
                 Applied {
-                    report: Some(Report::Timeout),
+                    report: asked.then_some(Report::Timeout),
                     ..Applied::default()
                 }
             }
@@ -7303,11 +7308,19 @@ mod tests {
                 .is_empty()
         );
 
-        // Its own timer drops the request and reports the timeout.
+        // Its own timer drops the request. The tab asked by itself, so only the
+        // Usage screen says it, not the conversation.
         let timed_out = subscription.expire(&mut session, generation);
         assert!(timed_out.sends.is_empty());
-        assert_eq!(timed_out.report, Some(SubscriptionReport::Timeout));
+        assert_eq!(timed_out.report, None);
         assert!(subscription.snapshot().error.is_some());
+        assert!(!subscription.snapshot().pending);
+
+        // The user's own refresh reports it.
+        let refreshed = subscription.refresh(&mut session);
+        let generation = refreshed.sends[0].generation;
+        let timed_out = subscription.expire(&mut session, generation);
+        assert_eq!(timed_out.report, Some(SubscriptionReport::Timeout));
 
         // A rejected outer prompt rolls back and reports a transport failure.
         let refreshed = subscription.refresh(&mut session);

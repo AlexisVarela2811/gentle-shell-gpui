@@ -146,7 +146,7 @@ impl Played {
 
     /// [`Self::settle`], with a host that answers the tab's Desktop channel
     /// (`desktop_answer`) when `answering`.
-    fn settle_answering(
+    pub(super) fn settle_answering(
         &mut self,
         view: &Entity<SessionView>,
         cx: &mut VisualTestContext,
@@ -227,7 +227,7 @@ impl Played {
     }
 
     /// The Desktop requests the tab sent, as their documents.
-    fn desktop(&self) -> Vec<Value> {
+    pub(super) fn desktop(&self) -> Vec<Value> {
         self.sent_of("desktop")
             .iter()
             .filter_map(|message| serde_json::from_str(message["payload"].as_str()?).ok())
@@ -236,7 +236,7 @@ impl Played {
 }
 
 /// The host's snapshot of its conversation, which every attachment gets.
-fn session_attached(played: &Played) {
+pub(super) fn session_attached(played: &Played) {
     played.session.deliver(&wire::snapshot(
         SESSION,
         json!([{"role": "user", "content": "hello"}]),

@@ -82,7 +82,7 @@ Gentle Shell's own variables (`GENTLE_PI_CONFIG_HOME`, `GENTLE_SHELL_NO_AUTO_SET
 On startup (at most every 6 hours) the app checks this repo's GitHub releases and shows an **Update** pill in the title bar when a newer version exists. Configuration → App shows the current version and has Check for updates, Release notes, **Download & install** and Skip this version. Nothing installs without your click; the download is verified against the release's `SHA256SUMS` first. Then **Restart now** saves your workspaces, quits and opens the new version.
 
 - macOS: the `.app` is replaced in place; if its folder isn't writable (e.g. `/Applications` without permission) the app says so. Builds run with `cargo run` don't self-update.
-- Windows: the old files are kept as `*.old` (`gentle-shell-gpui.exe.old`) until the next start.
+- Windows: the old files are kept as `*.old` (`gentle-shell-gpui.exe.old`) until the next start. The next start also corrects the version in Settings → Apps → Installed apps, which only Setup writes otherwise.
 - Linux: the binary is replaced in place, keeping its permissions.
 
 The check cache and the skipped version are in `<data dir>/gentle-shell-gpui/app-update.json`.

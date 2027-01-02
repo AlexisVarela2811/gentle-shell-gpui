@@ -23,6 +23,7 @@ pub mod composer_rows;
 pub mod contrast;
 pub mod crash_report;
 pub mod credits;
+pub mod cursor;
 pub mod design_board;
 pub mod devices;
 pub mod diagnostics;

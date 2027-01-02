@@ -20,6 +20,8 @@ use crate::shared::language;
 mod archive;
 mod cache;
 mod install;
+#[cfg(any(windows, test))]
+mod installed;
 mod network;
 mod relaunch;
 mod release;
@@ -362,6 +364,8 @@ pub fn init(cx: &mut App) {
     cx.background_executor()
         .spawn(async {
             remove_leftovers();
+            #[cfg(windows)]
+            installed::tell_version();
             repair::repair_conpty();
         })
         .detach();

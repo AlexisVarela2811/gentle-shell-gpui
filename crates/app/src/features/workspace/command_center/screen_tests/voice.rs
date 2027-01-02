@@ -4,7 +4,7 @@
 use gentle_core::remote_machines::THIS_MACHINE;
 use gpui_kit::component::WindowExt as _;
 use pi_rpc::remote::plain;
-use pi_rpc::remote::relay::Activity;
+use pi_rpc::remote::relay::{Activity, Agent};
 
 use super::super::super::all_sessions::tests::{listed, serve};
 use super::attaching::{UNREAD, images};
@@ -79,11 +79,483 @@ impl Home {
         assert!(self.shows("voice-recording-pulse"));
     }
 
+    fn unanswered_start(&mut self) -> String {
+        self.click("voice-button");
+        assert_eq!(self.asked_voice(ONE).unwrap().1, "voice_start");
+        self.cx.executor().advance_clock(Duration::from_secs(11));
+        self.cx.run_until_parked();
+        let (id, method) = self.asked_voice(ONE).expect("reconcile after timeout");
+        assert_eq!(method, "voice_status");
+        id
+    }
+
+    #[track_caller]
+    fn escape_during_start_recovery(&mut self) {
+        self.types("mine");
+        let id = self.unanswered_start();
+        self.keys("escape");
+        self.voice_tells(ONE, answered(&id, status(true, true, false)));
+        self.takes_voice(ONE, "voice_cancel");
+        assert_eq!(self.asked_voice(ONE), None);
+        assert!(self.sent(ONE, 0).is_empty());
+        assert!(self.sent(TWO, 0).is_empty());
+    }
+
+    fn native(&mut self, agent: Agent) {
+        let session = self.agents[TWO].clone();
+        self.cx
+            .update(|_, cx| session.update(cx, |s, _| s.run_by(Some(agent))));
+        self.cx.update(|window, cx| {
+            window.activate_window();
+            cx.bind_keys([gpui_kit::KeyBinding::new(
+                "ctrl-shift-space",
+                ToggleVoice,
+                Some(crate::features::session::CONTEXT),
+            )]);
+        });
+        self.at_tab(12);
+        self.redraw();
+    }
+
+    fn dismiss_close_notice(&mut self) {
+        // The two-line tab-close notification can cover the mic button.
+        self.cx.update(|window, cx| window.clear_notifications(cx));
+        self.cx.executor().advance_clock(Duration::from_secs(1));
+        self.redraw();
+    }
+
     fn composer(&self, n: usize) -> String {
         self.agents[n].read_with(&self.cx, |agent, cx| {
             agent.composer().read(cx).value().to_string()
         })
     }
+}
+
+#[gpui::test]
+fn native_composers_borrow_only_the_microphone(cx: &mut TestAppContext) {
+    for agent in [Agent::Claude, Agent::Antigravity] {
+        let mut home = Home::new(cx);
+        home.native(agent);
+        assert!(!home.shows("voice-button"));
+        home.offers_voice(ONE, true);
+        home.back_home();
+        home.target("command-center-target-1");
+        home.records(ONE, 3);
+        home.whole(ONE, 4, "center");
+        assert_eq!(home.message(), "center");
+        home.at_tab(12);
+        home.types("mine ");
+        assert_eq!(home.composer(TWO), "mine ");
+        assert!(home.shows("voice-button"), "{agent:?} composer");
+        home.records(ONE, 5);
+        home.partial(ONE, 6, "hello");
+        assert_eq!(home.composer(TWO), "mine hello");
+        home.back_home();
+        home.says("A session is already dictating.");
+        home.click("voice-button");
+        assert_eq!(home.asked_voice(ONE), None);
+        home.whole(ONE, 7, "hello there");
+        assert_eq!(home.message(), "center");
+        assert_eq!(home.composer(TWO), "mine hello there");
+        assert_eq!(home.composer(ONE), "");
+        home.at_tab(12);
+        home.records(ONE, 8);
+        home.partial(ONE, 9, "oops");
+        home.keys("escape");
+        home.whole(ONE, 10, "oops!");
+        home.takes_voice(ONE, "voice_cancel");
+        assert_eq!(home.composer(TWO), "mine hello there");
+        home.keys("ctrl-shift-space");
+        home.takes_voice(ONE, "voice_start");
+        home.voice_tells(ONE, told(11, status(true, true, false)));
+        home.keys("enter");
+        home.takes_voice(ONE, "voice_stop");
+        home.whole(ONE, 12, "friend");
+        assert_eq!(home.sent(TWO, 1), [json!("mine hello there friend")]);
+        assert!(home.sent(ONE, 0).is_empty());
+        assert_eq!(home.composer(ONE), "");
+    }
+}
+
+#[gpui::test]
+fn native_start_timeout_keeps_a_recovered_microphone_cancellable(cx: &mut TestAppContext) {
+    for agent in [Agent::Claude, Agent::Antigravity] {
+        let mut home = Home::new(cx);
+        home.offers_voice(ONE, true);
+        home.native(agent);
+        home.types("mine ");
+        let id = home.unanswered_start();
+        if agent == Agent::Antigravity {
+            // Another click while the outcome is unknown must not queue a start.
+            home.click("voice-button");
+        }
+        home.voice_tells(ONE, answered(&id, status(true, true, false)));
+        assert!(home.shows("voice-recording-pulse"));
+        home.partial(ONE, 3, "heard");
+        assert_eq!(home.composer(TWO), "mine heard");
+        home.keys("escape");
+        home.takes_voice(ONE, "voice_cancel");
+        home.whole(ONE, 4, "late");
+        assert_eq!(home.composer(TWO), "mine ");
+        assert_eq!(home.composer(ONE), "");
+        assert!(home.sent(TWO, 0).is_empty());
+        assert!(home.sent(ONE, 0).is_empty());
+    }
+}
+
+#[gpui::test]
+fn native_escape_during_start_recovery(cx: &mut TestAppContext) {
+    for agent in [Agent::Claude, Agent::Antigravity] {
+        let mut home = Home::new(cx);
+        home.offers_voice(ONE, true);
+        home.native(agent);
+        home.escape_during_start_recovery();
+        home.whole(ONE, 3, "late");
+        assert_eq!(home.composer(TWO), "mine");
+        assert_eq!(home.composer(ONE), "");
+    }
+}
+
+#[gpui::test]
+fn own_escape_during_start_recovery(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.at_tab(11);
+    home.escape_during_start_recovery();
+    assert_eq!(home.composer(ONE), "mine");
+}
+
+#[gpui::test]
+fn center_escape_during_start_recovery(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.target("command-center-target-1");
+    let to = home.talks_to();
+    home.escape_during_start_recovery();
+    assert_eq!((home.message(), home.talks_to()), ("mine".into(), to));
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn a_failed_start_read_keeps_the_native_destination(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Claude);
+    home.types("mine ");
+    let id = home.unanswered_start();
+    home.voice_tells(ONE, refused(&id, "internal"));
+    assert_eq!(home.asked_voice(ONE), None);
+    home.keys("ctrl-shift-space");
+    let (retry, method) = home.asked_voice(ONE).expect("manual retry");
+    assert_eq!(method, "voice_status");
+    home.voice_tells(ONE, answered(&retry, status(true, true, false)));
+    home.whole(ONE, 3, "heard");
+    assert_eq!(home.composer(TWO), "mine heard");
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn an_idle_start_read_keeps_the_native_microphone_cancellable(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Antigravity);
+    home.types("mine");
+    let id = home.unanswered_start();
+    home.voice_tells(ONE, answered(&id, status(true, false, false)));
+    assert_eq!(home.asked_voice(ONE), None);
+    home.keys("escape");
+    home.takes_voice(ONE, "voice_cancel");
+    home.whole(ONE, 3, "late");
+    assert_eq!(home.composer(TWO), "mine");
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn a_native_composer_cannot_claim_an_unanswered_start(cx: &mut TestAppContext) {
+    for center in [false, true] {
+        let mut home = Home::new(cx);
+        home.offers_voice(ONE, true);
+        if !center {
+            home.at_tab(11);
+        }
+        let id = home.unanswered_start();
+        home.native(Agent::Claude);
+        assert!(!home.shows("voice-button"));
+        home.keys("ctrl-shift-space");
+        // A hidden Center closes an open mic, but still takes its final.
+        home.voice_tells(ONE, answered(&id, status(true, false, true)));
+        home.whole(ONE, 3, "original");
+        assert_eq!(home.composer(TWO), "");
+        assert_eq!(home.composer(ONE), if center { "" } else { "original" });
+        home.back_home();
+        assert_eq!(home.message(), if center { "original" } else { "" });
+    }
+}
+
+#[gpui::test]
+fn a_refused_native_start_releases_the_microphone(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Claude);
+    home.types("mine");
+    home.click("voice-button");
+    home.refuses_voice(ONE, "voice_start", "internal", status(true, false, false));
+    assert_eq!(home.asked_voice(ONE), None);
+    home.back_home();
+    home.records(ONE, 3);
+    home.whole(ONE, 4, "center");
+    assert_eq!(home.message(), "center");
+    assert_eq!(home.composer(TWO), "mine");
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn center_cannot_repeat_a_native_install_awaiting_acknowledgement(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, false);
+    home.native(Agent::Claude);
+    home.click("voice-button");
+    home.redraw();
+    home.click("voice-install-confirm");
+    home.back_home();
+    home.click("voice-button");
+    home.redraw();
+    assert!(!home.shows("voice-install-confirm"));
+    let (id, method) = home.asked_voice(ONE).unwrap();
+    assert_eq!(method, "voice_install");
+    home.voice_tells(ONE, answered(&id, json!({"started": true})));
+    home.voice_tells(ONE, told(3, status(true, false, false)));
+    home.records(ONE, 4);
+    home.whole(ONE, 5, "center");
+    assert_eq!(home.message(), "center");
+    assert_eq!(home.composer(TWO), "");
+}
+
+#[gpui::test]
+fn native_composer_needs_consent_and_releases_voice_on_close(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, false);
+    home.native(Agent::Antigravity);
+    home.click("voice-button");
+    home.redraw();
+    home.click("voice-install-cancel");
+    assert_eq!(home.asked_voice(ONE), None);
+    home.click("voice-button");
+    home.redraw();
+    home.click("voice-install-confirm");
+    let (id, method) = home.asked_voice(ONE).unwrap();
+    assert_eq!(method, "voice_install");
+    home.voice_tells(ONE, answered(&id, json!({"started": true})));
+    home.voice_tells(ONE, told(3, status(true, false, false)));
+    home.records(ONE, 4);
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.close_tab_now(1, window, cx);
+    });
+    home.takes_voice(ONE, "voice_cancel");
+    home.back_home();
+    home.dismiss_close_notice();
+    home.records(ONE, 5);
+    home.whole(ONE, 6, "here");
+    assert_eq!(home.message(), "here");
+    assert_eq!(home.composer(TWO), "");
+}
+
+#[gpui::test]
+fn closing_during_start_reconciliation_cancels_even_a_silent_mic(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Claude);
+    let id = home.unanswered_start();
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.close_tab_now(1, window, cx);
+    });
+    home.voice_tells(ONE, answered(&id, status(true, true, false)));
+    home.takes_voice(ONE, "voice_cancel");
+    assert_eq!(home.asked_voice(ONE), None);
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn closing_a_native_composer_keeps_a_refused_cancel_out_of_the_lender(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Claude);
+    home.records(ONE, 3);
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.close_tab_now(1, window, cx);
+    });
+    home.refuses_voice(ONE, "voice_cancel", "internal", status(true, true, false));
+    assert_eq!(home.asked_voice(ONE), None);
+    home.partial(ONE, 4, "still live");
+    home.partial(ONE, 5, "still live here");
+    assert_eq!(home.composer(ONE), "");
+    home.takes_voice(ONE, "voice_cancel");
+    assert_eq!(home.asked_voice(ONE), None);
+    assert!(!home.shows("voice-recording-pulse"));
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn native_stop_and_send_receive_the_final_after_idle(cx: &mut TestAppContext) {
+    for agent in [Agent::Antigravity, Agent::Claude] {
+        for send in [false, true] {
+            let mut home = Home::new(cx);
+            home.offers_voice(ONE, true);
+            home.native(agent);
+            home.types("mine ");
+            home.records(ONE, 3);
+            home.partial(ONE, 4, "hello");
+            assert_eq!(home.composer(TWO), "mine hello");
+            home.click(if send { "send" } else { "voice-button" });
+            home.takes_voice(ONE, "voice_stop");
+            home.voice_tells(ONE, told(5, status(true, false, true)));
+            home.voice_tells(ONE, told(6, status(true, false, false)));
+            if send {
+                // Repeated send while the final decode is still outstanding.
+                home.click("send");
+            }
+            assert_eq!(home.composer(TWO), "mine hello");
+            assert!(home.sent(TWO, 0).is_empty());
+            home.whole(ONE, 7, "hello there");
+            assert_eq!(home.composer(ONE), "");
+            assert!(home.sent(ONE, 0).is_empty());
+            if send {
+                assert_eq!(home.sent(TWO, 1), [json!("mine hello there")]);
+                assert_eq!(home.composer(TWO), "");
+            } else {
+                assert_eq!(home.composer(TWO), "mine hello there");
+                assert!(home.sent(TWO, 0).is_empty());
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn an_idle_status_read_does_not_end_a_native_decode(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Claude);
+    home.types("mine ");
+    home.records(ONE, 3);
+    home.partial(ONE, 4, "hello");
+    home.click("send");
+    // The decode overtakes the stop reply and its reconciliation read.
+    home.voice_tells(ONE, told(5, status(true, false, true)));
+    home.refuses_voice(ONE, "voice_stop", "internal", status(true, false, false));
+    assert_eq!(home.composer(TWO), "mine hello");
+    assert!(home.sent(TWO, 0).is_empty());
+    home.whole(ONE, 6, "hello there");
+    assert_eq!(home.sent(TWO, 1), [json!("mine hello there")]);
+    assert_eq!(home.composer(ONE), "");
+    assert!(home.sent(ONE, 0).is_empty());
+}
+
+#[gpui::test]
+fn center_send_waits_for_the_final_across_idle(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.target("command-center-target-1");
+    home.records(ONE, 3);
+    home.partial(ONE, 4, "ship");
+    home.keys("enter");
+    home.takes_voice(ONE, "voice_stop");
+    home.voice_tells(ONE, told(5, status(true, false, true)));
+    home.voice_tells(ONE, told(6, status(true, false, false)));
+    home.keys("enter");
+    assert!(home.sent(TWO, 0).is_empty());
+    assert_eq!(home.message(), "ship");
+    home.whole(ONE, 7, "ship it");
+    assert_eq!(home.sent(TWO, 1), [json!("ship it")]);
+    assert!(home.message().is_empty());
+    assert!(home.sent(ONE, 0).is_empty());
+}
+
+#[gpui::test]
+fn a_native_composer_cannot_borrow_a_pending_decode(cx: &mut TestAppContext) {
+    for center in [false, true] {
+        let mut home = Home::new(cx);
+        home.offers_voice(ONE, true);
+        if !center {
+            home.at_tab(11);
+        }
+        home.records(ONE, 3);
+        home.click("voice-button");
+        home.takes_voice(ONE, "voice_stop");
+        home.voice_tells(ONE, told(4, status(true, false, true)));
+        home.voice_tells(ONE, told(5, status(true, false, false)));
+        home.native(Agent::Antigravity);
+        home.keys("ctrl-shift-space");
+        assert_eq!(home.asked_voice(ONE), None);
+        home.whole(ONE, 6, "original");
+        assert_eq!(home.composer(TWO), "");
+        assert_eq!(home.composer(ONE), if center { "" } else { "original" });
+        home.records(ONE, 7);
+        home.whole(ONE, 8, "next");
+        assert_eq!(home.composer(TWO), "next");
+        home.back_home();
+        assert_eq!(home.message(), if center { "original" } else { "" });
+    }
+}
+
+#[gpui::test]
+fn another_take_cannot_claim_a_native_decode_after_idle(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Antigravity);
+    home.records(ONE, 3);
+    home.partial(ONE, 4, "mine");
+    home.click("voice-button");
+    home.takes_voice(ONE, "voice_stop");
+    home.voice_tells(ONE, told(5, status(true, false, true)));
+    home.voice_tells(ONE, told(6, status(true, false, false)));
+    home.at_tab(11);
+    home.click("voice-button");
+    home.whole(ONE, 7, "mine alone");
+    assert_eq!(home.composer(ONE), "");
+    assert_eq!(home.composer(TWO), "mine alone");
+    assert_eq!(home.asked_voice(ONE), None);
+}
+
+#[gpui::test]
+fn a_native_send_ends_with_the_take_even_without_a_transcript(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Claude);
+    home.records(ONE, 3);
+    home.keys("enter");
+    home.takes_voice(ONE, "voice_stop");
+    home.voice_tells(ONE, told(4, status(true, false, false)));
+    home.records(ONE, 5);
+    home.whole(ONE, 6, "not sent");
+    assert!(home.sent(TWO, 0).is_empty());
+    assert_eq!(home.composer(TWO), "not sent");
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn native_composer_never_switches_a_take_to_another_machine(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::apart(cx);
+    home.back(FAR);
+    home.offers_voice(FAR, true);
+    home.native(Agent::Claude);
+    assert!(!home.shows("voice-button"));
+    home.cx.dispatch_action(ToggleVoice);
+    assert_eq!(home.asked_voice(FAR), None);
+    home.offers_voice(ONE, true);
+    assert!(
+        home.shows("voice-button"),
+        "the local peer became available"
+    );
+    home.records(ONE, 3);
+    home.partial(ONE, 4, "keep");
+    home.keys("enter");
+    home.takes_voice(ONE, "voice_stop");
+    home.feed(ONE, [Incoming::Exited(Some(1))]);
+    home.redraw();
+    assert!(!home.shows("voice-button"));
+    assert_eq!(home.composer(TWO), "keep");
+    assert_eq!(home.asked_voice(FAR), None);
+    assert!(home.sent(TWO, 0).is_empty());
 }
 
 /// It writes where the caret is, each time instead of what it had written,
@@ -292,7 +764,12 @@ fn what_is_dictated_stays_in_its_field(cx: &mut TestAppContext) {
 /// microphone closes first.
 #[gpui::test]
 fn the_dictation_ends_with_the_one_that_listens(cx: &mut TestAppContext) {
-    for closes in [false, true] {
+    for (closes, unanswered, gap) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let mut home = Home::new(cx);
         let here = [listed("one", Activity::Idle, None)];
         let _served = serve(here.to_vec(), Vec::new(), &mut home.cx);
@@ -308,8 +785,15 @@ fn the_dictation_ends_with_the_one_that_listens(cx: &mut TestAppContext) {
         home.offers_voice(ONE, true);
         home.target("command-center-target-1");
         home.types("mine ");
-        home.records(ONE, 3);
-        home.partial(ONE, 4, "hello");
+        if unanswered {
+            home.unanswered_start();
+            if gap {
+                home.voice_tells(ONE, told(5, status(true, true, false)));
+            }
+        } else {
+            home.records(ONE, 3);
+            home.partial(ONE, 4, "hello");
+        }
         if closes {
             // Nothing but its tab keeps it.
             home.agents[ONE] = home.agents[TWO].clone();
@@ -332,17 +816,17 @@ fn the_dictation_ends_with_the_one_that_listens(cx: &mut TestAppContext) {
                 "it goes on listening: {told:?}"
             );
             home.back_home();
-            // What says that the tab closed comes down, in real time, over the
-            // button when it takes two lines.
-            home.cx.update(|window, cx| window.clear_notifications(cx));
-            home.cx.executor().advance_clock(Duration::from_secs(1));
+            home.dismiss_close_notice();
         } else {
             home.keys("enter");
             home.feed(ONE, [Incoming::Exited(Some(1))]);
         }
         home.redraw();
         home.says(LOST);
-        assert_eq!(home.message(), "mine hello");
+        assert_eq!(
+            home.message(),
+            if unanswered { "mine " } else { "mine hello" }
+        );
         assert!(!home.shows("voice-recording-pulse"));
         assert!(home.sent(TWO, 0).is_empty());
         home.offers_voice(TWO, true);

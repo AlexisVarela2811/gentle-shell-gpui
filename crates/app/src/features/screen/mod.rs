@@ -28,6 +28,17 @@
 //! - Windows only: `close(pid)`, what `quit` does there (Unix signals it).
 
 pub mod cli;
+
+/// A background browser action may be visible even when the app lacks focus.
+#[cfg(target_os = "macos")]
+pub(crate) fn visible_at(id: u64, x: f64, y: f64) -> bool {
+    native::windows().is_ok_and(|windows| {
+        windows
+            .iter()
+            .find(|w| (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y))
+            .is_some_and(|w| w.id == id)
+    })
+}
 mod numbers;
 mod waiting;
 

@@ -118,13 +118,16 @@ pub struct DocsView {
 impl EventEmitter<DocsEvent> for DocsView {}
 
 impl DocsView {
-    /// `skill_dir`: where an open agent tab found the skill, if one did.
+    /// `skill_dir`: where an open agent tab found the skill, if one did. Only
+    /// Gentle Shell's tabs tell it, so otherwise it is looked for among what
+    /// Gentle Shell has installed.
     pub fn new(
         root: PathBuf,
         skill_dir: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let skill_dir = skill_dir.or_else(|| installed_skill_dir(&pi_rpc::resolve_homes().agent));
         let name = cx.new(|cx| InputState::new(window, cx));
         let name_sub = cx.subscribe(&name, |this, _, event: &InputEvent, cx| {
             if let InputEvent::PressEnter { .. } = event {
@@ -195,11 +198,13 @@ impl DocsView {
                 .background_executor()
                 .spawn(async move {
                     crate::features::setup::run_gentle_shell(&root, &["install", SKILL_SOURCE])
+                        .map(|_| installed_skill_dir(&pi_rpc::resolve_homes().agent))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.skill = match result {
-                    Ok(_) => SkillState::JustInstalled,
+                    Ok(Some(dir)) => SkillState::Ready(dir),
+                    Ok(None) => SkillState::JustInstalled,
                     Err(output) => {
                         let line = output
                             .lines()
@@ -211,6 +216,9 @@ impl DocsView {
                         SkillState::Failed(line)
                     }
                 };
+                if matches!(this.skill, SkillState::Ready(_)) {
+                    this.reload(cx);
+                }
                 cx.notify();
             });
         });
@@ -252,6 +260,35 @@ impl DocsView {
         self.asking = None;
         cx.notify();
     }
+}
+
+/// Where the skill is, when Gentle Shell, whose agent folder is `agent`, has it
+/// installed for the user: its package is in its `settings.json`, and in the
+/// folder Pi keeps those of git in (`git/<host>/<path>`).
+fn installed_skill_dir(agent: &Path) -> Option<PathBuf> {
+    let settings = fs::read_to_string(agent.join("settings.json")).ok()?;
+    let settings: serde_json::Value = serde_json::from_str(&settings).ok()?;
+    let mut packages = settings["packages"].as_array()?.iter();
+    let is_skill = |source: &str| {
+        let rest = source.strip_prefix(SKILL_SOURCE);
+        // A version of it, pinned.
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
+    };
+    packages
+        .any(|package| {
+            package
+                .as_str()
+                .or(package["source"].as_str())
+                .is_some_and(is_skill)
+        })
+        .then_some(())?;
+    let repository = SKILL_SOURCE.strip_prefix("git:")?;
+    let dir = agent
+        .join("git")
+        .join(repository)
+        .join("skills")
+        .join(SKILL);
+    dir.join("SKILL.md").is_file().then_some(dir)
 }
 
 /// Blocking: the documents under `<root>/docs` with their standing from
@@ -346,4 +383,41 @@ fn check(root: &Path, script: &Path, words: &Words) -> Result<Report, String> {
                 .unwrap_or_default()
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
+    use super::{SKILL_SOURCE, fs, installed_skill_dir};
+
+    #[test]
+    fn the_skill_is_found_where_gentle_shell_installed_it() {
+        let agent = std::env::temp_dir().join(format!("gs-docs-skill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&agent);
+        let dir = agent
+            .join("git/github.com/ismaelosuna7824/gentle-architecture-docs")
+            .join("skills/architecture-docs");
+        fs::create_dir_all(&dir).unwrap();
+        let found = |packages: &str| {
+            let settings = format!(r#"{{"packages": {packages}}}"#);
+            fs::write(agent.join("settings.json"), settings).unwrap();
+            installed_skill_dir(&agent)
+        };
+        let installed = format!(r#"["npm:other", "{SKILL_SOURCE}"]"#);
+        assert_eq!(found(&installed), None, "its files aren't there");
+        fs::write(dir.join("SKILL.md"), "").unwrap();
+        for packages in [
+            installed,
+            format!(r#"["{SKILL_SOURCE}@v1"]"#),
+            format!(r#"[{{"source": "{SKILL_SOURCE}"}}]"#),
+        ] {
+            assert_eq!(found(&packages).as_deref(), Some(&*dir), "{packages}");
+        }
+        // Files that stay after it was taken out.
+        for packages in ["[]", r#"["npm:other"]"#, "null"] {
+            assert_eq!(found(packages), None, "{packages}");
+        }
+        assert_eq!(found(&format!(r#"["{SKILL_SOURCE}-more"]"#)), None);
+        fs::remove_dir_all(&agent).unwrap();
+    }
 }

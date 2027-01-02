@@ -176,6 +176,28 @@ pub(super) struct NativeView {
 }
 
 impl NativeView {
+    pub(super) fn screen_rect(&self) -> Option<[f64; 4]> {
+        if !self.placed?.2 {
+            return None;
+        }
+        let child = x_window(&self.webview)?;
+        X.with(|x| {
+            let conn = x.get_or_init(connect).as_ref()?;
+            let geometry = conn.get_geometry(child).ok()?.reply().ok()?;
+            let pos = conn
+                .translate_coordinates(child, geometry.root, 0, 0)
+                .ok()?
+                .reply()
+                .ok()?;
+            Some([
+                pos.dst_x.into(),
+                pos.dst_y.into(),
+                geometry.width.into(),
+                geometry.height.into(),
+            ])
+        })
+    }
+
     pub(super) fn new(
         host: Host,
         url: &str,

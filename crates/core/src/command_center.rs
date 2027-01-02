@@ -1275,6 +1275,10 @@ pub const LETTER_MOST: usize = 160;
 /// another one writes to it.
 pub(crate) const ORCHESTRATOR_MESSAGE: &str = "gentle-agents.orchestrator-message";
 
+/// The tool that Claude's own sessions write to each other with, and to their
+/// subagents: only the details of the first say who got it.
+pub(crate) const CLAUDE_SENDS: &str = "SendMessage";
+
 impl Letter {
     fn new(from: End, to: End, said: Said, text: &str) -> Self {
         Self {
@@ -1394,6 +1398,7 @@ pub fn writes(tool: &str) -> bool {
                 | "subagent_send_message"
                 | "subagent_reply"
                 | "orchestrator_send_message"
+                | CLAUDE_SENDS
         )
 }
 
@@ -1672,7 +1677,7 @@ impl Launches {
             let (said, to, id) = match tool {
                 "subagent_send_message" => (Said::Message, None, None),
                 "subagent_reply" => (Said::Reply, None, None),
-                "orchestrator_send_message" => {
+                "orchestrator_send_message" | CLAUDE_SENDS => {
                     let remote = &about["remote"];
                     let (to, id) = match linked(about, remote["activationId"].as_str()) {
                         // The one outside is only this session's when the
@@ -1767,6 +1772,14 @@ impl<K: PartialEq> Message<K> {
         matches!(
             (&self.from, &self.to),
             (Session(_), Session(_) | Machine(_) | Away) | (Machine(_) | Away, Session(_))
+        )
+    }
+
+    /// Whether both are sessions of the map.
+    fn between_two(&self) -> bool {
+        matches!(
+            (&self.from, &self.to),
+            (Party::Session(_), Party::Session(_))
         )
     }
 
@@ -2458,9 +2471,25 @@ impl<K: Clone + PartialEq> Traffic<K> {
     /// the whole message. Else that end is away, or only its machine is known:
     /// until it tells it too, the message goes to the machine's box, or is
     /// only written without one. It is lit once.
-    pub fn tell_end(&mut self, mut end: Message<K>, id: Option<String>, seen: bool, now: u64) {
-        let exact = matches!((&end.from, &end.to), (Party::Session(_), Party::Session(_)));
-        let lit = seen && (exact || end.with_a_machine());
+    pub fn tell_end(&mut self, end: Message<K>, id: Option<String>, seen: bool, now: u64) {
+        let lit = seen && (end.between_two() || end.with_a_machine());
+        self.tell_half(end, id, (seen, lit), now);
+    }
+
+    /// The same of two sessions of this machine, when this end can't tell which
+    /// one the other is: the light goes at once, as the other may never tell.
+    pub fn tell_unsure(&mut self, end: Message<K>, id: Option<String>, seen: bool, now: u64) {
+        self.tell_half(end, id, (seen, seen), now);
+    }
+
+    fn tell_half(
+        &mut self,
+        mut end: Message<K>,
+        id: Option<String>,
+        (seen, lit): (bool, bool),
+        now: u64,
+    ) {
+        let exact = end.between_two();
         let Some(id) = id else {
             return self.tell(end, None, lit, now);
         };
@@ -4154,6 +4183,13 @@ mod tests {
                 ..letter(other("s1", None), me(), Message, "It is yours")
             })
         );
+
+        // Claude's own: with no details, it wrote to a subagent of its own.
+        let about = json!({"gentleAgents": {"messageId": "m", "recipientSessionId": "s2",
+            "recipientLabel": "Engram"}});
+        let args = json!({"to": "Engram", "message": "It is yours"});
+        assert_eq!(told("SendMessage", args.clone(), about), sent);
+        assert!(writes("SendMessage") && told("SendMessage", args, json!({})).is_empty());
 
         // The one that only reads another session tells it nothing.
         let seen = json!({"gentleAgents": {"senderSessionId": "s1", "receipt": {}}});

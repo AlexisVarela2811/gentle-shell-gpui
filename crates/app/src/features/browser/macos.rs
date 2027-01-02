@@ -110,6 +110,36 @@ pub(super) struct NativeView {
 }
 
 impl NativeView {
+    pub(super) fn visible_at(&self, x: f64, y: f64) -> bool {
+        use wry::WebViewExtMacOS as _;
+        self.webview
+            .webview()
+            .window()
+            .is_some_and(|w| crate::features::screen::visible_at(w.windowNumber() as u64, x, y))
+    }
+
+    // AppKit uses bottom-left global points; screen input uses Quartz's top-left.
+    pub(super) fn screen_rect(&self) -> Option<[f64; 4]> {
+        use wry::WebViewExtMacOS as _;
+        // WebKit can leave a placeholder in the card while the page is fullscreen.
+        let page = self.webview.webview();
+        let window = page.window()?;
+        if page.isHiddenOrHasHiddenAncestor() || !window.isVisible() {
+            return None;
+        }
+        let rect = window.convertRectToScreen(page.convertRect_toView(page.bounds(), None));
+        let height = core_graphics::display::CGDisplay::main()
+            .bounds()
+            .size
+            .height;
+        Some([
+            rect.origin.x,
+            height - rect.origin.y - rect.size.height,
+            rect.size.width,
+            rect.size.height,
+        ])
+    }
+
     pub(super) fn new(
         host: Host,
         url: &str,

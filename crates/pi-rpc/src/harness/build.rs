@@ -26,6 +26,28 @@ const MOMENTUM: &str = " momentum hook --agent claude-code";
 /// have it.
 pub const ROLE_SETTINGS: &str = "role-settings.json";
 
+/// What Claude is told last. gentle-ai writes its instructions for a Claude
+/// alone: they delegate to subagents of its own, by a table of Claude's models.
+/// They don't know `run_agent`, or the model the user chose for each role.
+const DELEGATION: &str = "\
+## Delegation by the user's profile
+
+`run_agent`, a tool of the MCP server `gentle`, runs a role with the provider and the model that \
+the user chose for it. Its description lists the roles, each with its model in parentheses. For \
+these three workers, when their role has a model there, use `run_agent` instead of the native \
+Agent/Task mechanism and the table of worker assignments above, which don't know that choice. \
+Leave its `provider` and `model` out, which replace it, unless the user asks for that model:
+
+- `odd-explorer`: the role `gentle-ai-explore`.
+- `odd-worker`: the role `gentle-ai-worker`.
+- `odd-verify`: the role `gentle-ai-verify`.
+
+The rest stays as said above: when to delegate, and who does any other task. If `run_agent` isn't \
+there or fails, use the native mechanism and say so. One that failed may have changed files: look \
+at what it did first, and delegate only what is left. What the user denied isn't left to do: \
+don't try it again, yourself or with another agent, and say that it wasn't done.
+";
+
 /// The plugin of Engram, beside them, when the base has it.
 pub const ENGRAM_FOLDER: &str = "engram";
 
@@ -120,7 +142,7 @@ fn claude(
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---\n"))
         .map_or(style.as_str(), |(_, body)| body);
-    let prompt = format!("{}\n\n{}", prompt.trim_end(), style.trim_start());
+    let prompt = format!("{}\n\n{}\n\n{DELEGATION}", prompt.trim_end(), style.trim());
     write(&out.join("prompt.md"), &fix(prompt, &moves))?;
 
     let path = base.join(".claude.json");
@@ -131,7 +153,8 @@ fn claude(
     write_json(&out.join("mcp.json"), &json!({ "mcpServers": servers }))?;
 
     let path = home.join("settings.json");
-    let mut hooks = json(&path)?
+    let settings = json(&path)?;
+    let mut hooks = settings
         .get("hooks")
         .cloned()
         .with_context(|| format!("{} has no hooks.", path.display()))?;
@@ -150,7 +173,14 @@ fn claude(
         // Also here, because a project's own settings win over the environment
         // it starts with, and these win over them.
         let env = json!({"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"});
-        write_json(&out.join(name), &json!({ "env": env, "hooks": hooks }))?;
+        let mut kept = json!({ "env": env, "hooks": hooks });
+        // What Claude never does, in any mode. The client starts without the
+        // user's settings, which hold these rules in a terminal. The mode and
+        // what is allowed without asking are the session's.
+        if let Some(deny) = settings.pointer("/permissions/deny") {
+            kept["permissions"] = json!({ "deny": deny });
+        }
+        write_json(&out.join(name), &kept)?;
     }
     Ok(())
 }
@@ -546,6 +576,7 @@ mod tests {
                 ),
                 block("agent-routing", "Organic Driven Development."),
                 "# Gentleman Output Style\n\nBe helpful first.\n".into(),
+                DELEGATION.into(),
             ]
             .join("\n");
             assert_eq!(read(&out, "claude/prompt.md"), prompt);
@@ -572,8 +603,36 @@ mod tests {
         }
     }
 
+    /// gentle-ai has Claude delegate to subagents of its own, by a table of
+    /// models that isn't the user's profile.
     #[test]
-    fn hooks_run_the_given_gentle_ai_and_nothing_else_of_the_settings_stays() {
+    fn claude_is_told_last_to_delegate_by_the_users_profile() {
+        let (_dir, base, out) = generated(base_5_4_0);
+        let program = Path::new(GENTLE_AI);
+        build(&base, &out, program, program, Path::new(ENGRAM), &[]).unwrap();
+
+        let prompt = read(&out, "claude/prompt.md");
+        assert!(prompt.ends_with(&format!("\n\n{DELEGATION}")), "{prompt}");
+        for (worker, role) in [
+            ("odd-explorer", "gentle-ai-explore"),
+            ("odd-worker", "gentle-ai-worker"),
+            ("odd-verify", "gentle-ai-verify"),
+        ] {
+            let line = format!("\n- `{worker}`: the role `{role}`.\n");
+            assert!(prompt.contains(&line), "{line}");
+        }
+        for path in files(&out.join("gemini")).unwrap() {
+            let text = std::fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&text);
+            assert!(
+                !text.contains("Delegation by the user's profile"),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hooks_run_the_given_gentle_ai_and_only_they_and_the_deny_rules_stay() {
         let (_dir, base, out) = generated(base_5_1_0);
         let gentle_ai = r"C:\Program Files\it's\gentle-ai.exe";
         build(
@@ -616,9 +675,37 @@ mod tests {
                             {"command": "echo hi", "type": "command"},
                         ], "matcher": ""},
                     ],
-                }}),
+                }, "permissions": {"deny": ["Bash(rm -rf ~)", "Read(.env)"]}}),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn a_base_without_deny_rules_gets_no_permissions() {
+        for permissions in [None, Some(json!({"allow": ["Bash"]}))] {
+            let (_dir, base, out) = generated(base_5_1_0);
+            let path = base.join(".claude").join("settings.json");
+            let mut settings = json(&path).unwrap();
+            let fields = settings.as_object_mut().unwrap();
+            fields.remove("permissions");
+            if let Some(permissions) = permissions {
+                fields.insert("permissions".into(), permissions);
+            }
+            write_json(&path, &settings).unwrap();
+            build(
+                &base,
+                &out,
+                Path::new(GENTLE_AI),
+                Path::new(GENTLE_AI),
+                Path::new(ENGRAM),
+                &[],
+            )
+            .unwrap();
+            for name in ["settings.json", ROLE_SETTINGS] {
+                let settings = json(&out.join("claude").join(name)).unwrap();
+                assert_eq!(settings.get("permissions"), None, "{name}");
+            }
         }
     }
 

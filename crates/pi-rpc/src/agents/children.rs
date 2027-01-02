@@ -26,6 +26,7 @@ use super::profile::{self, Profile};
 use super::roles::{self, Choice, Places, Role, Runner};
 use super::subagents::Task;
 use super::tools::{CANCEL_AGENT, RUN_AGENT, WAIT_AGENT, text};
+use super::workflow::Workflow;
 use super::{Options, agy, claude, engine, trust, uuid};
 use crate::remote::write_private;
 use crate::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiMethod, UiRequest};
@@ -42,12 +43,18 @@ const LAST_WORDS: Duration = Duration::from_millis(500);
 /// How long an agent has to end once told to: longer than it gives its own.
 const TO_END: Duration = Duration::from_secs(3);
 
+/// The `run` that no test gave: [`Children::new`] says what it is.
+const USUAL: Duration = Duration::MAX;
+/// How long `run_agent` waits in Gentle Shell, which hears of no agent by
+/// itself; claude makes one such call at a time.
+const GENTLE_SHELL_RUN: Duration = Duration::from_secs(20);
+
 /// How long a call waits before it says that the agent is still at work. Both
 /// are under what every client allows: agy gives up on a call after 3 minutes,
 /// and claude still waited for one of 150 s, the longest that was tried.
 #[derive(Clone, Copy)]
 pub(super) struct Waits {
-    /// Of `run_agent`, which claude makes one at a time.
+    /// Of `run_agent`: none in a session, which is told of its agents.
     pub run: Duration,
     /// Of `wait_agent`.
     pub wait: Duration,
@@ -60,7 +67,7 @@ pub(super) struct Waits {
 impl Default for Waits {
     fn default() -> Self {
         Self {
-            run: Duration::from_secs(20),
+            run: USUAL,
             wait: Duration::from_secs(150),
             // It takes about a second, but over 10 were seen on a busy computer.
             start: Duration::from_secs(60),
@@ -128,6 +135,8 @@ struct Child {
     waiters: Vec<Waiter>,
     /// The session's agent knows how it ended.
     told: bool,
+    /// The conversation that started it was left: no other one hears of it.
+    left: bool,
     /// The questions it waits for: the dialog here, and the one there with
     /// what it asks.
     dialogs: HashMap<String, (String, String)>,
@@ -190,7 +199,13 @@ pub(super) struct Children {
 }
 
 impl Children {
-    pub fn new(options: Options, cwd: &Path, sessions: &Path, input: Sender<Input>) -> Self {
+    pub fn new(mut options: Options, cwd: &Path, sessions: &Path, input: Sender<Input>) -> Self {
+        if options.waits.run == USUAL {
+            options.waits.run = match options.spec.kind == engine::SPEC.kind {
+                true => GENTLE_SHELL_RUN,
+                false => Duration::ZERO,
+            };
+        }
         let provider = options.spec.provider;
         Self {
             provider: (!provider.is_empty()).then(|| provider.into()),
@@ -202,6 +217,12 @@ impl Children {
             list: Vec::new(),
             kept: None,
         }
+    }
+
+    /// Whether the session's agent hears by itself of one that ends, in a
+    /// message once it is idle ([`Children::untold`]). Gentle Shell doesn't.
+    fn tells(&self) -> bool {
+        self.options.spec.kind != engine::SPEC.kind
     }
 
     // ── What the agent asks ──────────────────────────────────────────────
@@ -281,13 +302,28 @@ impl Children {
         };
         let id = json!({"type": "object", "properties": {"id": {"type": "string",
             "description": "The id run_agent gave."}}, "required": ["id"]});
+        let (result, wait) = match self.tells() {
+            true => (
+                "Answers at once with its id. Its result arrives by itself, in a message, when it \
+                 ends: go on with independent work or end your turn, and call wait_agent only when \
+                 your next step can't go on without it. Meanwhile you can run others.",
+                "Waits for an agent of run_agent, or for another call that gave an id, and gives \
+                 its result. Only for when your next step can't go on without it: else it arrives \
+                 by itself. When it takes long it says so.",
+            ),
+            false => (
+                "Answers with its result when it is quick, or else with its id for wait_agent; \
+                 meanwhile you can run others.",
+                "Waits for an agent of run_agent, or for another call that gave an id, and gives \
+                 its result. When it takes long it says so: call it again to go on waiting.",
+            ),
+        };
         let mut tools = json!([
             {"name": RUN_AGENT,
                 "description": format!("Gives a task to another agent, which can be of another \
                     provider, and works in this same folder. It knows nothing of this \
-                    conversation: the task must say everything it needs. Answers with its result \
-                    when it is quick, or else with its id for wait_agent; meanwhile you can run \
-                    others. Only one that writes works at a time. {own}{about}{roles}"),
+                    conversation: the task must say everything it needs. {result} Only one that \
+                    writes works at a time. {own}{about}{roles}"),
                 "inputSchema": {"type": "object", "properties": {
                     "role": {"type": "string", "description": "Which agent."},
                     "task": {"type": "string", "description": "What it has to do."},
@@ -297,9 +333,7 @@ impl Children {
                     "model": {"type": "string", "description": "The provider's id of the model."}},
                     "required": ["role", "task"]}},
             {"name": WAIT_AGENT,
-                "description": "Waits for an agent of run_agent, or for another call that gave an \
-                    id, and gives its result. When it takes long it says so: call it again to go \
-                    on waiting.",
+                "description": wait,
                 "annotations": {"readOnlyHint": true},
                 "inputSchema": id},
             {"name": CANCEL_AGENT,
@@ -334,6 +368,14 @@ impl Children {
         }
     }
 
+    /// How the session's profile has the work done.
+    pub fn workflow(&self) -> Workflow {
+        let places = self.places();
+        let profile = self.profile(&places).ok().flatten();
+        let name = profile.and_then(|profile| profile.name);
+        Workflow::of(name.as_deref(), &places.config)
+    }
+
     fn profile(&self, places: &Places) -> Result<Option<Profile>, String> {
         match &self.profile {
             Some(profile) => profile.clone().map(Some),
@@ -362,10 +404,17 @@ impl Children {
         };
         let places = self.places();
         let profile = self.profile(&places);
-        let role = match roles::resolve(&role, asked, session, &profile, &places) {
+        let mut role = match roles::resolve(&role, asked, session, &profile, &places) {
             Ok(role) => role,
             Err(error) => return server.answer(&call, text(&error), true),
         };
+        let workflow = self.workflow();
+        if let Some(why) = workflow.refuses(&role.name, &task) {
+            return server.answer(&call, text(why), true);
+        }
+        if let Some(rules) = workflow.role(&role.name) {
+            role.prompt += &format!("\n\n{rules}");
+        }
         let id = format!("agent-{}", &uuid()[..8]);
         let mut shown = Task::new(&id, &role.name, None, Some(&task));
         shown.is_ours();
@@ -378,12 +427,9 @@ impl Children {
             process: None,
             ended: None,
             outcome: None,
-            waiters: vec![Waiter {
-                call,
-                until: now + self.options.waits.run,
-                most: now + self.options.waits.wait,
-            }],
+            waiters: Vec::new(),
             told: false,
+            left: false,
             dialogs: HashMap::new(),
             said: String::new(),
             cut: false,
@@ -393,7 +439,21 @@ impl Children {
             stderr: StderrTail::new(),
         });
         pi.publish_subagents();
+        let at = self.list.len() - 1;
+        let (run, most) = (self.options.waits.run, self.options.waits.wait);
+        if !run.is_zero() {
+            let until = now + run;
+            let most = now + most;
+            self.list[at].waiters.push(Waiter { call, until, most });
+            return self.start_next(pi, server);
+        }
         self.start_next(pi, server);
+        // One that couldn't start says so here, and not again.
+        if self.list[at].outcome.is_some() {
+            self.list[at].told = true;
+        }
+        let (said, failed) = self.tell(at);
+        server.answer(&call, text(&said), failed);
     }
 
     fn wait_for(&mut self, call: Call, args: &Value, now: Instant, server: &mut Server) {
@@ -413,6 +473,8 @@ impl Children {
     fn cancel_asked(&mut self, call: &Call, args: &Value, pi: &mut Pi, server: &mut Server) {
         if let Some(at) = self.asked_for(call, args, server) {
             self.finish(at, Outcome::Cancelled("you asked for it"), pi, server);
+            // This answer tells it.
+            self.list[at].told = true;
             let (said, failed) = self.tell(at);
             server.answer(call, text(&said), failed);
             self.start_next(pi, server);
@@ -422,11 +484,12 @@ impl Children {
     /// The agent whose id is in `args`; without one, says which there are.
     fn asked_for(&self, call: &Call, args: &Value, server: &mut Server) -> Option<usize> {
         let id = args["id"].as_str().unwrap_or_default();
-        let at = self.at(id);
+        let at = self.at(id).filter(|&at| !self.list[at].left);
         if at.is_none() {
             let known = self
                 .list
                 .iter()
+                .filter(|c| !c.left)
                 .map(|c| format!(" {} ({}).", c.id, c.role.name));
             let known: String = known.collect();
             let known = match known.is_empty() {
@@ -475,11 +538,22 @@ impl Children {
             }
             None => {
                 if let Some((_, asked)) = child.dialogs.values().next() {
+                    let id = &child.id;
+                    let next = match self.tells() {
+                        true => format!(
+                            "Don't ask the user to tell you: its result arrives by itself once \
+                             they answer. Go on with independent work or end your turn. Call \
+                             wait_agent with the id {id} only if your next step can't go on \
+                             without it."
+                        ),
+                        false => format!(
+                            "Don't end your turn and don't ask the user to tell you: call \
+                             wait_agent with the id {id} now, which goes on waiting."
+                        ),
+                    };
                     let said = format!(
                         "{who} hasn't finished: the user already sees its question {asked:?} and \
-                         hasn't answered yet. Don't end your turn and don't ask the user to tell \
-                         you: call wait_agent with the id {} now, which goes on waiting.",
-                        child.id
+                         hasn't answered yet. {next}"
                     );
                     return (said, false);
                 }
@@ -491,11 +565,19 @@ impl Children {
                     "hasn't started: another agent is writing in this folder, and it waits its turn"
                         .into()
                 };
-                let next = format!(
-                    "This is not its result: call wait_agent with the id {} to get it, or \
-                     cancel_agent to stop it.",
-                    child.id
-                );
+                let id = &child.id;
+                let next = match self.tells() {
+                    true => format!(
+                        "This is not its result: it arrives by itself, in a message, when it \
+                         ends. Go on with independent work or end your turn. Call wait_agent with \
+                         the id {id} only if your next step can't go on without it, or \
+                         cancel_agent to stop it."
+                    ),
+                    false => format!(
+                        "This is not its result: call wait_agent with the id {id} to get it, or \
+                         cancel_agent to stop it."
+                    ),
+                };
                 (format!("{who} {doing}. {next}"), false)
             }
         }
@@ -597,7 +679,13 @@ impl Children {
                 .with_context(|| format!("Couldn't write {}", dir.join(&name).display()))?;
         }
         let [prompt, asks] = child.files().map(|(name, _)| dir.join(name));
-        let spec = self.spec(&child.role, &prompt, &asks, &pi.mode)?;
+        let mut spec = self.spec(&child.role, &prompt, &asks, &pi.mode)?;
+        // CLI shims run without the desktop tool extensions, but still need
+        // the same identity across all actions of this child.
+        spec.env.push((
+            "GENTLE_CURSOR_AGENT".into(),
+            format!("child-{}", child.id).into(),
+        ));
         let (process, said) = PiProcess::spawn(&spec)?;
         let (id, input) = (child.id.clone(), self.input.clone());
         std::thread::spawn(move || {
@@ -922,7 +1010,8 @@ impl Children {
             None => child.turn = Turn::None,
         }
         let waiters = std::mem::take(&mut child.waiters);
-        child.told = !waiters.is_empty() || matches!(child.outcome, Some(Outcome::Cancelled(_)));
+        // Else the session's agent hears of it once it is idle.
+        child.told = !waiters.is_empty();
         if let Some(task) = pi.subagents.get(&child.id) {
             task.error = why;
             task.end(status);
@@ -1024,7 +1113,8 @@ impl Children {
     }
 
     /// The user stopped the turn: the agents it waited for stop with it, as
-    /// Gentle Shell's do. The rest go on.
+    /// Gentle Shell's do. The rest go on, those of a session's `run_agent` among
+    /// them, as nothing waits for them.
     pub fn stop_turn(&mut self, pi: &mut Pi, server: &mut Server) {
         let waited = |child: &Child| !child.waiters.is_empty();
         self.cancel_all(
@@ -1035,9 +1125,13 @@ impl Children {
         );
     }
 
-    /// The conversation they work for is left.
+    /// The conversation they work for is left: what they did is its own, and
+    /// the next one neither hears of it nor can ask.
     pub fn stop_all(&mut self, pi: &mut Pi, server: &mut Server) {
         self.cancel_all(|_| true, "its session was left", pi, server);
+        for child in &mut self.list {
+            (child.told, child.left) = (true, true);
+        }
     }
 
     /// The user stops the agent `id`.

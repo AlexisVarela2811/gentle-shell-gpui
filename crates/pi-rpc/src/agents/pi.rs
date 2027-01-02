@@ -10,7 +10,9 @@ use std::time::Instant;
 use gentle_core::profiles::{clamp_level, thinking_levels};
 use serde_json::{Value, json};
 
+use super::desktop::JOBS_UPDATE;
 use super::grants::Grants;
+use super::jobs::Jobs;
 use super::log::Log;
 use super::mcp::{Card, Given};
 use super::profile::Profile;
@@ -112,7 +114,11 @@ pub(super) struct Pi {
     pub grants: Grants,
     pub running: bool,
     pub compacting: bool,
+    /// How many times the agent could lose what it was told: a compaction, or a
+    /// run that failed.
+    pub losses: u32,
     pub subagents: Subagents,
+    pub jobs: Jobs,
     /// The output is gone: nobody reads any more.
     pub broken: bool,
     /// Nobody reads records: the output is for something else.
@@ -179,7 +185,9 @@ impl Pi {
             grants: Grants::default(),
             running: false,
             compacting: false,
+            losses: 0,
             subagents: Subagents::default(),
+            jobs: Jobs::default(),
             broken: false,
             silent: false,
             then_effort: None,
@@ -503,6 +511,12 @@ impl Pi {
         }
     }
 
+    /// Whether the agent has rules of the profile from now on.
+    pub fn has_rules(&mut self, hold: bool) {
+        let saved = self.log.rules(hold);
+        self.saved(saved);
+    }
+
     /// The session's profile is `profile`, from now on.
     pub fn profile_is(&mut self, profile: &Profile) {
         let saved = self.log.profile_is(profile);
@@ -553,6 +567,11 @@ impl Pi {
         self.widget("gentle-agents", &activity);
         let list = self.subagents.list();
         self.desktop_event("agents_update", list);
+    }
+
+    pub fn publish_jobs(&mut self) {
+        let list = self.jobs.list();
+        self.desktop_event(JOBS_UPDATE, list);
     }
 
     // ── A run ────────────────────────────────────────────────────────────
@@ -923,6 +942,7 @@ impl Pi {
 
     /// The run failed for `error`, which the talk shows.
     pub fn fail(&mut self, error: String) {
+        self.losses += 1;
         self.end_retry(Some(&error));
         self.handed = false;
         self.begin_message();
@@ -1166,6 +1186,7 @@ impl Pi {
 
     fn compaction_end(&mut self, summary: &str, before: u64, after: Option<u64>) -> Value {
         self.compacting = false;
+        self.losses += 1;
         let result = json!({"summary": summary, "tokensBefore": before,
             "estimatedTokensAfter": after});
         self.emit(&json!({"type": "compaction_end", "result": result, "aborted": false}));

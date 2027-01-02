@@ -479,6 +479,12 @@ impl SessionView {
         self.identity.session_id()
     }
 
+    /// Whether `id` is what the others write to it by: Pi's, or the one of its
+    /// agent's own.
+    pub(crate) fn answers_to(&self, id: &str) -> bool {
+        self.identity.answers_to(id)
+    }
+
     /// Tell who wrote to whom with this `event` of the agent, if somebody did,
     /// what the user wrote to it, and where the `ssh` it runs goes and the ids of
     /// the sessions it names: nothing else of its command.

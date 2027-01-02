@@ -495,43 +495,72 @@ impl SessionView {
             let words = desktop::voice::Words::read(cx);
             report.message(&words)
         });
-        if let Some(report) = report.clone().filter(|_| !self.voice_lent) {
-            self.transcript.notice(NoticeLevel::Warning, report);
-        }
         let asks = !applied.sends.is_empty();
         self.send_desktop(applied.sends, cx);
         // A gap seen while the voice request was in flight is due now that
         // it settled or rolled back.
         let resync = self.desktop.flush_resync();
         self.send_desktop(resync, cx);
-        if self.voice_lent && asks {
+        if self.voice_lent.is_some() && asks {
             // What only goes out tells nothing yet.
             cx.notify();
             return;
         }
-        if self.voice_lent {
-            let error = applied.error.map(super::voice::error_key);
-            cx.emit(SessionEvent::Dictated(super::voice::Dictated {
-                report,
-                keeps: applied
-                    .error
-                    .is_some_and(|error| error != VoiceError::NoSpeech),
-                error: error.map(|error| language::text(cx, error)),
-                partial: applied.partial,
-                transcript: applied.transcript,
-                over: self.desktop.voice().machine().phase() == VoicePhase::Idle,
-            }));
-            cx.notify();
-            return;
+        let error = applied.error.map(super::voice::error_key);
+        let told = super::voice::Dictated {
+            to: self
+                .voice_lent
+                .unwrap_or(super::voice::Borrower::Composer(cx.entity_id())),
+            report,
+            keeps: applied
+                .error
+                .is_some_and(|error| error != VoiceError::NoSpeech),
+            error: error.map(|error| language::text(cx, error)),
+            partial: applied.partial,
+            transcript: applied.transcript,
+            over: self.voice_phase() == VoicePhase::Idle && !self.reconciling_loan(),
+        };
+        if self.voice_lent == Some(super::voice::Borrower::Closed) {
+            // As for a dropped Command center take, retry only on new
+            // speech, never in response to a refused cancellation.
+            if told.partial.is_some() && self.voice_phase() == VoicePhase::Recording {
+                self.cancel_voice(cx);
+            }
+        } else if self.voice_lent.is_some() {
+            cx.emit(SessionEvent::Dictated(told));
+        } else if self.borrowed.is_none() {
+            self.apply_dictated(&told, cx);
         }
-        if let Some(code) = applied.error {
-            let message = language::text(cx, super::voice::error_key(code));
-            self.toast(Notification::warning(message), cx);
+        cx.notify();
+    }
+
+    // The destination may change before the window task runs. A final
+    // releases its loan immediately, so check the conversation, not the loan.
+    fn in_voice_window(
+        &self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let run = self.voice_run();
+        self.in_window(cx, move |this, window, cx| {
+            if this.voice_run() == run {
+                edit(this, window, cx);
+            }
+        });
+    }
+
+    pub(super) fn apply_dictated(&mut self, told: &super::voice::Dictated, cx: &mut Context<Self>) {
+        if let Some(report) = &told.report {
+            self.transcript.notice(NoticeLevel::Warning, report.clone());
+        }
+        if let Some(message) = &told.error {
+            self.toast(Notification::warning(message.clone()), cx);
             // A failed outcome never submits.
             self.voice_send_pending = false;
-            let idle = self.desktop.voice().machine().phase() == VoicePhase::Idle;
-            self.in_window(cx, move |this, window, cx| {
-                if code == VoiceError::NoSpeech {
+            let idle = told.over;
+            let keeps = told.keeps;
+            self.in_voice_window(cx, move |this, window, cx| {
+                if !keeps {
                     this.voice_remove_provisional(window, cx);
                 } else if idle {
                     // The recording is over: what was recognized is all
@@ -540,14 +569,14 @@ impl SessionView {
                 }
             });
         }
-        if let Some(partial) = applied.partial {
-            self.in_window(cx, move |this, window, cx| {
+        if let Some(partial) = told.partial.clone() {
+            self.in_voice_window(cx, move |this, window, cx| {
                 this.voice_write_partial(partial, window, cx);
             });
         }
-        if let Some(transcript) = applied.transcript {
+        if let Some(transcript) = told.transcript.clone() {
             let truncated = transcript.truncated;
-            self.in_window(cx, move |this, window, cx| {
+            self.in_voice_window(cx, move |this, window, cx| {
                 let committed = this.commit_dictation(transcript.text, window, cx);
                 if truncated {
                     let note = language::text(cx, "session.voice.truncated");
@@ -560,12 +589,10 @@ impl SessionView {
                     }
                 }
             });
-        } else if self.desktop.voice().machine().phase() == VoicePhase::Idle
-            && !self.voice_provisional.is_none()
-        {
+        } else if told.over && !self.voice_provisional.is_none() {
             // Recording ended without a delivery (a cancel, a failure, a
             // reset): the provisional leaves with it.
-            self.in_window(cx, |this, window, cx| {
+            self.in_voice_window(cx, |this, window, cx| {
                 this.voice_remove_provisional(window, cx);
             });
         }
@@ -1278,6 +1305,7 @@ impl SessionView {
     pub(super) fn apply_state(&mut self, state: &Value) {
         if let Some(id) = state["sessionId"].as_str() {
             self.identity.identified(id);
+            self.identity.native_is(state["nativeSessionId"].as_str());
         }
         self.models.current = ModelInfo::parse(&state["model"]);
         self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
@@ -1583,6 +1611,10 @@ impl SessionView {
         self.request(json!({"type": "get_state"}), cx, |this, result, _| {
             this.models.provisional = Provisional::Off;
             if let Some(state) = this.report(result) {
+                // An agent that waited for the user's trust has it only now.
+                if state["sessionId"].as_str() == this.identity.session_id() {
+                    this.identity.native_is(state["nativeSessionId"].as_str());
+                }
                 this.models.current = ModelInfo::parse(&state["model"]);
                 this.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
             }

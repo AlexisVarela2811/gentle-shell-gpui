@@ -14,11 +14,11 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use gpui_kit::RenderImage;
+use gpui_kit::{Bounds, RenderImage, point, px};
 use resvg::tiny_skia::{FillRule, Mask, Path, PathBuilder, Stroke, Transform};
 
 use super::scene::STRIDE;
-use super::{GLOW_LEVELS, GLOW_SIZE, glow_picture, subpaths};
+use super::{GLOW_LEVELS, GLOW_SIZE, glow_picture, glow_picture_bounds, subpaths};
 
 type Command = [f64; STRIDE];
 
@@ -439,10 +439,14 @@ impl Canvas {
                 };
                 let (x, y, r) = (at(1), at(2), at(3));
                 let area = pixels_of([x - r, y - r, r * 2., r * 2.], scale);
-                let [left, top, right, bottom] = area.map(|v| v as f32);
+                let [left, top, right, bottom] = area.map(|v| px(v as f32));
+                let disc = Bounds::from_corners(point(left, top), point(right, bottom));
+                let whole = glow_picture_bounds(disc);
+                let across = [whole.left(), whole.right()].map(f32::from);
+                let down = [whole.top(), whole.bottom()].map(f32::from);
                 // The falloff stretched over the glow, between its pixels.
                 let last = GLOW_SIZE as usize - 1;
-                let place = |at: i32, from: f32, to: f32| {
+                let place = |at: i32, [from, to]: [f32; 2]| {
                     let along = (at as f32 + 0.5 - from) / (to - from) * GLOW_SIZE as f32 - 0.5;
                     let along = along.clamp(0., last as f32);
                     (along as usize, along.fract())
@@ -450,7 +454,7 @@ impl Canvas {
                 let alpha =
                     |x: usize, y: usize| f32::from(falloff[(y * (last + 1) + x) * 4 + 3]) / 255.;
                 self.lay(area, &Fill::Solid(rgba(c[4], 1.)), |x, y| {
-                    let ((x, u), (y, v)) = (place(x, left, right), place(y, top, bottom));
+                    let ((x, u), (y, v)) = (place(x, across), place(y, down));
                     let (x1, y1) = ((x + 1).min(last), (y + 1).min(last));
                     let above = alpha(x, y) * (1. - u) + alpha(x1, y) * u;
                     let below = alpha(x, y1) * (1. - u) + alpha(x1, y1) * u;
@@ -620,6 +624,22 @@ mod tests {
         // Over nothing, its color is whole and its alpha its own.
         assert_eq!(pixel(&still, 10, 60), [255, 0, 0, 128]);
         assert_eq!(pixel(&still, 60, 60), [0, 0, 0, 0]);
+    }
+
+    /// The same pixels of the picture as [`super::paint_run`] draws, so a
+    /// scene that stops keeps the size of its glows.
+    #[test]
+    fn a_glow_is_drawn_from_inside_its_pictures_edge() {
+        let glow = [4., 155., 155., 155., BLUE, 1., 0., 0., 0., 0.];
+        let still = draw(&glow, &[], (310., 310.), 1.).unwrap();
+        let (picture, side) = (glow_picture(0, 1.).unwrap(), GLOW_SIZE as usize);
+        let falloff = picture.as_bytes(0).unwrap();
+        // Each pixel of the picture but the last all around, over five.
+        for (x, y) in (1..side - 1).flat_map(|y| (1..side - 1).map(move |x| (x, y))) {
+            let [.., alpha] = pixel(&still, x * 5 - 3, y * 5 - 3);
+            let of = falloff[(y * side + x) * 4 + 3];
+            assert!(alpha.abs_diff(of) <= 1, "{x}, {y}: {alpha}, not {of}");
+        }
     }
 
     #[test]

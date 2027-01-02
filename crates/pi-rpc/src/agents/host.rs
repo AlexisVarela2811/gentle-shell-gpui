@@ -85,12 +85,17 @@ struct Host {
     input: Sender<Input>,
     /// Commands that wait for the agent's first answers.
     early: Vec<Value>,
+    /// A tools/list during initialization can start the peer listener already.
+    early_prompts: Vec<Prompt>,
     /// The question whether to trust the folder, while it waits.
     asking: Option<Asking>,
     /// None in an agent that `run_agent` started.
     gentle: Option<Gentle>,
     /// What the agent has to know with the next message.
     later: Vec<Message>,
+    /// The rules of the user's profile that the agent was told since it started,
+    /// and after how many of [`Pi::losses`].
+    told: (Option<&'static str>, u32),
     /// The commands of the user that run, and how many there were.
     shells: Vec<(Shell, Reply)>,
     ran: u32,
@@ -172,9 +177,11 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
         sessions,
         input,
         early: Vec::new(),
+        early_prompts: Vec::new(),
         asking: None,
         gentle,
         later: Vec::new(),
+        told: (None, 0),
         shells: Vec::new(),
         ran: 0,
         stop_by: None,
@@ -385,7 +392,7 @@ impl Gentle {
             tools,
         } = self;
         match request {
-            Request::Tools(call) => return tools.list(call, &pi.log.path),
+            Request::Tools(call) => return tools.list(call, &pi.log),
             Request::Call { call, tool, args } if tools.takes(&tool, &args) => {
                 return tools.call(call, &tool, args, pi, server);
             }
@@ -594,7 +601,13 @@ impl Host {
     }
 
     /// Does what an extension wants said to the agent.
-    fn prompted(&mut self, Prompt { message, when }: Prompt) {
+    fn prompted(&mut self, prompt: Prompt) {
+        // Next-turn context must be available when the first waiting command starts.
+        if !self.pi.ready && prompt.when != When::NextTurn {
+            self.early_prompts.push(prompt);
+            return;
+        }
+        let Prompt { message, when } = prompt;
         match when {
             When::NextTurn => self.later.push(message),
             _ if !self.pi.busy() => self.go_on(message),
@@ -707,6 +720,7 @@ impl Host {
         }
         self.agent = (self.options.spec.new)(self.options.clone());
         self.start += 1;
+        self.told.0 = None;
         let agent = &mut *self.agent;
         let (child, link) = start(agent, &mut self.pi, &self.cwd, self.start, &self.input)?;
         (self.child, self.link) = (Some(child), link);
@@ -743,6 +757,7 @@ impl Host {
     }
 
     fn agent_says(&mut self, record: &Value) -> Result<()> {
+        let was_ready = self.pi.ready;
         let next = self.agent.received(record, &mut self.pi, &mut self.link)?;
         if let Some(message) = next {
             self.go_on(message);
@@ -752,9 +767,16 @@ impl Host {
         {
             self.pi.reply(reply, error);
         }
-        if self.pi.ready {
+        if self.pi.ready && !was_ready {
+            if let Some(gentle) = &self.gentle {
+                gentle.tools.listen();
+            }
+            // A peer follow-up must not make the agent busy before a waiting user prompt.
             for command in std::mem::take(&mut self.early) {
                 self.command(command)?;
+            }
+            for prompt in std::mem::take(&mut self.early_prompts) {
+                self.prompted(prompt);
             }
         }
         Ok(())
@@ -791,8 +813,38 @@ impl Host {
                 message.text += &format!("\n\n{}", later.text);
                 message.images.extend(later.images);
             }
+            if let Some(rules) = self.new_rules() {
+                message.text += &format!("\n\n{rules}");
+            }
         }
         self.agent.prompt(&message, &mut self.link);
+    }
+
+    /// How the user's profile has the work done, when the agent doesn't know.
+    fn new_rules(&mut self) -> Option<String> {
+        let rules = self.gentle.as_ref()?.children.workflow().orchestrator();
+        let (told, losses) = self.told;
+        let forgot = !rules.is_empty() && losses != self.pi.losses;
+        self.told = (Some(rules), self.pi.losses);
+        let had = self.pi.log.has_rules;
+        let knows = match told {
+            Some(told) => told == rules && !forgot,
+            // A conversation that goes on can still have some.
+            None => rules.is_empty() && !had,
+        };
+        if knows {
+            return None;
+        }
+        if had == rules.is_empty() {
+            self.pi.has_rules(!had);
+        }
+        Some(match rules {
+            "" => "The rules given before from the user's profile no longer hold.".into(),
+            rules => format!(
+                "From the user's profile, and instead of any other given before from it, until \
+                told otherwise:\n\n{rules}"
+            ),
+        })
     }
 
     fn command(&mut self, mut command: Value) -> Result<()> {
@@ -1224,6 +1276,7 @@ impl Host {
         }
         (self.child, self.link) = (Some(child), link);
         self.agent = agent;
+        self.told.0 = None;
         self.agent.started(&mut self.pi, &mut self.link);
         self.pi.reply(reply, Ok(json!({"cancelled": false})));
         if let Some(notice) = notice {
@@ -1241,6 +1294,7 @@ impl Host {
             gentle.tools.leave(pi, server);
         }
         self.agent.left(&mut self.pi);
+        self.early_prompts.clear();
         self.later.clear();
         self.end_shells();
         self.pi.cut(true);
@@ -1255,7 +1309,8 @@ impl Host {
     fn state(&self) -> Value {
         let pi = &self.pi;
         json!({"sessionId": pi.log.id, "sessionFile": pi.log.path, "sessionName": pi.log.name,
-            "model": pi.model_info(), "thinkingLevel": pi.thinking_level(),
+            // By which the agent's other sessions know it.
+            "nativeSessionId": pi.log.native, "model": pi.model_info(), "thinkingLevel": pi.thinking_level(),
             "isStreaming": pi.running, "isCompacting": pi.compacting,
             "messageCount": pi.log.totals.messages})
     }

@@ -19,6 +19,7 @@ mod browser;
 mod bug_report;
 mod changelog;
 mod claude;
+mod cursors;
 mod devices;
 mod diagnostics;
 mod dictation;
@@ -123,6 +124,7 @@ pub struct SettingsView {
     shell_update: upgrade::ShellUpdateUiState,
     /// Re-render as this app's own update moves along.
     _app_update: Subscription,
+    _cursors: Subscription,
     /// Notification configuration write feedback.
     notifications: notifications::NotificationUiState,
     /// Setup & requirements: the onboarding checklist, embedded.
@@ -326,6 +328,11 @@ impl SettingsView {
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),
             _app_update: cx.observe_global::<app_update::AppUpdate>(|_, cx| cx.notify()),
+            _cursors: cx.observe_global::<crate::features::cursors::Cursors>(|this, cx| {
+                if this.page == SettingsPage::AppearanceThemes {
+                    cx.notify();
+                }
+            }),
             notifications: notifications::NotificationUiState::default(),
             setup,
             _setup: setup_sub,

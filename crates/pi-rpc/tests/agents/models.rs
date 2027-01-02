@@ -34,6 +34,8 @@ fn list(folder: &Folder, agent: &str) -> (Option<i32>, String, String) {
         .arg("--program")
         .arg(folder.program())
         .current_dir(&folder.work)
+        // A run from inside a Gentle Shell session on Claude inherits it.
+        .env_remove("CLAUDE_CODE_ENABLE_TODO_TOOLS")
         .envs(folder.env());
     let out = command.output().unwrap();
     let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();

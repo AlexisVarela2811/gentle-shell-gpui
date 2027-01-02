@@ -329,7 +329,7 @@ fn antigravity_is_never_freer_than_the_mode_claude_had() {
     pi.finish();
     let mut pi = open(&agy, &file);
     let mode = pi.desktop("get_permission_mode", json!({}));
-    assert_eq!(mode["data"]["mode"], "yolo");
+    assert_eq!(mode["data"]["mode"], "super-yolo");
     // It has read nothing: the command would be a message for its model.
     let error = pi.refused(json!({"type": "compact"}));
     let why = "Antigravity hasn't read this conversation yet: send a message, then compact";

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::command_center::{End, ORCHESTRATOR_MESSAGE, linked, other};
+use crate::command_center::{CLAUDE_SENDS, End, ORCHESTRATOR_MESSAGE, linked, other};
 use crate::transcript::{Item, NESTED_CALLS, ToolStatus};
 
 /// The tool that writes to another session.
@@ -215,7 +215,7 @@ pub fn marks(item: &Item) -> Vec<Mark> {
             details,
             ..
         } if *status != ToolStatus::Running => {
-            if name == SENDS {
+            if name == SENDS || name == CLAUDE_SENDS {
                 let failed = *status == ToolStatus::Failed;
                 return sent(call_id, args, failed, details).into_iter().collect();
             }

@@ -96,6 +96,9 @@ enum Action {
 /// state. Keep the original deadline even across intervening status reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartCheck {
+    /// No start reply. The machine rolled back, but its next status may
+    /// still report an open microphone belonging to the original input.
+    Reconciling,
     Waiting(u64),
     Due,
     Reading,
@@ -109,6 +112,9 @@ enum StartCheck {
 pub(in crate::features::session) struct Voice {
     capabilities: Option<Capabilities>,
     machine: VoiceMachine,
+    /// Shell announced a decode. Its worker can publish idle before
+    /// collect() delivers the one-shot transcript or error.
+    awaiting_decode: bool,
     /// The first status arrived: the mic affordance shows from then.
     seeded: bool,
     /// The seed read failed once: no affordance, no retry loop.
@@ -133,6 +139,23 @@ pub(in crate::features::session) struct Voice {
     /// How many backends or conversations it was forgotten with: what one of
     /// them was recording never ends in another.
     run: u64,
+}
+
+impl super::Desktop {
+    /// The lender is closing: no one will read the outstanding status reply.
+    /// Only flush a real cancel, never a dismissed start or a status refresh.
+    pub(in crate::features::session) fn cancel_voice_on_close(&mut self) -> Applied {
+        if self.step != super::Step::Ready
+            || !self.voice.cancel()
+            || self.voice.queued != Some(Action::Cancel)
+        {
+            return Applied::default();
+        }
+        self.session.abandon();
+        self.voice.start_check = None;
+        // A resync owed after a missed event cannot run before close.
+        self.voice.pump(&mut self.session)
+    }
 }
 
 impl Voice {
@@ -168,6 +191,14 @@ impl Voice {
         self.start_check == Some(StartCheck::Unconfirmed)
     }
 
+    pub(in crate::features::session) fn reconciling_start(&self) -> bool {
+        self.start_check == Some(StartCheck::Reconciling)
+    }
+
+    pub(in crate::features::session) fn awaiting_decode(&self) -> bool {
+        self.awaiting_decode
+    }
+
     /// Which backend and conversation it is of, as a number never used again.
     pub(in crate::features::session) fn run(&self) -> u64 {
         self.run
@@ -178,11 +209,19 @@ impl Voice {
         self.confirming
     }
 
+    pub(in crate::features::session) fn install_requested(&self) -> bool {
+        self.queued == Some(Action::Install) || self.pending == Some(Action::Install)
+    }
+
     /// Start when idle, stop only once the mic is open. Reserve Starting
     /// before the shared slot is free so repeated toggles cannot enqueue
     /// another start or cut off a mic that is still opening.
     pub(in crate::features::session) fn toggle(&mut self) -> bool {
-        if !self.available() || self.machine.installing() {
+        if !self.available()
+            || self.machine.installing()
+            || self.install_requested()
+            || self.reconciling_start()
+        {
             return false;
         }
         if self.start_unconfirmed() {
@@ -226,9 +265,13 @@ impl Voice {
         self.confirming = false;
     }
 
+    pub(in crate::features::session) fn can_cancel(&self) -> bool {
+        self.recording() || self.reconciling_start()
+    }
+
     /// Esc while the mic is opening or open: discard the audio.
     pub(in crate::features::session) fn cancel(&mut self) -> bool {
-        if !self.recording() {
+        if !self.can_cancel() {
             return false;
         }
         if self.queued == Some(Action::Start) {
@@ -272,7 +315,11 @@ impl Voice {
             return Applied::default();
         }
         let check_due = self.start_check == Some(StartCheck::Due);
-        let request = if let Some(action) = self.queued.take() {
+        // A cancellation requested during reconciliation belongs behind
+        // the status read. A terminal snapshot clears it before we pump.
+        let request = if !self.reconciling_start()
+            && let Some(action) = self.queued.take()
+        {
             self.pending = Some(action);
             match action {
                 Action::Install => session.issue_voice_install(),
@@ -284,7 +331,8 @@ impl Voice {
             if check_due {
                 self.start_check = Some(StartCheck::Reading);
             }
-            self.status_for_start = self.machine.phase() == VoicePhase::Starting;
+            self.status_for_start =
+                self.machine.phase() == VoicePhase::Starting || self.reconciling_start();
             self.read_due = false;
             session.issue_voice_status()
         } else {
@@ -444,7 +492,17 @@ impl Voice {
         self.machine.phase() != VoicePhase::Starting || self.queued == Some(Action::Start)
     }
 
+    // The request rolled back, not necessarily the worker. From the first
+    // update or check outcome, handle it just like an acknowledged start.
+    fn resume_start_check(&mut self) {
+        if self.reconciling_start() {
+            self.machine.start_accepted();
+            self.start_check = Some(StartCheck::Reading);
+        }
+    }
+
     fn fail_check(&mut self) {
+        self.resume_start_check();
         if self.start_check == Some(StartCheck::Reading) {
             self.start_check = (!self.check_superseded()).then_some(StartCheck::Unconfirmed);
         }
@@ -452,6 +510,7 @@ impl Voice {
 
     /// The `voice_status` answer: the machine reconciles with the server.
     fn apply_status_response(&mut self, response: DesktopResponse) -> Applied {
+        self.resume_start_check();
         let checking = self.start_check == Some(StartCheck::Reading);
         if self.status_for_start && self.check_superseded() {
             self.start_check = None;
@@ -508,6 +567,7 @@ impl Voice {
                     // The next take, asked for meanwhile, is not the one it ended.
                     Action::Cancel if self.queued == Some(Action::Start) => true,
                     Action::Cancel => {
+                        self.awaiting_decode = false;
                         self.start_check = None;
                         self.machine.cancel_accepted()
                     }
@@ -544,6 +604,14 @@ impl Voice {
                 }
             },
         };
+        // A stop acknowledgement alone doesn't promise a result. Once a
+        // decode is announced, neither an idle event nor an idle status
+        // read rules out a one-shot transcript still on its way.
+        if transcript.is_some() || error.is_some() || status.recording {
+            self.awaiting_decode = false;
+        } else if status.transcribing {
+            self.awaiting_decode = true;
+        }
         let snapshot = VoiceSnapshot {
             installed: status.installed,
             installing: status.installing,
@@ -601,6 +669,7 @@ impl Voice {
         }
         match event.voice_update() {
             Ok(update) => {
+                self.resume_start_check();
                 self.seeded = true;
                 self.unavailable = false;
                 self.apply_snapshot(
@@ -651,6 +720,9 @@ impl Voice {
         session.abandon();
         self.generation += 1;
         if self.pending.is_some() {
+            if self.pending == Some(Action::Start) && self.machine.phase() == VoicePhase::Starting {
+                self.start_check = Some(StartCheck::Reconciling);
+            }
             self.fail_pending();
             self.read_due = self.supported();
         } else {

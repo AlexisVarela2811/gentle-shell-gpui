@@ -86,7 +86,7 @@ pub(super) fn run(
 ) -> Result<()> {
     let (components, timeout, purpose): (&[&str], _, _) = match engram {
         Some(_) => (
-            &["persona", "engram", "skills"],
+            &["persona", "engram", "skills", "permissions"],
             if setup { SETUP_TIMEOUT } else { TIMEOUT },
             "generate the harness",
         ),
@@ -127,9 +127,12 @@ pub(super) fn run(
         .stdin(Stdio::null())
         .stderr(stderr);
     match engram {
-        Some(engram) => command.env("GENTLE_AI_ENGRAM_BIN", engram),
+        Some(engram) => command
+            .env("GENTLE_AI_ENGRAM_BIN", engram)
+            .env("GENTLE_AI_TODO_HOST", "gpui"),
         // The user's own would keep it from installing, or have Go build it.
         None => command
+            .env_remove("GENTLE_AI_TODO_HOST")
             .env_remove("GENTLE_AI_ENGRAM_BIN")
             .env_remove("GENTLE_AI_CHANNEL"),
     };
@@ -270,6 +273,7 @@ mod tests {
                 .env("CLAUDE_CONFIG_DIR", "/user")
                 .env("CODEX_HOME", "/user")
                 .env("GENTLE_AI_INSTALL_SCOPE", "workspace")
+                .env("GENTLE_AI_TODO_HOST", "inherited")
                 .env("GENTLE_AI_TELEMETRY", "1")
                 .env("GENTLE_AI_ENGRAM_BIN", "/user")
                 .env("GENTLE_AI_CHANNEL", "beta")
@@ -293,7 +297,7 @@ mod tests {
         assert_eq!(
             stand_in.recorded("args"),
             "install\n--agent\nclaude-code\n--agent\nantigravity\n--component\npersona\n\
-             --component\nengram\n--component\nskills\n"
+             --component\nengram\n--component\nskills\n--component\npermissions\n"
         );
         let value = |name: &str| {
             let variables = stand_in.recorded("variables");
@@ -311,6 +315,7 @@ mod tests {
             ("PATH", crate::child_path().to_str().unwrap()),
             ("GENTLE_AI_TELEMETRY", "0"),
             ("GENTLE_AI_NO_SELF_UPDATE", "1"),
+            ("GENTLE_AI_TODO_HOST", "gpui"),
             ("GENTLE_AI_ENGRAM_SETUP_MODE", "off"),
             ("GENTLE_AI_ENGRAM_BIN", "/opt/engram"),
         ] {
@@ -347,6 +352,7 @@ mod tests {
             assert_eq!(value(name), None, "{name}");
         }
         assert_eq!(value("HOME").as_deref(), Some(home_text));
+        assert_eq!(value("GENTLE_AI_TODO_HOST").as_deref(), Some("gpui"));
 
         // To install Engram: only that, its release, and as apart from the
         // user's folders.
@@ -359,7 +365,11 @@ mod tests {
         );
         assert_eq!(value("HOME").as_deref(), home.to_str());
         assert_eq!(value("USERPROFILE").as_deref(), home.to_str());
-        let given = ["GENTLE_AI_ENGRAM_BIN", "GENTLE_AI_CHANNEL"];
+        let given = [
+            "GENTLE_AI_ENGRAM_BIN",
+            "GENTLE_AI_CHANNEL",
+            "GENTLE_AI_TODO_HOST",
+        ];
         for name in removed.into_iter().chain(given) {
             assert_eq!(value(name), None, "{name}");
         }

@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use gentle_core::gentle_state::PermissionMode;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext, px};
 use pi_rpc::desktop_rpc::{ConfigStore, SCHEMA, WIDGET_KEY};
 use pi_rpc::remote::relay::{self, Agent, SessionInfo};
@@ -11,7 +12,7 @@ use serde_json::json;
 
 use super::super::state::BackendStatus;
 use super::super::{SessionEvent, SessionView};
-use super::sleep::{KEY, Played, SESSION, listed, tab as remote_tab};
+use super::sleep::{KEY, Played, SESSION, listed, session_attached, tab as remote_tab};
 use super::{click, composer_text, drawn, press_enter, tab, type_text};
 use crate::features::profiles::{ConfigFailure, ConfigOutcome};
 use crate::features::remote;
@@ -333,11 +334,28 @@ fn the_model_is_read_again_when_the_models_arrive(cx: &mut TestAppContext) {
         let models = json!({"type": "response", "command": "get_available_models",
             "success": true, "data": {"models": [{"provider": "anthropic", "id": "m",
             "name": "M", "contextWindow": 200000}]}});
-        let answer = relay::response(SESSION, &id, models);
-        played.session.deliver(&answer);
+        let models = relay::response(SESSION, &id, models);
+        played.session.deliver(&models);
         played.settle(&view, cx);
         let after = asked(&played, "get_state").len();
         assert_eq!(after - before, times, "{agent:?}");
+        if times == 0 {
+            continue;
+        }
+        // One that waited for the user's trust has its own id only then.
+        view.update(cx, |view, _| view.apply_state(&json!({"sessionId": "s1"})));
+        for (id, known) in [("another", false), ("s1", true)] {
+            let state = json!({"sessionId": id, "nativeSessionId": "n1"});
+            view.update(cx, |view, cx| view.refresh_model(cx));
+            played.settle(&view, cx);
+            answer(
+                &played,
+                "get_state",
+                json!({"success": true, "data": state}),
+            );
+            played.settle(&view, cx);
+            assert_eq!(view.read_with(cx, |view, _| view.answers_to("n1")), known);
+        }
     }
 }
 
@@ -936,31 +954,40 @@ fn the_picker_says_that_more_models_are_on_their_way(cx: &mut TestAppContext) {
     }
 }
 
-/// A mode the tab's agent doesn't have shows in the picker, and neither a
-/// click nor Enter chooses it.
+/// Every agent has every mode: Enter and a click ask the host for Super YOLO,
+/// and close the picker.
 #[gpui::test]
-fn a_mode_the_agent_lacks_is_disabled(cx: &mut TestAppContext) {
-    for (agent, lacks) in [
-        (None, false),
-        (Some(Agent::Claude), false),
-        (Some(Agent::Antigravity), true),
-    ] {
-        let (view, cx) = run_by(agent, cx);
-        let open = |cx: &mut VisualTestContext| {
+fn every_agent_can_choose_super_yolo(cx: &mut TestAppContext) {
+    for agent in [None, Some(Agent::Claude), Some(Agent::Antigravity)] {
+        for by in ["Enter", "click"] {
+            let (view, mut played, cx) = remote_tab(vec![listed_by(agent)], cx);
+            session_attached(&played);
+            played.settle_answering(&view, cx, true);
+            played.sent.clear();
             cx.update(|window, cx| {
-                view.update(cx, |view, cx| view.open_permission_picker(window, cx));
+                view.update(cx, |view, cx| {
+                    // Not the mode this machine has saved.
+                    (view.mode, view.default_mode) = (None, None);
+                    view.open_permission_picker(window, cx);
+                });
             });
-            for mode in ["normal", "auto", "yolo", "super-yolo"] {
-                assert!(drawn(cx, mode), "{agent:?}: {mode}");
+            for mode in PermissionMode::ALL {
+                assert!(drawn(cx, mode.id()), "{agent:?}: {mode:?}");
             }
-        };
-        open(cx);
-        // From the first one, up goes to the last.
-        cx.simulate_keystrokes("up enter");
-        assert_eq!(drawn(cx, "super-yolo"), lacks, "{agent:?}: Enter");
-        open(cx);
-        click(cx, "super-yolo");
-        assert_eq!(drawn(cx, "super-yolo"), lacks, "{agent:?}: click");
+            match by {
+                // From the first one, up goes to the last.
+                "Enter" => cx.simulate_keystrokes("up enter"),
+                _ => click(cx, "super-yolo"),
+            }
+            assert!(!drawn(cx, "super-yolo"), "{agent:?}: {by}");
+            played.settle_answering(&view, cx, true);
+            let asked = played.desktop();
+            let asked = asked
+                .iter()
+                .find(|asked| asked["method"] == "set_permission_mode");
+            let mode = asked.map(|asked| &asked["params"]["mode"]);
+            assert_eq!(mode, Some(&json!("super-yolo")), "{agent:?}: {by}");
+        }
     }
 }
 

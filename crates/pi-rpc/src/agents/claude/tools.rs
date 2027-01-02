@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
+use super::peers::sent;
 use crate::agents::mcp;
 use crate::agents::tools::{Hunk, diff, gentle, gentle_args, text, todo_details};
 
@@ -134,6 +135,7 @@ pub(super) fn details(tool: &str, input: &Value, result: &Value) -> Value {
                 .collect();
             todo_details(tasks)
         }
+        "SendMessage" => sent(input, result).unwrap_or_else(|| json!({})),
         _ => json!({}),
     }
 }
