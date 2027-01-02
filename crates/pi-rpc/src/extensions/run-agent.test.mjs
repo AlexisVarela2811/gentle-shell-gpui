@@ -140,7 +140,12 @@ async function session(t, { env = {}, ui = {}, mode, cwd, branch = [], registry,
   Object.assign(process.env, { GENTLE_SHELL_AGENTS_PROGRAM: process.execPath, GENTLE_SHELL_AGENTS_SESSIONS: '/s', GENTLE_SHELL_AGENTS_HARNESS: '/h', GENTLE_PI_AGENTS_CHILD: '' }, env);
   const { default: extension } = await import(`${EXTENSION}?${loads += 1}`);
   const [hooks, tools, commands, widgets, told] = [new Map(), new Map(), new Map(), [], []];
-  const adapter = mode && { readMode: async () => mode.now, observe: (told) => { mode.changed = told; }, dispose: () => { mode.disposed = true; } };
+  // What gentle-pi offers: one adapter per conversation, and one that was
+  // disposed says `normal`.
+  const adapterOf = (mode) => {
+    let disposed = false;
+    return { readMode: async () => (disposed ? 'normal' : mode.now), observe: (told) => { mode.changed = told; mode.observed = (mode.observed ?? 0) + 1; }, dispose: () => { disposed = true; mode.disposed = true; } };
+  };
   const context = { cwd: cwd ?? work, modelRegistry: registry, isIdle, model: { provider: 'openai', id: 'gpt-5' }, sessionManager: { getSessionId: () => 'here', getBranch: () => branch },
     ui: { setWidget: (key, lines) => widgets.push({ key, lines }), ...ui } };
   extension({
@@ -150,7 +155,7 @@ async function session(t, { env = {}, ui = {}, mode, cwd, branch = [], registry,
     sendMessage: (message, options) => told.push({ message, options }),
     registerProvider: (provider) => registry.registerProvider(provider),
     unregisterProvider: (name) => registry.unregisterProvider(name),
-    events: { emit: (channel, { respond }) => { if (adapter && channel === 'gentle:yolo:host-ui') respond(adapter); } },
+    events: { emit: (channel, { respond }) => { if (mode && channel === 'gentle:yolo:host-ui') respond(adapterOf(mode)); } },
   });
   tell = (event, more = {}) => hooks.get(event)?.({ type: event, ...more }, context);
   const call = (name, args, { signal, turn = signal, onUpdate } = {}) => tools.get(name).execute('c', args, signal, onUpdate, { ...context, signal: turn });
@@ -221,6 +226,22 @@ test('a Gentle Shell that does not say its mode is one that asks', alone, async 
   const pi = await session(t);
   await pi.tell('before_agent_start');
   assert.equal((await until(() => pi.seen().find(({ type }) => type === 'set_permission_mode'), 'a mode')).mode, 'normal');
+});
+
+test('a conversation after another in the same process asks for its mode again', alone, async (t) => {
+  const mode = { now: 'super-yolo' };
+  const pi = await session(t, { mode });
+  const modes = () => pi.seen().filter(({ type }) => type === 'set_permission_mode').map(({ mode: told }) => told);
+  await pi.tell('before_agent_start');
+  await until(() => modes().length, 'the mode of the first conversation');
+  assert.deepEqual([modes(), mode.observed], [['super-yolo'], 1]);
+  // Another conversation in the same process: the adapter of the first one is gone.
+  await pi.tell('session_shutdown', { reason: 'new' });
+  await pi.tell('session_start', { reason: 'new' });
+  await pi.tell('before_agent_start');
+  await until(() => modes().length === 2, 'the mode of the second conversation');
+  assert.deepEqual(modes(), ['super-yolo', 'super-yolo']);
+  assert.equal(mode.observed, 2);
 });
 
 test('a dialog is shown and its answer goes back', alone, async (t) => {

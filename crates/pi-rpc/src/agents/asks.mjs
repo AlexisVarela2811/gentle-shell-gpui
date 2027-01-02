@@ -16,6 +16,9 @@ const SHELLS = new Set(['bash', 'bash_background', 'powershell']);
 // is a command.
 const RUN_BY_OTHERS = new Set(['.git', '.pi', '.claude', '.agents', '.agent', '_agents', '_agent']);
 const ALLOW = 'Allow once';
+// The one a role keeps for as long as it runs.
+const FOR_SESSION = 'Allow for this session';
+const DENY = 'Deny';
 const LONGEST = 4000;
 
 /** Whether `name`, in the folder, can be another name of one of those. */
@@ -68,15 +71,21 @@ function title({ toolName, input }) {
 export default function asks(pi) {
   // Anything but this one asks for everything.
   const edits = process.env.GENTLE_SHELL_CHILD_MODE === 'yolo';
+  // The tools the user allowed for the rest of this run, which is one role's.
+  const allowed = new Set();
   pi.on('tool_call', async (event, ctx) => {
-    if (goesOn(edits, event, ctx.cwd)) return undefined;
+    if (goesOn(edits, event, ctx.cwd) || allowed.has(event.toolName)) return undefined;
     let answer;
     try {
-      answer = await ctx.ui.select(title(event), [ALLOW, 'Deny']);
+      answer = await ctx.ui.select(title(event), [ALLOW, FOR_SESSION, DENY]);
     } catch {
       // Nobody could be asked.
     }
     if (answer === ALLOW) return undefined;
+    if (answer === FOR_SESSION) {
+      allowed.add(event.toolName);
+      return undefined;
+    }
     return { block: true, reason: `The user didn't allow ${event.toolName}. Don't try the same another way.` };
   });
 }
