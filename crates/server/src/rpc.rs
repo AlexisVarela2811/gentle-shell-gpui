@@ -10,13 +10,15 @@
 //!   none). An `extension_ui_response` is the relay's `answer`. A line that
 //!   isn't a JSON object gets Pi's parse error, and the bridge goes on.
 //! - Out: the agent's records as it writes them. The questions open when
-//!   it attaches come first, as `extension_ui_request` records; the
-//!   conversation doesn't (a client asks with `get_messages`). A question
-//!   another client answered is not announced: Pi has no record for it.
+//!   it attaches come first, as `extension_ui_request` records, and so do
+//!   those of the agent that wakes a hibernated session; the conversation
+//!   doesn't (a client asks with `get_messages`). A question another client
+//!   answered is not announced: Pi has no record for it.
 //! - Its input ending detaches once the commands sent have their
 //!   responses; SIGINT or SIGTERM detach at once. Either way it exits with
 //!   0 and the agent runs on. A session that ends (closed, its agent
-//!   stopped, the server stopped) ends it with a message on stderr.
+//!   stopped, the server stopped) ends it with a message on stderr, and
+//!   attaching to one whose last turn a server's stop cut says so there.
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
@@ -55,7 +57,14 @@ pub fn rpc(paths: &Paths, session: &str) -> Result<()> {
             .map_err(|_| anyhow!("the server closed the connection"))?;
         match message["type"].as_str() {
             Some("snapshot") if message["session"] == session => {
-                break message["questions"].as_array().cloned().unwrap_or_default();
+                // Pi has no record for it, so not on stdout.
+                if message["interrupted"] == true {
+                    eprintln!(
+                        "gentle-shell-server: this session's last turn was interrupted: its \
+                         server stopped. Nothing of it runs again until you ask."
+                    );
+                }
+                break open_questions(&message);
             }
             Some("error") if message["session"] == session => bail!(
                 "session {session}: {}",
@@ -115,6 +124,14 @@ pub fn rpc(paths: &Paths, session: &str) -> Result<()> {
             }
             Input::Eof => ending = true,
             Input::Stop => stop = true,
+            // The session hibernated and woke: its new agent's questions.
+            Input::Relay(message)
+                if message["type"] == "snapshot" && message["session"] == session =>
+            {
+                for question in &open_questions(&message) {
+                    stop |= !bridge.emit(question);
+                }
+            }
             Input::Relay(message) => match bridge.relay(&message) {
                 Relayed::Line(record) => stop |= !bridge.emit(&record),
                 Relayed::Nothing => {}
@@ -243,6 +260,14 @@ impl Bridge {
             .and_then(|()| self.out.flush())
             .is_ok()
     }
+}
+
+/// The open questions a `snapshot` carries.
+fn open_questions(snapshot: &Value) -> Vec<Value> {
+    snapshot["questions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Pi's answer to a line that isn't a command.

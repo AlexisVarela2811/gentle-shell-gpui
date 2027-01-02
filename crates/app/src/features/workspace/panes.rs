@@ -65,6 +65,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(index) = self.add_pane_tab(pane, window, cx) {
+            self.activate(index, window, cx);
+        }
+    }
+
+    /// Adds an already built pane as the last tab of the workspace, without
+    /// showing it: the tab's place.
+    pub(super) fn add_pane_tab(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
         // A tab lives in a workspace: with none open yet, the pane's folder
         // becomes the first one, as if chosen in the explorer.
         if self.spaces.is_empty() {
@@ -74,10 +87,13 @@ impl Workspace {
                 .map_or_else(|| self.root(), |p| self.pane_cwd(p, cx));
             self.show_folder(folder, window, cx);
         }
+        (!self.spaces.is_empty()).then(|| self.push_tab_in(self.current, pane))
+    }
+
+    /// The same at the end of the workspace `space`, whichever is shown.
+    pub(super) fn push_tab_in(&mut self, space: usize, pane: PaneId) -> usize {
         let id = self.alloc_id();
-        let Some(space) = self.space_mut() else {
-            return;
-        };
+        let space = &mut self.spaces[space];
         space.tabs.push(Tab {
             id,
             pinned: false,
@@ -87,8 +103,7 @@ impl Workspace {
                 focused: pane,
             },
         });
-        let index = space.tabs.len() - 1;
-        self.activate(index, window, cx);
+        space.tabs.len() - 1
     }
 
     /// Approximate on-screen size of each pane in the current tab.
@@ -177,18 +192,45 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> PaneId {
         let id = self.alloc_id();
+        let workspace = cx.weak_entity();
+        session.update(cx, |session, _| {
+            session.voice_peers(move |cx| {
+                workspace
+                    .upgrade()
+                    .map_or_else(Vec::new, |ws| ws.read(cx).sessions())
+            });
+        });
         let focus = session.read(cx).composer().read(cx).focus_handle(cx);
         let title = {
             let session = session.clone();
             Rc::new(move |cx: &App| SharedString::from(session.read(cx).title()))
         };
-        let subscriptions = vec![cx.subscribe_in(
-            &session,
-            window,
-            move |this, session, event: &SessionEvent, window, cx| {
-                this.on_session_event(id, session, event, window, cx)
-            },
-        )];
+        // A provider can finish probing or become busy while another
+        // tab is on screen. Only invalidate native composers on a change
+        // of offer, not on every partial or other session update.
+        let mut offer = session.read(cx).voice_offer(cx);
+        let voice = cx.observe(&session, move |this, session, cx| {
+            let next = session.read(cx).voice_offer(cx);
+            if offer != next {
+                offer = next;
+                for peer in this.sessions() {
+                    if peer != session && peer.read(cx).agent().is_some() {
+                        peer.update(cx, |_, cx| cx.notify());
+                    }
+                }
+            }
+        });
+        let subscriptions = vec![
+            voice,
+            cx.subscribe_in(
+                &session,
+                window,
+                move |this, session, event: &SessionEvent, window, cx| {
+                    this.on_session_event(id, session, event, window, cx)
+                },
+            ),
+        ];
+        let seen_run = session.read(cx).last_finished().0;
         let mut pane = Pane {
             item: PaneItem {
                 kind: PaneKind::Agent,
@@ -205,6 +247,9 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            asked: false,
+            done_unseen: false,
+            seen_run,
             todo: None,
             _subscriptions: subscriptions,
         };
@@ -292,11 +337,12 @@ impl Workspace {
                 };
                 // A new conversation in the pane sets apart the notices of
                 // the last one.
-                let waited = pane.needs_you;
+                let waited = pane.asked;
                 let changed = pane.sync_chrome(cx) || pane.conversation != conversation;
                 pane.conversation = conversation;
-                // Answered (here or from a paired device): its notices are moot.
-                let answered = waited && !pane.needs_you;
+                // Answered (here or from a paired device, also while it was out
+                // of reach): its notices are moot.
+                let answered = waited && !pane.asked;
                 if pane.session_file != file {
                     pane.session_file = file;
                     self.schedule_save(cx);
@@ -309,21 +355,65 @@ impl Workspace {
                     let (view, dir) = (view.clone(), self.docs_skill_dir(cx));
                     view.update(cx, |view, cx| view.set_skill_dir(dir, cx));
                 }
+                self.sync_profile_models(cx);
+                self.sync_marks(cx);
                 if changed {
                     // An open switcher lists every workspace's activity.
                     if let Some((Overlay::Palette(view), _)) = &self.overlay {
-                        let (view, rows) = (view.clone(), self.workspace_rows());
-                        view.update(cx, |view, cx| view.set_workspaces(rows, cx));
+                        let (view, rows) = (view.clone(), self.workspace_rows(cx));
+                        view.update(cx, |view, cx| view.set_workspaces(rows, window, cx));
                     }
-                    cx.notify();
                 }
+                // Also when no pane's chrome changed: the Command center's
+                // count reads what the session asks.
+                cx.notify();
             }
             SessionEvent::Activity => self.record_tab_activity(id, cx),
+            SessionEvent::Wrote(letter) => {
+                let (key, view) = (
+                    SessionKey::Pane(id),
+                    self.listening_command_center(window, cx),
+                );
+                view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
+            }
+            SessionEvent::UserWrote => {
+                if let Some((view, _)) = &self.command_center {
+                    let key = SessionKey::Pane(id);
+                    view.update(cx, |view, cx| view.user_wrote(&key, cx));
+                }
+            }
+            SessionEvent::RanSsh { to, sessions } => {
+                let (key, view) = (
+                    SessionKey::Pane(id),
+                    self.listening_command_center(window, cx),
+                );
+                view.update(cx, |view, cx| view.ran_ssh(&key, to, sessions, cx));
+            }
+            SessionEvent::Settled { message, refused } => {
+                // A new session may not be listed there yet.
+                self.sync_command_center(cx);
+                let ours = self.command_center.as_ref().is_some_and(|(view, _)| {
+                    let (key, why) = (SessionKey::Pane(id), refused.as_ref());
+                    view.update(cx, |view, cx| {
+                        view.settled(&key, session, message.id, why, window, cx)
+                    })
+                });
+                if let Some(why) = refused.as_ref().filter(|_| !ours) {
+                    session.update(cx, |session, cx| {
+                        session.not_taken(message.clone(), why, cx)
+                    });
+                }
+            }
             SessionEvent::AgentsPanelChanged => cx.notify(),
+            // For the Command center, which listens to the one it borrowed.
+            SessionEvent::Dictated(_) => {}
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);
             }
-            SessionEvent::OpenProviders => self.open_providers_for(session, window, cx),
+            SessionEvent::OpenProviders => self.open_providers_for(session, None, window, cx),
+            SessionEvent::SignIn(agent) => {
+                self.open_providers_for(session, Some(*agent), window, cx)
+            }
             SessionEvent::ShowProfiles(view) => {
                 // The screen's events go to the active agent.
                 self.reveal_pane(id, window, cx);
@@ -515,6 +605,9 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            asked: false,
+            done_unseen: false,
+            seen_run: 0,
             todo: None,
             _subscriptions: subscriptions,
         };
@@ -599,6 +692,9 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            asked: false,
+            done_unseen: false,
+            seen_run: 0,
             todo: None,
             _subscriptions: Vec::new(),
         };
@@ -621,6 +717,8 @@ impl Workspace {
         })
     }
 
+    /// Put `connection`'s shell in the pane that had it, where it is, or in
+    /// a new one, shown.
     pub(super) fn show_relay_terminal(
         &mut self,
         machine: String,
@@ -699,7 +797,7 @@ impl Workspace {
             ._subscriptions
             .push(subscription);
         if replace.is_some() {
-            self.reveal_pane(id, window, cx);
+            cx.notify();
             return;
         }
         // Beside a pane of the shown tab, along the side `tile` picks.
@@ -786,7 +884,7 @@ impl Workspace {
     /// (`Some(Some(..))`, as [`Self::tab_terminal_start`] says), on this
     /// computer (`Some(None)`, an agent or terminal here), or nothing to
     /// tell (`None`, any other pane).
-    fn pane_terminal_start(
+    pub(super) fn pane_terminal_start(
         &self,
         id: PaneId,
         cx: &App,
@@ -872,25 +970,25 @@ impl Workspace {
             } else {
                 crate::cli::default_cwd()
             };
-            window.push_notification(
-                Notification::warning(format!(
-                    "{} {}. {} {} {} {}",
-                    language::text(cx, "workspace.restore.missing.prefix"),
-                    saved.cwd.display(),
-                    language::text(
-                        cx,
-                        match saved.kind {
-                            PaneKind::History => "workspace.restore.missing.git",
-                            PaneKind::Tower => "workspace.restore.missing.tower",
-                            _ => "workspace.restore.missing.terminal",
-                        }
-                    ),
-                    language::text(cx, "workspace.restore.missing.opened_in"),
-                    instead.display(),
-                    language::text(cx, "workspace.restore.missing.instead")
-                )),
-                cx,
-            );
+            let note = Notification::warning(format!(
+                "{} {}. {} {} {} {}",
+                language::text(cx, "workspace.restore.missing.prefix"),
+                saved.cwd.display(),
+                language::text(
+                    cx,
+                    match saved.kind {
+                        PaneKind::History => "workspace.restore.missing.git",
+                        PaneKind::Tower => "workspace.restore.missing.tower",
+                        _ => "workspace.restore.missing.terminal",
+                    }
+                ),
+                language::text(cx, "workspace.restore.missing.opened_in"),
+                instead.display(),
+                language::text(cx, "workspace.restore.missing.instead")
+            ));
+            // At launch the shown tab is restored while the window is being
+            // built, before it has the root that shows notifications.
+            window.defer(cx, move |window, cx| window.push_notification(note, cx));
             instead
         };
         let id = match saved.kind {
@@ -905,6 +1003,7 @@ impl Workspace {
                 });
                 // Started once its tab is shown (see `start_shown`).
                 let id = self.new_agent_pane(saved.cwd.clone(), None, resume, false, window, cx);
+                self.run_pane_by(id, saved.agent, cx);
                 if let Some(session) = self.panes.get(&id).and_then(|p| p.session.clone()) {
                     let (title, served) = (saved.title.clone(), saved.served.clone());
                     session.update(cx, |s, cx| {
@@ -982,6 +1081,27 @@ impl Workspace {
         self.push_pane_tab(pane, window, cx);
     }
 
+    /// The conversation in the file `resume`, `agent`'s, in a tab of its own.
+    pub(super) fn open_conversation_tab(
+        &mut self,
+        agent: Option<Agent>,
+        cwd: PathBuf,
+        resume: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.new_agent_pane(cwd, None, Some(resume), false, window, cx);
+        self.run_pane_by(pane, agent, cx);
+        self.push_pane_tab(pane, window, cx);
+    }
+
+    /// The agent pane `id`, not started yet, runs `agent`.
+    pub(super) fn run_pane_by(&self, id: PaneId, agent: Option<Agent>, cx: &mut App) {
+        if let Some(session) = self.panes.get(&id).and_then(|pane| pane.session.as_ref()) {
+            session.update(cx, |session, _| session.run_by(agent));
+        }
+    }
+
     /// Build tab `tab_index` of workspace `space_index` if it is still an
     /// unbuilt placeholder.
     pub(super) fn ensure_tab_built(
@@ -1015,6 +1135,17 @@ impl Workspace {
             self.prune_tab_selection(cx);
             return;
         };
+        if let Some((view, _)) = &self.command_center {
+            let tab = self.spaces[space_index].tabs[tab_index].id;
+            view.update(cx, |view, cx| {
+                for (leaf, pane) in built.iter().enumerate() {
+                    if let Some(pane) = pane {
+                        let saved = SessionKey::Saved { tab, leaf };
+                        view.rekey(&saved, SessionKey::Pane(*pane), cx);
+                    }
+                }
+            });
+        }
         let focused = built
             .get(saved.focused.min(leaves.len().saturating_sub(1)))
             .copied()
@@ -1034,6 +1165,7 @@ impl Workspace {
         let index = index.min(space.tabs.len().saturating_sub(1));
         tab_panel::record_previous(space, index);
         space.active = index;
+        self.home = None;
         // A tab that restores nothing (its file is gone) is dropped and the
         // tab shown before it (else the next one) takes its place, so the
         // shown tab is always built.
@@ -1050,6 +1182,7 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         self.start_shown(window, cx);
+        self.reattach_shown(window, cx);
         // One selection: the tab shown selects its machine (another
         // machine's session) or its workspace (this computer).
         self.selected_machine = self.spaces[space_index]
@@ -1058,6 +1191,23 @@ impl Workspace {
             .and_then(|tab| self.tab_machine(&tab.state, cx));
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// Attach again the shells of the shown tab whose connection dropped, of
+    /// this computer by another of its addresses: no row under Machines does
+    /// it for them. One left before that stays behind.
+    fn reattach_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dropped: Vec<_> = self
+            .tab()
+            .into_iter()
+            .flat_map(Tab::leaves)
+            .filter_map(|pane| self.reattaches(pane, cx))
+            .filter(|(owner, _)| crate::features::remote::is_this_computer(owner, cx))
+            .collect();
+        for (owner, id) in dropped {
+            let start = crate::features::remote::StartTerminal::Attach(id);
+            self.start_relay_terminal(&owner, start, None, false, window, cx);
+        }
     }
 
     /// Start the backends of the shown tab's agents: restored tabs start the
@@ -1086,6 +1236,14 @@ impl Workspace {
         }
         if self.pane_mode {
             self.pane_mode_focus.focus(window, cx);
+            return;
+        }
+        // A machine chosen there is drawn in its place.
+        if self.home.is_some()
+            && self.selected_machine.is_none()
+            && let Some((view, _)) = &self.command_center
+        {
+            view.update(cx, |view, cx| view.take_keyboard(window, cx));
             return;
         }
         // Leaving pane mode on a browser card hands it the keyboard.
@@ -1206,9 +1364,10 @@ impl Workspace {
             return;
         }
         let Some(focused) = self.focused_pane() else {
+            // No pane to split: a tab of its own.
             if !self.ask_for_workspace(window, cx) {
-                let root = self.root();
-                self.open_tab(PaneKind::Agent, root, None, None, window, cx);
+                let (kind, target) = what.unwrap_or_else(|| (PaneKind::Agent, self.root()));
+                self.open_tab(kind, target, None, None, window, cx);
             }
             return;
         };
@@ -1726,7 +1885,10 @@ impl Workspace {
         panes
             .into_iter()
             .filter_map(|id| self.panes.get(&id))
-            .filter(|p| p.running || p.needs_you)
+            .filter(|p| {
+                let session = p.session.as_ref();
+                p.running || p.needs_you || session.is_some_and(|s| s.read(cx).in_turn())
+            })
             .filter(|p| {
                 p.session
                     .as_ref()
@@ -1860,7 +2022,7 @@ impl Workspace {
         }
     }
 
-    fn close_panes_now_in_tab(
+    pub(super) fn close_panes_now_in_tab(
         &mut self,
         space: usize,
         index: usize,
@@ -2035,6 +2197,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab = self.spaces.get(space).and_then(|s| s.tabs.get(index));
+        let Some(saved) = tab.and_then(|t| t.state.unbuilt()).cloned() else {
+            return;
+        };
+        close_unbuilt_agents(&saved, cx);
+        self.remove_unbuilt_tab(space, index, cx);
+        self.finish_tab_close(space, index, window, cx);
+    }
+
+    /// Take tab `index`, not built yet, out of workspace `space`, to come back
+    /// with [`Self::reopen_closed`]. Its agents were told already.
+    pub(super) fn remove_unbuilt_tab(&mut self, space: usize, index: usize, cx: &App) {
         let (saved, tab_id, pinned) = {
             let tab = self.spaces.get(space).and_then(|s| s.tabs.get(index));
             let saved = tab.and_then(|t| t.state.unbuilt()).cloned();
@@ -2043,7 +2217,6 @@ impl Workspace {
             (saved, id, pinned)
         };
         let Some(saved) = saved else { return };
-        close_unbuilt_agents(&saved, cx);
         let title = saved
             .layout
             .leaves()
@@ -2055,13 +2228,9 @@ impl Workspace {
             .map(|pane| super::sidebars::saved_title(pane, cx))
             .unwrap_or_default();
         if let Some(closed) = closed::Closed::unbuilt(space, tab_id, index, pinned, saved, title) {
-            if self.closed.len() == closed::KEEP {
-                self.closed.remove(0);
-            }
-            self.closed.push(closed);
+            self.keep_closed(closed);
         }
         self.spaces[space].tabs.remove(index);
-        self.finish_tab_close(space, index, window, cx);
     }
 
     pub(super) fn close_tab_now(
@@ -2083,13 +2252,19 @@ impl Workspace {
         if index >= self.spaces[space].tabs.len() {
             return;
         }
+        self.remove_built_tab(space, index, cx);
+        self.finish_tab_close(space, index, window, cx);
+    }
+
+    /// Take tab `index` out of workspace `space` with its panes, to come back
+    /// with [`Self::reopen_closed`].
+    pub(super) fn remove_built_tab(&mut self, space: usize, index: usize, cx: &mut App) {
         let leaves = self.spaces[space].tabs[index].leaves();
         self.remember_close(space, index, &leaves, cx);
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
             self.drop_pane(pane, cx);
         }
-        self.finish_tab_close(space, index, window, cx);
     }
 
     fn finish_tab_close(
@@ -2099,23 +2274,36 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.tab_closed(space, index, window, cx);
+        if self.spaces[space].tabs.is_empty() {
+            self.after_last_tab(space, window, cx, |_, _, _, _| {});
+        }
+    }
+
+    /// Tab `index` of workspace `space` was taken out: show what comes next
+    /// and say so. A workspace left empty stays.
+    pub(super) fn tab_closed(
+        &mut self,
+        space: usize,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         tab_panel::after_removal(&mut self.spaces[space], index);
         self.prune_tab_selection(cx);
         self.announce_close(window, cx);
-        if space == self.current && !self.spaces[space].tabs.is_empty() {
+        if space == self.current && !self.spaces[space].tabs.is_empty() && self.home.is_none() {
             self.activate(self.spaces[space].active, window, cx);
         } else {
             // Closing the last tab leaves an empty workspace with no pane to
-            // own the keyboard: keep the root handle focused so the
-            // window-level shortcuts stay reachable there.
+            // own the keyboard, and the Command center shows none: keep the
+            // root handle focused so the window-level shortcuts stay
+            // reachable there.
             if space == self.current {
                 self.focus_active(window, cx);
             }
             self.schedule_save(cx);
             cx.notify();
-            if self.spaces[space].tabs.is_empty() {
-                self.after_last_tab(space, window, cx, |_, _, _, _| {});
-            }
         }
     }
 
@@ -2580,6 +2768,7 @@ mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -2843,6 +3032,7 @@ mod tests {
             session: Some(conversation),
             title: Some("Saved conversation".into()),
             served: None,
+            agent: None,
         };
         let space = Space::new("shop".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
@@ -2870,6 +3060,7 @@ mod tests {
             session: Some(conversation),
             served: None,
             title: None,
+            agent: None,
         };
         let space = Space::new("shop".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {

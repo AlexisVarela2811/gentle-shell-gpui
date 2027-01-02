@@ -44,9 +44,9 @@ pub(in super::super) struct TabList {
     browsing: Option<(Option<usize>, Option<FocusHandle>)>,
     /// The highlight moved: scroll it into view when it is next laid out.
     reveal: Rc<Cell<bool>>,
-    /// Each workspace's own tab list, which scrolls inside the Accordion
-    /// once it is taller than its share.
-    groups: RefCell<HashMap<usize, ScrollHandle>>,
+    /// Each workspace's own tab list, by the workspace's id, which scrolls
+    /// inside the Accordion once it is taller than its share.
+    groups: RefCell<HashMap<u64, ScrollHandle>>,
     /// The horizontal tab strip's scroll.
     pub(in super::super) strip: ScrollHandle,
     /// The compact rail's scroll.
@@ -107,9 +107,14 @@ impl TabList {
         }
     }
 
-    /// Workspace `space`'s own tab list scroll.
-    pub(super) fn group_scroll(&self, space: usize) -> ScrollHandle {
-        self.groups.borrow_mut().entry(space).or_default().clone()
+    /// The own tab list scroll of the workspace with this id.
+    pub(super) fn group_scroll(&self, id: u64) -> ScrollHandle {
+        self.groups.borrow_mut().entry(id).or_default().clone()
+    }
+
+    /// The workspace with this id is gone, and its scroll with it.
+    pub(in super::super) fn forget_group(&self, id: u64) {
+        self.groups.borrow_mut().remove(&id);
     }
 
     pub(super) fn browsing(&self) -> bool {
@@ -122,9 +127,9 @@ impl TabList {
 }
 
 impl Workspace {
-    /// The tab sidebar takes the keyboard. With horizontal tabs, the rail or
-    /// no room for the panel there is no list to browse: the palette lists
-    /// the tabs instead.
+    /// The tab sidebar takes the keyboard, back on screen when it was away.
+    /// With horizontal tabs, the rail or no room for the panel there is no
+    /// list to browse: the palette lists the tabs instead.
     pub(in super::super) fn on_browse_tabs(
         &mut self,
         _: &BrowseTabs,
@@ -133,6 +138,8 @@ impl Workspace {
     ) {
         let scale = f32::from(window.rem_size()) / 16.;
         let width = f32::from(window.viewport_size().width) / scale;
+        let choice = self.layout_profiles.current().tabs_sidebar;
+        self.need_tabs_sidebar(cx);
         let layout = self
             .responsive_plan(width, scale, std::time::Instant::now(), cx)
             .layout;
@@ -145,6 +152,9 @@ impl Workspace {
             && !layout.compact
             && layout.tabs.0 > 0.;
         if !listed {
+            if self.layout_profiles.current().tabs_sidebar != choice {
+                self.set_tabs_sidebar(choice, true, cx);
+            }
             self.open_palette(Category::Tabs, window, cx);
             return;
         }
@@ -448,7 +458,7 @@ impl Workspace {
             }
             // A long workspace scrolls on its own unless a search lists all.
             TabLayout::Vertical if self.spaces.len() > 1 && !self.searching(cx) => (
-                self.tab_list.group_scroll(space),
+                self.tab_list.group_scroll(self.spaces[space].id),
                 TabListKind::Accordion,
                 Some(space),
             ),
@@ -491,7 +501,7 @@ impl Workspace {
     /// the whole list scrolls to that.
     pub(super) fn reveal_highlight(&self, space: usize) -> impl IntoElement {
         let (scroll, reveal) = (self.tab_list.scroll.clone(), self.tab_list.reveal.clone());
-        let group = self.tab_list.group_scroll(space);
+        let group = self.tab_list.group_scroll(self.spaces[space].id);
         canvas(
             move |mut row, window, _| {
                 if !reveal.take() {
@@ -618,6 +628,7 @@ mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -629,6 +640,98 @@ mod tests {
         ws.read_with(cx, |ws, cx| {
             ws.sidebar_tabs(space, cx).iter().map(|t| t.id).collect()
         })
+    }
+
+    /// Activity draws the tabs apart from the saved list. Move up and
+    /// dragging follow what is drawn and switch to Manual, which keeps every
+    /// workspace as it was drawn and stops activity from reordering.
+    #[::gpui::test]
+    fn moving_a_tab_follows_the_drawn_order_and_switches_to_manual(cx: &mut TestAppContext) {
+        use super::super::super::tab_order;
+        use gentle_core::workspaces::TabOrder;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, cx| {
+            ws.touch_tab(12, cx);
+            ws.touch_tab(22, cx);
+        });
+        draw(cx);
+        assert_eq!(order(&ws, 0, cx), vec![12, 11]);
+        assert_eq!(order(&ws, 1, cx), vec![22, 21]);
+        ws.read_with(cx, |ws, cx| {
+            // Tab 12 (saved second) is drawn first: no Move up for it.
+            assert_eq!(ws.drawn_tab_neighbour(0, 1, -1, cx), None);
+            assert_eq!(ws.drawn_tab_neighbour(0, 1, 1, cx), Some(0));
+            assert_eq!(ws.drawn_tab_neighbour(0, 0, -1, cx), Some(1));
+        });
+        // Tab 11 dropped on tab 12, drawn first.
+        ws.update(cx, |ws, cx| ws.move_tab(11, 1, cx));
+        draw(cx);
+        assert_eq!(order(&ws, 0, cx), vec![11, 12]);
+        assert_eq!(order(&ws, 1, cx), vec![22, 21], "others stay as drawn");
+        assert_eq!(shown(&ws, cx), 11);
+        cx.update(|_, cx| assert_eq!(tab_order::choice(cx), TabOrder::Manual));
+        ws.update(cx, |ws, cx| ws.touch_tab(12, cx));
+        draw(cx);
+        assert_eq!(
+            order(&ws, 0, cx),
+            vec![11, 12],
+            "activity no longer moves it"
+        );
+    }
+
+    /// While a search hides a tab, Move up / Move down step over it: Move
+    /// down on the first of the rows left swaps it with the next one shown.
+    #[::gpui::test]
+    fn moving_a_tab_skips_the_tabs_a_search_hides(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::TabOrder;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        let titled = |id: usize, title: &str| {
+            let mut tab = saved(id);
+            if let TabState::Unbuilt(saved) = &mut tab.state
+                && let crate::shared::pane::PaneTree::Leaf(pane) = &mut saved.layout
+            {
+                pane.title = Some(title.into());
+            }
+            tab
+        };
+        ws.update(cx, |ws, _| {
+            ws.spaces[0].tabs = vec![
+                titled(11, "zebra one"),
+                titled(12, "hidden"),
+                titled(13, "zebra two"),
+            ];
+        });
+        cx.update(|window, cx| {
+            cx.set_global(super::super::super::tab_order::Choice(TabOrder::Manual));
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("zebra", window, cx))
+            })
+        });
+        draw(cx);
+        let rows = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            ws.read_with(cx, |ws, cx| {
+                ws.accordion_tabs(0, cx)
+                    .iter()
+                    .map(|t| t.id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(rows(&ws, cx), vec![11, 13]);
+        ws.read_with(cx, |ws, cx| {
+            assert_eq!(ws.drawn_tab_neighbour(0, 0, 1, cx), Some(2));
+            assert_eq!(ws.drawn_tab_neighbour(0, 2, -1, cx), Some(0));
+            assert_eq!(ws.drawn_tab_neighbour(0, 2, 1, cx), None, "no Move down");
+            // What the tab menu offers when it opens on each row left.
+            assert_eq!(ws.drawn_tab_moves(0, 11, cx), (false, true));
+            assert_eq!(ws.drawn_tab_moves(0, 13, cx), (true, false));
+            assert_eq!(ws.drawn_tab_moves(0, 99, cx), (false, false), "no such tab");
+        });
+        ws.update(cx, |ws, cx| ws.move_tab_by(0, 11, 1, cx));
+        draw(cx);
+        assert_eq!(rows(&ws, cx), vec![13, 11]);
     }
 
     /// Activity in a tab of another workspace moves only that tab to the
@@ -710,7 +813,7 @@ mod tests {
             }
         });
         draw(cx);
-        let list = ws.read_with(cx, |ws, _| ws.tab_list.group_scroll(1));
+        let list = ws.read_with(cx, |ws, _| ws.tab_list.group_scroll(ws.spaces[1].id));
         list.set_offset(point(px(0.), px(-200.)));
         draw(cx);
         let (id, before) = first_in_view(&ws, 1, &list, cx);
@@ -788,7 +891,7 @@ mod tests {
             ws.spaces[1].tabs.extend((30..80).map(saved));
         });
         draw(cx);
-        let list = ws.read_with(cx, |ws, _| ws.tab_list.group_scroll(1));
+        let list = ws.read_with(cx, |ws, _| ws.tab_list.group_scroll(ws.spaces[1].id));
         list.set_offset(point(px(0.), px(-200.)));
         draw(cx);
         ws.update(cx, |ws, cx| ws.toggle_sidebar_space(1, cx));
@@ -908,7 +1011,9 @@ mod tests {
             ws.spaces[1].tabs.extend((30..80).map(saved));
         });
         draw(cx);
-        let lists = ws.read_with(cx, |ws, _| [0, 1].map(|s| ws.tab_list.group_scroll(s)));
+        let lists = ws.read_with(cx, |ws, _| {
+            [0, 1].map(|s| ws.tab_list.group_scroll(ws.spaces[s].id))
+        });
         lists
             .iter()
             .for_each(|l| l.set_offset(point(px(0.), px(-200.))));
@@ -928,6 +1033,56 @@ mod tests {
                 "{before:?} -> {after:?}"
             );
         }
+    }
+
+    /// Issue #1235: moving a workspace, or removing the one before it, keeps
+    /// each workspace's own list where it was scrolled.
+    #[::gpui::test]
+    fn a_moved_workspace_keeps_its_own_scroll(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            ws.spaces[0].tabs.extend((130..180).map(saved));
+            ws.spaces[1].tabs.extend((30..80).map(saved));
+            let mut third = Space::new("C".into(), std::env::temp_dir());
+            third.sidebar_expanded = true;
+            third.tabs = (230..280).map(saved).collect();
+            ws.spaces.push(third);
+        });
+        draw(cx);
+        let scroll = |ws: &Workspace, space: usize| ws.tab_list.group_scroll(ws.spaces[space].id);
+        // How far down each workspace's list is drawn, by name.
+        let scrolled = |cx: &mut VisualTestContext| {
+            draw(cx);
+            ws.read_with(cx, |ws, _| {
+                let rows = ws.tab_list.rows.borrow();
+                let mut drawn: Vec<_> = (0..ws.spaces.len())
+                    .map(|space| {
+                        let top = ws.spaces[space].tabs.iter().filter_map(|t| rows.get(&t.id));
+                        let top = top
+                            .map(|row| row.top())
+                            .min_by(|a, b| a.partial_cmp(b).unwrap());
+                        let list = scroll(ws, space).bounds().top();
+                        (ws.spaces[space].name.clone(), (list - top.unwrap()).round())
+                    })
+                    .collect();
+                drawn.sort_by(|a, b| a.0.cmp(&b.0));
+                drawn
+            })
+        };
+        ws.read_with(cx, |ws, _| {
+            scroll(ws, 1).set_offset(point(px(0.), px(-200.)));
+            scroll(ws, 2).set_offset(point(px(0.), px(-90.)));
+        });
+        let before = scrolled(cx);
+        assert!(
+            before[1].1 > before[2].1 && before[2].1 > before[0].1,
+            "B and C are scrolled apart: {before:?}"
+        );
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.drop_workspace_on_row(1, 0, window, cx)));
+        assert_eq!(scrolled(cx), before, "B dragged above A");
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.delete_workspace(1, window, cx)));
+        assert_eq!(scrolled(cx), before[1..], "A removed");
     }
 
     /// While a search lists every match, the whole list scrolls, and that
@@ -1108,7 +1263,7 @@ mod tests {
             ws.spaces[2].project_group = Some("G".into());
         });
         ws.read_with(cx, |ws, cx| {
-            let names: Vec<_> = ws.workspace_rows().into_iter().map(|r| r.name).collect();
+            let names: Vec<_> = ws.workspace_rows(cx).into_iter().map(|r| r.name).collect();
             assert_eq!(names, ["A", "C", "B"]);
             let tabs: Vec<_> = ws.palette_tabs(cx).into_iter().map(|t| t.id).collect();
             assert_eq!(tabs, [11, 12, 31, 21, 22]);
@@ -1142,6 +1297,26 @@ mod tests {
         draw(cx);
         picker(&ws, cx);
         ws.read_with(cx, |ws, _| assert!(ws.tab_layout == TabLayout::Horizontal));
+    }
+
+    /// Hidden, the sidebar comes back to be browsed; with no room for the
+    /// list, the palette lists the tabs and it stays hidden.
+    #[::gpui::test]
+    fn browsing_brings_a_hidden_sidebar_back(cx: &mut TestAppContext) {
+        for (width, listed) in [(1600., true), (480., false)] {
+            let (ws, mut cx) = fixture(cx);
+            let cx = &mut cx;
+            cx.simulate_resize(size(px(width), px(800.)));
+            cx.update(|window, cx| ws.update(cx, |ws, cx| ws.toggle_tabs_sidebar(window, cx)));
+            draw(cx);
+            assert!(cx.debug_bounds("tabs-slide-row").is_none());
+            press(cx, "ctrl-alt-w");
+            assert_eq!(cx.debug_bounds("tabs-slide-row").is_some(), listed);
+            ws.read_with(cx, |ws, _| {
+                assert_eq!(ws.tab_list.browsing(), listed);
+                assert_eq!(ws.overlay.is_some(), !listed);
+            });
+        }
     }
 
     /// Over a screen the list cannot take the keyboard (the next render

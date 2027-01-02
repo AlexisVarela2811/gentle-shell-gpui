@@ -160,7 +160,7 @@ impl ProfilesView {
         };
         let icon = match confirm {
             Confirm::MakeDefault(_) | Confirm::ApplyProfile { .. } => {
-                Icon::new(IconName::Star).text_color(ui::accent())
+                Icon::new(IconName::Star).text_color(ui::accent_icon())
             }
             Confirm::Unsaved(_) => Icon::new(IconName::TriangleAlert).text_color(ui::warning()),
             Confirm::Delete(_) => Icon::new(IconName::Trash).text_color(ui::danger()),

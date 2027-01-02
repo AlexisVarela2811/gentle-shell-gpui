@@ -8,8 +8,17 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use pi_rpc::remote::relay::Launch;
+use pi_rpc::remote::relay::{self, Agent, Launch};
 use serde_json::{Value, json};
+
+/// What the user allows in a session, whatever runs it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Permissions {
+    /// The permission mode, in Gentle Shell's names, once it is known.
+    pub mode: Option<String>,
+    /// What was allowed for the session ([`pi_rpc::agents::grants`]).
+    pub allowed: Vec<Value>,
+}
 
 /// One session to bring back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,12 +31,24 @@ pub struct Saved {
     pub session_file: Option<String>,
     /// How its agent was started, when a client on this machine chose.
     pub launch: Option<Launch>,
+    /// The agent it runs; `None` is Gentle Shell.
+    pub agent: Option<Agent>,
     /// A bot session resumes only its own conversation, including after a restart.
     pub bot_id: Option<String>,
     /// It was asleep when the server stopped, so it comes back listed and
     /// with no agent of its own, until a client attaches to it or writes to
     /// it. A server from before this field loads it as one that was awake.
     pub hibernated: bool,
+    /// When it went to sleep (Unix ms), while it sleeps. A list from before
+    /// this field doesn't say.
+    pub asleep_since: Option<u64>,
+    pub permissions: Permissions,
+    /// The profile the user chose in it. Its conversation says it too, once
+    /// something was said there.
+    pub profile: Option<String>,
+    /// It was at work, or had work a stop cut and no run since: brought back,
+    /// it says so. Nothing runs again by itself.
+    pub interrupted: bool,
 }
 
 impl Saved {
@@ -39,11 +60,29 @@ impl Saved {
             "sessionFile": self.session_file,
             "launch": self.launch.as_ref().map(Launch::to_json),
         });
+        if let Some(agent) = self.agent {
+            value["agent"] = json!(agent.as_str());
+        }
         if let Some(bot_id) = &self.bot_id {
             value["botId"] = json!(bot_id);
         }
         if self.hibernated {
             value["hibernated"] = json!(true);
+        }
+        if let Some(since) = self.asleep_since {
+            value["asleepSince"] = json!(since);
+        }
+        if let Some(mode) = &self.permissions.mode {
+            value["permissionMode"] = json!(mode);
+        }
+        if !self.permissions.allowed.is_empty() {
+            value["allowed"] = json!(self.permissions.allowed);
+        }
+        if let Some(profile) = &self.profile {
+            value["profile"] = json!(profile);
+        }
+        if self.interrupted {
+            value["interrupted"] = json!(true);
         }
         value
     }
@@ -69,8 +108,17 @@ impl Saved {
             cwd: text("cwd")?,
             session_file: text("sessionFile"),
             launch,
+            // One this server doesn't know is never brought back as another.
+            agent: relay::agent(value).ok()?,
             bot_id,
             hibernated: value["hibernated"] == true,
+            asleep_since: value["asleepSince"].as_u64(),
+            permissions: Permissions {
+                mode: text("permissionMode"),
+                allowed: value["allowed"].as_array().cloned().unwrap_or_default(),
+            },
+            profile: text("profile"),
+            interrupted: value["interrupted"] == true,
         })
     }
 }
@@ -183,8 +231,16 @@ mod tests {
                     extensions: vec!["/app/extensions/gentle-ui.ts".into()],
                     path: vec!["/app/toolchain/bin".into()],
                 }),
+                agent: Some(Agent::Claude),
                 bot_id: None,
                 hibernated: true,
+                asleep_since: Some(1_700_000_000_000),
+                permissions: Permissions {
+                    mode: Some("auto".into()),
+                    allowed: vec![json!({"command": "make"})],
+                },
+                profile: Some("work".into()),
+                interrupted: true,
             },
             Saved {
                 id: "b2".into(),
@@ -192,8 +248,13 @@ mod tests {
                 cwd: "/home/me/api".into(),
                 session_file: None,
                 launch: None,
+                agent: None,
                 bot_id: Some("0123456789abcdef".into()),
                 hibernated: false,
+                asleep_since: None,
+                permissions: Permissions::default(),
+                profile: None,
+                interrupted: false,
             },
         ];
         write(&path, &list).unwrap();
@@ -213,7 +274,7 @@ mod tests {
         let path = dir.join("sessions.json");
         std::fs::write(
             &path,
-            r#"[{"id":"a","title":"t","cwd":"/x"},{"id":"","title":"t","cwd":"/x"},{"title":"no id"}]"#,
+            r#"[{"id":"a","title":"t","cwd":"/x"},{"id":"","title":"t","cwd":"/x"},{"title":"no id"},{"id":"n","title":"t","cwd":"/x","agent":"newer"}]"#,
         )
         .unwrap();
         let read_back = read(&path).unwrap();
@@ -236,6 +297,7 @@ mod tests {
         let loaded = read(&path).unwrap();
         assert_eq!(loaded.len(), 1);
         assert!(!loaded[0].hibernated, "an old entry is not asleep");
+        assert_eq!(loaded[0].agent, None);
         assert_eq!(
             loaded[0].session_file.as_deref(),
             Some("/home/me/.pi/s.jsonl")

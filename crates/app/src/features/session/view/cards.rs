@@ -291,7 +291,7 @@ fn custom_look(kind: &str, details: &serde_json::Value, cx: &App) -> CustomLook 
                     .filter(|a| !a.is_empty())
                     .map_or_else(
                         || language::text(cx, "session.cards.agent_answer"),
-                        str::to_string,
+                        gentle_core::command_center::shown_agent,
                     ),
                 tone,
                 badge: status.map(|s| (s.replace('_', " "), tone)),
@@ -304,7 +304,10 @@ fn custom_look(kind: &str, details: &serde_json::Value, cx: &App) -> CustomLook 
                 .filter(|a| !a.is_empty());
             let title = agent.map_or_else(
                 || language::text(cx, "session.cards.message"),
-                |a| format!("{} {a}", language::text(cx, "session.cards.message_from")),
+                |a| {
+                    let from = language::text(cx, "session.cards.message_from");
+                    format!("{from} {}", gentle_core::command_center::shown_agent(a))
+                },
             );
             look(IconName::MessageSquare, title, Tone::Info)
         }
@@ -376,9 +379,9 @@ mod tests {
         let answer = look(
             cx,
             "gentle-agents.result",
-            &json!({"gentleAgents": {"agent": "explorer", "status": "completed"}}),
+            &json!({"gentleAgents": {"agent": "gentle-ai-explore", "status": "completed"}}),
         );
-        assert_eq!(answer.title, "explorer");
+        assert_eq!(answer.title, "Explore");
         assert_eq!(answer.tone, Tone::Success);
         assert_eq!(answer.badge, Some(("completed".into(), Tone::Success)));
         assert_eq!(answer.body, CustomBody::Markdown);

@@ -475,14 +475,7 @@ impl SessionView {
 
     /// Whether the helpers chip has anything to show (structured or legacy).
     pub(super) fn helpers_visible(&self) -> bool {
-        if self.desktop.subagents_ready() {
-            !self.desktop.subagents().is_empty()
-        } else {
-            self.activity
-                .agents
-                .as_ref()
-                .is_some_and(|a| !a.tasks.is_empty())
-        }
+        !self.helpers().is_empty()
     }
 
     /// Background jobs, while the session has any: the running count, in
@@ -689,73 +682,37 @@ impl SessionView {
     /// The helpers (subagents) to list, and how many are active: the
     /// structured list once the channel seeded it, the widget otherwise.
     pub(super) fn helper_rows(&self) -> (usize, Vec<HelperRow>) {
-        if self.desktop.subagents_ready() {
-            let agents = self.desktop.subagents();
-            (
-                agents
-                    .iter()
-                    .filter(|agent| gentle_core::activity::is_active_status(&agent.status))
-                    .count(),
-                agents
-                    .iter()
-                    .take(20)
-                    .map(|agent| {
-                        (
-                            agent.id.clone(),
-                            agent.agent.clone(),
-                            agent.status.clone(),
-                            crate::features::session::agents::status_color(&agent.status),
-                            gentle_core::activity::model_effort(
-                                agent.model.as_deref(),
-                                agent.thinking.as_deref(),
-                            ),
-                            Some(agent.last_step.to_string()),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        } else {
-            match &self.activity.agents {
-                Some(activity) => (
-                    activity
-                        .tasks
-                        .iter()
-                        .filter(|task| task.summary.is_active())
-                        .count(),
-                    activity
-                        .tasks
-                        .iter()
-                        .take(20)
-                        .map(|task| {
-                            let s = &task.summary;
-                            (
-                                s.id.clone(),
-                                s.agent.clone(),
-                                s.status.clone(),
-                                crate::features::session::agents::status_color(&s.status),
-                                s.label.clone(),
-                                s.last_step
-                                    .as_deref()
-                                    .map(|step| gentle_core::text::first_line(step, 60)),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
+        let helpers = self.newest_helpers();
+        let active = helpers.iter().filter(|helper| helper.is_active()).count();
+        let rows = helpers.iter().take(20).map(|helper| {
+            // The widget's says its task, the structured one its model.
+            let (about, step) = match helper {
+                super::super::agents::Helper::Structured(agent, _) => {
+                    (helper.model_effort(), Some(agent.last_step.to_string()))
+                }
+                super::super::agents::Helper::Legacy(task) => (
+                    task.summary.label.clone(),
+                    task.summary
+                        .last_step
+                        .as_deref()
+                        .map(|step| gentle_core::text::first_line(step, 60)),
                 ),
-                None => (0, Vec::new()),
-            }
-        }
+            };
+            (
+                helper.id().to_string(),
+                helper.shown_agent(),
+                helper.status().to_string(),
+                crate::features::session::agents::status_color(helper.status()),
+                about,
+                step,
+            )
+        });
+        (active, rows.collect())
     }
 
     /// How many helpers there are, past the rows [`Self::helper_rows`] lists.
     fn helper_total(&self) -> usize {
-        if self.desktop.subagents_ready() {
-            self.desktop.subagents().len()
-        } else {
-            self.activity
-                .agents
-                .as_ref()
-                .map_or(0, |activity| activity.tasks.len())
-        }
+        self.helpers().len()
     }
 
     /// Helpers (subagents): "1/3" active of total; the card lists each with
@@ -1583,6 +1540,41 @@ mod tests {
         assert_eq!(active, 1);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2, "running");
+    }
+
+    /// The last launched come first, and are never the ones left out.
+    #[gpui::test]
+    fn the_helpers_chip_lists_the_last_launched_first(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let cwd = std::env::temp_dir();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| SessionView::new(cwd, None, window, cx, false));
+        view.update(cx, |view, _| {
+            let tasks: Vec<_> = (1..=21)
+                .map(|n| {
+                    let status = if n == 21 { "running" } else { "completed" };
+                    json!({"summary": {"id": format!("t{n}"), "agent": "worker", "status": status}})
+                })
+                .collect();
+            view.activity.agents = gentle_core::activity::parse(&[json!({
+                "schema": gentle_core::activity::SCHEMA,
+                "summary": {},
+                "tasks": tasks,
+            })
+            .to_string()]);
+        });
+        view.read_with(cx, |view, _| {
+            let (active, rows) = view.helper_rows();
+            assert_eq!(active, 1);
+            let ids: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+            assert_eq!(ids[..2], ["t21", "t20"]);
+            assert_eq!(ids.last(), Some(&"t2"));
+            // The Agents window opens on the first of its list.
+            assert!(
+                view.selected_helper()
+                    .is_some_and(|helper| helper.id() == "t21")
+            );
+        });
     }
 
     /// A helper retained while running stops counting as active once a later

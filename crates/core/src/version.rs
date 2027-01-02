@@ -65,9 +65,46 @@ pub fn current_from_versions(versions: &[String]) -> Option<&str> {
         .map(str::trim)
 }
 
+/// Whether `version` is a build of the main channel (`5.8.0-main.d2c64e0`).
+pub fn is_main_build(version: &str) -> bool {
+    version.contains("-main.")
+}
+
+/// Whether `version` comes before `other`, by their numbers alone: a main
+/// build (`5.8.0-main.d2c64e0`) counts as the release it follows. One that
+/// can't be read is never behind.
+pub fn is_behind(version: &str, other: &str) -> bool {
+    let numbers = |version: &str| {
+        let numbers = version.split(['-', '+']).next().unwrap_or_default();
+        stable_parts(numbers).map(|parts| parts.map(str::to_owned))
+    };
+    match (numbers(version), numbers(other)) {
+        (Some(version), Some(other)) => is_newer(
+            other.each_ref().map(|n| &**n),
+            version.each_ref().map(|n| &**n),
+        ),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_is_behind_by_its_numbers() {
+        assert!(is_behind("5.1.0", "5.8.0-main.d2c64e09ed71"));
+        assert!(is_behind("5.9.0", "5.10.0"));
+        for (version, other) in [
+            ("5.8.0", "5.8.0-main.d2c64e09ed71"),
+            ("5.8.0-main.d2c64e09ed71", "5.8.0"),
+            ("5.9.0", "5.8.0"),
+            ("", "5.8.0"),
+            ("5.8.0", "next"),
+        ] {
+            assert!(!is_behind(version, other), "{version} {other}");
+        }
+    }
 
     #[test]
     fn offers_only_newer_stable_unskipped_releases() {

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
+use pi_rpc::remote::relay::Agent;
 use serde::{Deserialize, Serialize};
 
 use crate::shared::language;
@@ -16,12 +17,14 @@ use crate::shared::pane::{PaneKind, PaneTree};
 mod presentation;
 mod store;
 
-pub use presentation::{LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, ToolPlacement};
+pub use presentation::{
+    LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, TabsSidebar, ToolPlacement,
+};
 #[cfg(test)]
 mod tests;
 
 pub use gentle_core::workspaces::{TabStamps, unique_name};
-pub use store::{load, save};
+pub use store::{load, load_image, remove_image, save, save_image};
 
 /// One pane as saved: enough to build it again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -42,6 +45,30 @@ pub struct SavedPane {
     /// pane follows it again when it still runs there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served: Option<String>,
+    /// The agent the pane ran, by its name on the wire; absent is Gentle
+    /// Shell. A pane with one this app doesn't know doesn't read, rather than
+    /// come back as Gentle Shell on another agent's conversation.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "write_agent",
+        deserialize_with = "read_agent"
+    )]
+    pub agent: Option<Agent>,
+}
+
+fn write_agent<S: serde::Serializer>(agent: &Option<Agent>, to: S) -> Result<S::Ok, S::Error> {
+    agent.map(Agent::as_str).serialize(to)
+}
+
+fn read_agent<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Agent>, D::Error> {
+    let Some(name) = Option::<String>::deserialize(from)? else {
+        return Ok(None);
+    };
+    let agent = Agent::parse(&name);
+    agent
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom(format!("unknown agent {name}")))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -119,6 +146,71 @@ pub enum MachineItem {
     Session(String),
     /// A relay shell, by its terminal id.
     Terminal(String),
+}
+
+/// A message written in the Command center and not sent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedMessage {
+    pub text: String,
+    pub to: SavedRecipient,
+    /// What its session was called, to say it while it can't be read.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The subagent of that session it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<SavedSubagent>,
+    /// Why it came back; none for the one in the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Its images, by the name each is kept under ([`save_image`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SavedFile>,
+    /// Its long pastes, whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<String>,
+}
+
+/// A file that goes with a [`SavedMessage`], which stays where it is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedFile {
+    pub path: PathBuf,
+    pub canonical: PathBuf,
+    pub bytes: u64,
+}
+
+/// Who a [`SavedMessage`] is for, told by what it is and never by its name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedRecipient {
+    /// A new session, in the shown workspace.
+    New,
+    /// The same in another one, by its index in `workspaces`.
+    NewIn { workspace: usize },
+    /// The same on the machine with that key.
+    NewOn { machine: String },
+    /// The session of a pane, by where it is in `workspaces`. When what is
+    /// there isn't `pane`, it is gone.
+    Tab {
+        workspace: usize,
+        tab: usize,
+        leaf: usize,
+        pane: SavedPane,
+    },
+    /// A session its machine keeps.
+    Session { machine: String, session: String },
+    /// It closed, or its tab went on to another conversation.
+    Gone,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedSubagent {
+    pub id: String,
+    pub name: String,
+    pub real_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// How a workspace's badge looks: an icon in place of its initials, and a
@@ -425,6 +517,9 @@ pub struct SavedState {
     /// The other machines folded in the sidebar, by fingerprint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folded_machines: Vec<String>,
+    /// What is written in the Command center and wasn't sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_center: Vec<SavedMessage>,
 }
 
 // Read both spellings independently so a mixed-version file is not rejected
@@ -463,6 +558,8 @@ struct SavedStateOnDisk {
     machine_pins: Vec<SavedMachinePin>,
     #[serde(default)]
     folded_machines: Vec<String>,
+    #[serde(default, deserialize_with = "known_or_none")]
+    command_center: Option<Vec<serde_json::Value>>,
 }
 
 impl From<SavedStateOnDisk> for SavedState {
@@ -487,6 +584,12 @@ impl From<SavedStateOnDisk> for SavedState {
             machine_workspaces: state.machine_workspaces,
             machine_pins: state.machine_pins,
             folded_machines: state.folded_machines,
+            command_center: state
+                .command_center
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|message| serde_json::from_value(message).ok())
+                .collect(),
         }
     }
 }
@@ -519,6 +622,7 @@ impl Default for SavedState {
             machine_workspaces: Vec::new(),
             machine_pins: Vec::new(),
             folded_machines: Vec::new(),
+            command_center: Vec::new(),
         }
     }
 }
@@ -542,6 +646,24 @@ pub fn find_root<'a>(
     roots
         .map(|root| root_key(root.clone()))
         .position(|root| root == folder)
+}
+
+/// The `remembered` folders that still exist, in order. Blocking: a sleeping
+/// disk, a stopped WSL distro or a network share takes seconds to answer.
+pub fn existing_folders(mut remembered: Vec<PathBuf>) -> Vec<PathBuf> {
+    remembered.retain(|folder| folder.is_dir());
+    remembered
+}
+
+/// `folders` (each a [`root_key`]) without those a workspace is open at,
+/// `roots` compared as [`find_root`] does. Blocking, like
+/// [`existing_folders`].
+pub fn without_workspace(mut folders: Vec<PathBuf>, roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    if !folders.is_empty() {
+        let open: Vec<PathBuf> = roots.into_iter().map(root_key).collect();
+        folders.retain(|folder| !open.contains(folder));
+    }
+    folders
 }
 
 /// `state` without the folders older builds saved inside gentle-ai's managed

@@ -1,6 +1,6 @@
 # Documentation
 
-Gentle Shell GPUI is a desktop app in Rust ([GPUI](https://www.gpui.rs) + gpui-kit) that gives [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell)'s agents a native interface: each agent tab launches `gentle-shell --mode rpc` and talks to it over JSONL. This folder explains how it is built, how it integrates and how to work on it.
+Gentle Shell GPUI is a desktop app in Rust ([GPUI](https://www.gpui.rs) + gpui-kit) that gives [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell)'s agents a native interface: each agent tab launches `gentle-shell --mode rpc`, or [your own Claude Code or Antigravity](features.md#claude-and-gemini-by-subscription--two-providers-more), and talks to it over JSONL. This folder explains how it is built, how it integrates and how to work on it.
 
 ## What to read for what you're doing
 
@@ -16,6 +16,7 @@ Gentle Shell GPUI is a desktop app in Rust ([GPUI](https://www.gpui.rs) + gpui-k
 | Know why something was decided | [`adr/`](adr/) |
 | Install the app | [`install.md`](install.md) |
 | See what the app sends over the network, or how releases get signed | [`privacy.md`](privacy.md), [`code-signing-policy.md`](code-signing-policy.md) |
+| Lead every agent from one screen, on this computer, your other machines and the phone | [`features.md#command-center`](features.md#command-center) |
 | Know everything the app does, screen by screen | [`features.md`](features.md) |
 
 ## Quick map

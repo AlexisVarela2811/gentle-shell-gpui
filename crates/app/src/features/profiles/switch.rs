@@ -1,8 +1,11 @@
-//! The composer's quick switch: find a profile and use it in the session.
+//! The quick switch of the composer and of the Command center: find a profile
+//! and use it in the session.
 //! It is a [`ProfilesView`] that isn't drawn: the list it read, and its own
 //! Use in this session. When that needs more than a list can ask (Gentle
 //! Shell's confirmation, a sign-in, unsaved edits), that same screen opens
 //! where it stopped.
+
+use std::rc::Rc;
 
 use gentle_core::list_nav;
 use gentle_core::profiles::{LibraryRow, in_use, switch_rows};
@@ -22,7 +25,7 @@ use crate::shared::{language, ui};
 impl ProfilesView {
     /// An `apply_profile` hasn't been answered yet.
     fn applying(&self) -> bool {
-        self.remote().is_some_and(|remote| remote.applying())
+        self.asked.is_some() || self.remote().is_some_and(|remote| remote.applying())
     }
 
     /// Select `name` to apply it. Whether it can go as saved: with unsaved
@@ -35,8 +38,13 @@ impl ProfilesView {
     }
 }
 
+/// Tells the screen that shows the switch to close it; whether the keyboard
+/// goes back to where it was (not when something else already took it).
+pub(crate) type CloseSwitch = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
 pub(crate) struct ProfileSwitch {
     session: WeakEntity<SessionView>,
+    close: CloseSwitch,
     /// The tab's own search field, as its other pickers'.
     search: Entity<InputState>,
     /// The screen it works through, from the moment it opened: the profiles
@@ -55,6 +63,7 @@ impl ProfileSwitch {
     pub(crate) fn new(
         session: WeakEntity<SessionView>,
         search: Entity<InputState>,
+        close: CloseSwitch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -84,10 +93,11 @@ impl ProfileSwitch {
                 }
             }),
         ];
-        // It is made while the composer draws; reading waits for that.
+        // It is made while its screen draws; reading waits for that.
         cx.defer_in(window, Self::load);
         Self {
             session,
+            close,
             search,
             profiles: None,
             cursor: 0,
@@ -280,9 +290,7 @@ impl ProfileSwitch {
     }
 
     fn close(&self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = self.session.update(cx, |session, cx| {
-            session.close_profile_picker(refocus, window, cx)
-        });
+        (self.close)(refocus, window, cx);
     }
 
     fn render_list(&self, profiles: &ProfilesView, cx: &Context<Self>) -> AnyElement {

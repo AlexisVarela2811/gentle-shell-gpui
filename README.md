@@ -23,6 +23,8 @@
     &nbsp;·&nbsp;
     <a href="#get-started">Quickstart</a>
     &nbsp;·&nbsp;
+    <a href="#command-center">Command center</a>
+    &nbsp;·&nbsp;
     <a href="docs/features.md">Features</a>
     &nbsp;·&nbsp;
     <a href="#remote-and-phone">Phone</a>
@@ -54,11 +56,39 @@ https://github.com/user-attachments/assets/d13d60f2-48e3-414a-8bb4-4af1ef76e45e
 
 <p align="center"><sub>A new agent tab, ready for your first message.</sub></p>
 
-<p align="center"><sub>A new agent tab, ready for your first message.</sub></p>
-
 <p align="center"><sub><strong>If the app made your agents easier to lead, a star helps other people find it.</strong></sub></p>
 
 <p align="center"><strong>BUILT ON GENTLE SHELL</strong> &nbsp;·&nbsp; Native Rust + GPUI &nbsp;·&nbsp; AI coding agents &nbsp;·&nbsp; Workspaces and panes &nbsp;·&nbsp; Generative UI &nbsp;·&nbsp; macOS, Windows, Linux</p>
+
+<p align="center">
+  <img src="docs/assets/brand/terminal-divider.svg" width="480" alt="">
+</p>
+
+<a id="command-center"></a>
+
+## Command center
+
+### One place for every agent — See who needs you, and answer there
+
+The Command center is the first screen of the app: every agent you have running, on this computer and on the machines you connected, with one box to write to any of them.
+
+https://github.com/user-attachments/assets/08162e48-af73-4b52-9d7e-c6b84f9ced06
+
+<p align="center"><sub>The Command center in motion, 1:13 with sound. The app is redrawn from code, with invented sessions.</sub></p>
+
+<img width="100%" src="docs/images/command-center.jpg" alt="The Command center: the message box on top, the sessions of two machines as cards with their state, to-do and subagents, and at the side the two sessions that need you and the one that failed">
+
+<p align="center"><sub>Nine sessions on two machines. Two need you, and they come first.</sub></p>
+
+- **Write to any session from one box**: start a new one, message one that is running, or say something about one of its subagents. What you didn't send stays there, also after closing the app.
+- **See who needs you, and why**: each question comes with what is happening, what was done and what can go wrong, when the agent says it. Answer it there; the few that need their own tab say so, and **Open session** takes you.
+- **Follow the work on a map**: each session with its project, its to-do and its subagents. When one agent writes to another, a light goes between them.
+- **Reach your other machines**: their sessions are on the same map, and you can start new ones there. A switch for each machine, off at first, lets its agents and the ones here write to each other. Agents on Windows can write to another machine, but can't be written to yet.
+- **Take it with you**: the phone opens on the same Command center, and you answer from there.
+
+**[The full guide →](docs/features.md#command-center)**
+
+<p align="right"><a href="#top">Back to top ↑</a></p>
 
 <p align="center">
   <img src="docs/assets/brand/terminal-divider.svg" width="480" alt="">
@@ -85,7 +115,7 @@ Donations through <a href="https://github.com/sponsors/Gentleman-Programming"><s
 
 ### One Gentle Shell per tab — The app hosts, Shell does the work
 
-The app does not reimplement [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell). Each agent tab starts `gentle-shell --mode rpc` and talks to it over Pi's [RPC protocol](https://pi.dev/docs/latest/rpc), so el Gentleman, ODD, Gentle Agents, permissions, Engram memory, review, skills and every extension run unchanged. The screens Gentle Shell draws in the terminal are rebuilt natively from the same files and events.
+The app does not reimplement [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell). Each agent tab runs Gentle Shell (`gentle-shell --mode rpc`), or [your own Claude Code or Antigravity](docs/features.md#claude-and-gemini-by-subscription--two-providers-more) with your own sign-in. The app talks to Gentle Shell over Pi's [RPC protocol](https://pi.dev/docs/latest/rpc), so el Gentleman, ODD, Gentle Agents, permissions, Engram memory, review, skills and every extension run unchanged. The screens Gentle Shell draws in the terminal are rebuilt natively from the same files and events.
 
 - **Native, not a webview**: built in Rust with [GPUI](https://gpui.rs) and [GPUI Kit](https://github.com/longbridge/gpui-kit), for macOS, Windows and Linux.
 - **Tern's layout**: translucent glass chrome, tabs in the title bar, a centered composer and tool calls as cards.
@@ -169,7 +199,7 @@ Streaming Markdown, collapsible thinking, and tool cards (`Edit path +12 −3`, 
 
 - **A composer that steers**: Enter sends, or steers the agent while it runs; Esc twice or `⌘.` stops it; `!cmd` runs a shell command; `@` finds files; `/` lists commands and skills.
 - **Attachments**: files and images by 📎, paste or drag and drop; long pastes fold into a chip.
-- **What the session tracks**: helpers, jobs, the context ring, cost and the files this session changed sit in chips above the composer; the task list floats as a Dynamic-Island-style pill (or six other looks). Turn on **Task notices** to get a notification when a task finishes. Blocked tasks stay on the list without a notification.
+- **What the session tracks**: helpers, jobs, the context ring, cost and the files this session changed sit in chips above the composer; the task list floats as a Dynamic-Island-style pill (or seven other looks). Turn on **Task notices** to get a notification when a task finishes. Blocked tasks stay on the list without a notification.
 - **Effort with a show**: each thinking level plays its own surge over the window, up to Gentle Shell's rose bursting out at max.
 
 **[Docs →](docs/features.md#the-conversation)**
@@ -213,7 +243,7 @@ Everything Gentle Shell lets you decide in the terminal, on native screens.
 - **Agents (`⌘⇧A`)**: every helper live, with its model, tokens, cost and thread, and a Stop button; background jobs in their own tab.
 - **Profiles**: a searchable library; model, effort and Fast per job, per agent or for all of them at once, saved through Gentle Shell itself.
 - **Permissions**: Normal, Auto, YOLO or Super YOLO, applied to the live session; review mode (receipt-driven development) one click away.
-- **Providers (🔑)**: sign in with a subscription or an API key from the app, as `/login` does.
+- **Providers (🔑)**: sign in with a subscription or an API key from the app, as `/login` does; your own Claude Code and Antigravity sign-ins [work too](docs/features.md#claude-and-gemini-by-subscription--two-providers-more).
 - **Usage & stats**: subscription windows and local token and cost stats.
 - **Where agents run**: keep the app native and run agents, terminals and git on WSL2, a Linux VM or a container.
 
@@ -276,7 +306,7 @@ flowchart LR
 
 <table>
   <tr>
-    <td align="center"><img src="docs/images/phone-inbox.jpg" width="200" alt="Phone inbox: sessions by state across machines"><br><sub>Inbox by state</sub></td>
+    <td align="center"><img src="docs/images/phone-command-center.jpg" width="200" alt="The Command center on the phone: a question that waits for you, and the sessions of two machines, with their to-do and their subagents"><br><sub>Command center</sub></td>
     <td align="center"><img src="docs/images/phone-conversation.jpg" width="200" alt="A conversation on the phone with a diagram, the plan and the composer bar"><br><sub>Conversation</sub></td>
     <td align="center"><img src="docs/images/phone-stats.jpg" width="200" alt="Stats: subscription usage per machine and the week's tokens"><br><sub>Stats</sub></td>
     <td align="center"><img src="docs/images/phone-settings.jpg" width="200" alt="Settings: machines and notifications"><br><sub>Notifications</sub></td>
@@ -303,6 +333,7 @@ Your existing Gentle Shell setup (home, models, profiles, sign-ins, permission m
 
 - **Themes and glass**: Gentle Shell's themes, your Pi themes and popular terminal schemes, with transparency, opacity and interface size.
 - **Animated backgrounds**: live scenes and GPU-drawn landscapes behind the glass, from koi ponds to northern lights, or ask an agent to write one.
+- **Agent cursors**: a rose petal marks where an agent clicks, types or scrolls. In **Configuration → Appearance → Themes → Agent cursors**, choose another pointer for everyone or for one session, adjust the animation, import artwork, or ask an agent to [make a cursor](crates/app/src/features/cursors/art/GUIDE.md).
 - **Music (♪)**: endless music composed live by gentle-stream, from lo-fi to chiptune.
 - **Water reminder**: every so often, pixel drops fill a glass to remind you to drink some water.
 
@@ -324,7 +355,7 @@ Your existing Gentle Shell setup (home, models, profiles, sign-ins, permission m
 
 | Your computer | Download | Then |
 | --- | --- | --- |
-| **macOS** | `gentle-shell-gpui-<version>-macos-aarch64.dmg` (Apple silicon) or `…-macos-x86_64.dmg` (Intel) | Open it and drag **Gentle Shell** onto **Applications**. The app is not notarized, so the first launch is blocked: right-click the app → **Open** → **Open**. |
+| **macOS** | `gentle-shell-gpui-<version>-macos-aarch64.dmg` (Apple silicon) or `…-macos-x86_64.dmg` (Intel) | Open it and drag **Gentle Shell** onto **Applications**. The app is not notarized, so the first launch is blocked: right-click the app → **Open** → **Open**, or on newer macOS System Settings → Privacy & Security → **Open Anyway**. |
 | **Windows** | `gentle-shell-gpui-<version>-windows-x86_64-setup.exe` | Run it; it installs for your user only, without admin rights. If SmartScreen warns: **More info** → **Run anyway**. |
 | **Linux** | `gentle-shell-gpui-<version>-linux-x86_64.tar.gz` | Extract it and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. It needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian or Ubuntu). |
 
@@ -334,7 +365,7 @@ To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. 
 
 ### First run — Setup checks what's missing
 
-On first launch a setup screen checks what the app needs: Node.js, Gentle Shell (`gentle-pi`) and its one-time setup, a signed-in provider, Git, and optionally Engram. What can be installed without your password is installed in place with a live log; what needs `sudo` opens in a terminal tab with the command typed. Nothing touches your system Node or shell profile.
+On first launch a setup screen checks what the app needs: Node.js, Go (Windows only), Gentle Shell (`gentle-pi`) and its one-time setup, a signed-in provider, Git, and optionally Engram. What can be installed without your password is installed in place with a live log; what needs `sudo` opens in a terminal tab with the command typed. Nothing touches your system Node or shell profile.
 
 ---
 

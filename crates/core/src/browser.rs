@@ -7,6 +7,48 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// Convert page CSS pixels to the native view's screen units, including zoom.
+pub fn cursor_point(
+    captured: [f64; 4],
+    current: [f64; 4],
+    [x, y, width, height]: [f64; 4],
+) -> Option<(f64, f64)> {
+    if captured != current {
+        return None;
+    }
+    let [left, top, w, h] = captured;
+    if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) || w <= 0. || h <= 0. {
+        return None;
+    }
+    Some((left + (x / width) * w, top + (y / height) * h))
+}
+
+#[test]
+fn browser_cursor_skips_a_view_resized_while_waiting_for_the_action() {
+    let captured = [0., 0., 800., 600.];
+    let resized = [0., 0., 1200., 600.];
+    let point = [100., 100., 800., 600.];
+    assert_eq!(cursor_point(captured, captured, point), Some((100., 100.)));
+    assert_eq!(cursor_point(captured, resized, point), None);
+}
+
+#[test]
+fn cursor_maps_zoomed_viewports_but_never_points_outside_the_page() {
+    let screen = [-820., 120., 800., 600.];
+    assert_eq!(
+        cursor_point(screen, screen, [100., 150., 400., 300.]),
+        Some((-620., 420.))
+    );
+    for input in [
+        [400., 0., 400., 300.],
+        [-1., 2., 400., 300.],
+        [0., 0., 0., 1.],
+        [f64::NAN, 1., 400., 300.],
+    ] {
+        assert_eq!(cursor_point(screen, screen, input), None);
+    }
+}
+
 /// What one `gentle-browser` call asks the app's browser to do. `tab` names
 /// a page by the name it was opened with (or its number).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -422,6 +464,24 @@ impl Profile {
         id[8..].copy_from_slice(&fnv(key.as_bytes(), 0x9e37_79b9_7f4a_7c15).to_le_bytes());
         id
     }
+}
+
+/// What the toasts take from a native page's window, as `[x, y, width,
+/// height]` in the window's own physical pixels. `view` is that window in the
+/// app window's physical pixels; each toast is `[left, top, right, bottom]`
+/// in logical pixels, rounded outwards at `scale` and clamped to the view.
+pub fn toast_holes(view: [i32; 4], toasts: &[[f32; 4]], scale: f32) -> Vec<[i32; 4]> {
+    let [x, y, width, height] = view;
+    toasts
+        .iter()
+        .filter_map(|[left, top, right, bottom]| {
+            let left = (((left * scale).floor() as i32) - x).clamp(0, width);
+            let top = (((top * scale).floor() as i32) - y).clamp(0, height);
+            let right = (((right * scale).ceil() as i32) - x).clamp(0, width);
+            let bottom = (((bottom * scale).ceil() as i32) - y).clamp(0, height);
+            (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
+        })
+        .collect()
 }
 
 /// FNV-1a, 64 bits, with `seed` mixed into the offset basis.
@@ -863,5 +923,22 @@ mod tests {
         // `returnValue` is not `return`.
         let property = eval_script("g1", "event.returnValue");
         assert!(property.contains("return (event.returnValue\n);"));
+    }
+
+    #[test]
+    fn toast_holes_scale_outwards_and_clamp_to_the_view() {
+        let view = [700, 100, 300, 200];
+        // Logical (590.4, 40, 900, 100) at 7/6: x 688.8..1050, y 46.6..116.6.
+        assert_eq!(
+            toast_holes(view, &[[590.4, 40., 900., 100.]], 7. / 6.),
+            vec![[0, 0, 300, 17]]
+        );
+        // Inside the view: left and top round down, right and bottom up.
+        assert_eq!(
+            toast_holes(view, &[[610.5, 100.5, 620.5, 110.5]], 7. / 6.),
+            vec![[12, 17, 12, 12]]
+        );
+        // Beside it, or only sharing an edge: no hole.
+        assert!(toast_holes(view, &[[0., 0., 600., 600.]], 7. / 6.).is_empty());
     }
 }

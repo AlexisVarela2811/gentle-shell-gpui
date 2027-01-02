@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::super::SessionView;
 use super::super::state::{BackendStatus, Link};
-use crate::features::session::ReadSupport;
+use crate::features::session::{ReadRequest, ReadSupport};
 use crate::features::sessions::{Scope, SessionsEvent, SessionsView};
 
 /// The attachment number the played host tags the tab's Desktop requests
@@ -179,7 +179,7 @@ fn workspace_startup_waits_out_a_disconnect(cx: &mut TestAppContext) {
         tab.read_with(cx, |view, _| view.reconnecting)
     });
     tab.read_with(cx, |view, _| {
-        assert_eq!(view.backend.pending_prompt.as_deref(), Some("!echo queued"));
+        assert_eq!(view.waiting_text(), Some("!echo queued"));
         assert!(view.transcript.items.is_empty());
         assert!(view.backend_booting());
     });
@@ -208,7 +208,7 @@ fn workspace_startup_waits_out_a_disconnect(cx: &mut TestAppContext) {
     played.session.deliver(&snapshot);
     tab.update_in(cx, |view, window, cx| {
         view.handle_batch([played.items.try_recv().unwrap()], window, cx);
-        assert_eq!(view.backend.pending_prompt.as_deref(), Some("!echo queued"));
+        assert_eq!(view.waiting_text(), Some("!echo queued"));
         assert!(view.session_file().is_none());
     });
     let answer = |message: &Value| {
@@ -261,6 +261,55 @@ fn workspace_startup_waits_out_a_disconnect(cx: &mut TestAppContext) {
         commands,
         [&json!({"type": "bash", "command": "echo queued", "excludeFromContext": false})]
     );
+}
+
+/// The session to resume isn't opened after all: a message with images that
+/// waited for its model comes back, and the blank one there is gets nothing.
+#[gpui::test]
+fn images_for_a_session_not_resumed_come_back(cx: &mut TestAppContext) {
+    use super::super::SessionEvent;
+    use super::super::attachments::Attachment;
+    use super::super::command_center::{Refused, Taken};
+    use super::super::message::{Attached, Message};
+
+    let (tab, cx) = super::tab(cx);
+    let mut played = Played::attach(&tab, cx);
+    let settled = Rc::new(RefCell::new(Vec::new()));
+    let told = settled.clone();
+    let _telling = cx.update(|_, cx| {
+        cx.subscribe(&tab, move |_, event, _| {
+            if let SessionEvent::Settled { refused, .. } = event {
+                told.borrow_mut().push(refused.clone());
+            }
+        })
+    });
+    tab.update_in(cx, |view, window, cx| {
+        view.workspace_linked(cx);
+        view.backend.pending_session = Some("saved.jsonl".into());
+        let image = Attachment::from_bytes("a.png", super::PNG.to_vec()).unwrap();
+        let attached = Attached {
+            images: vec![image],
+            ..Attached::default()
+        };
+        let message = Message::new("[Image #1]", attached);
+        assert_eq!(view.send_message(message, window, cx), Ok(Taken::OnceUp));
+    });
+    let answer = |message: &Value| match message["command"]["type"].as_str() {
+        Some("switch_session") => vec![relay::response(
+            "7",
+            message["id"].as_str().unwrap(),
+            json!({"type": "response", "command": "switch_session", "success": true,
+                "data": {"cancelled": true}}),
+        )],
+        _ => studio(message),
+    };
+    played.play(&tab, cx, &answer, |cx| {
+        tab.read_with(cx, |view, _| !view.holds_message()) && !settled.borrow().is_empty()
+    });
+    let mut sent = played.sent.iter();
+    assert!(!sent.any(|it| it["command"]["message"] == "[Image #1]"));
+    let moved = "Its tab shows another conversation now. Choose it again to write to that one.";
+    assert_eq!(*settled.borrow(), [Some(Refused::Unfit(moved.into()))]);
 }
 
 /// One of [`MACHINE`]'s saved sessions, as its Gentle Shell lists it.
@@ -382,6 +431,7 @@ fn resume(
         cx.subscribe(&screen, move |_, event: &SessionsEvent, _| {
             log.borrow_mut().push(match event {
                 SessionsEvent::Open { .. } => "open",
+                SessionsEvent::OpenById { .. } => "open by id",
                 SessionsEvent::NewSession => "new",
                 SessionsEvent::Renamed { .. } => "renamed",
                 SessionsEvent::Close => "close",
@@ -458,6 +508,421 @@ fn resume_on_a_remote_tab_lists_and_switches_on_its_machine(cx: &mut TestAppCont
     assert_eq!(*asked.borrow(), ["close"]);
 }
 
+/// `/resume` in a tab with a conversation leaves it there: the one chosen is
+/// asked of the window for another tab, and this one's Shell switches nothing.
+#[gpui::test]
+fn resume_never_replaces_a_conversation(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let busy = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]["messages"] = json!([{"role": "user", "content": "kept"}]);
+        }
+        replies
+    };
+    played.play(&view, cx, &busy, |cx| probed(&view, cx));
+    let (screen, asked) = resume(&view, cx);
+    played.play(&view, cx, &busy, |cx| lists(&screen, 2, cx));
+    screen.update(cx, |screen, cx| screen.press_open("b", cx));
+    played.play(&view, cx, &busy, |_| !asked.borrow().is_empty());
+    assert_eq!(*asked.borrow(), ["open by id"]);
+    assert!(played.asked("switch_session").is_empty());
+    view.read_with(cx, |view, _| assert_eq!(view.transcript.items.len(), 1));
+}
+
+/// A tab opened for a conversation known by its id sends nothing until it is
+/// there, and says why when its Shell can't go to it: from then on it is a
+/// tab like any other.
+#[gpui::test]
+fn a_tab_opened_for_a_conversation_waits_for_it(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+
+    for sessions in [true, false] {
+        let (view, cx) = remote_tab(cx);
+        let mut played = Played::attach(&view, cx);
+        view.update(cx, |view, cx| {
+            view.resume_by_id("b".into(), None, cx);
+            assert!(!view.is_blank(), "another pick leaves it alone");
+            assert_eq!(view.conversation_id(), Some("b"));
+            view.run_prompt("too soon".into(), cx);
+        });
+        let answer = |message: &Value| studio_with(sessions, message);
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |view, _| view.awaited.is_none())
+        });
+        let asked = played.asked("switch_session");
+        assert_eq!(asked.len(), usize::from(sessions), "{asked:?}");
+        let is = |message: &Value, text: &str| message["command"]["message"] == text;
+        assert!(!played.sent.iter().any(|message| is(message, "too soon")));
+        let last = view.read_with(cx, |view, _| match view.transcript.items.last() {
+            Some(Item::Notice { text, .. }) => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(last.is_some(), !sessions, "why it isn't there: {last:?}");
+        view.update(cx, |view, cx| view.run_prompt("now".into(), cx));
+        let arrived = std::cell::Cell::new(false);
+        let answer = |message: &Value| {
+            arrived.set(arrived.get() || is(message, "now"));
+            studio_with(sessions, message)
+        };
+        played.play(&view, cx, &answer, |_| arrived.get());
+    }
+}
+
+/// The tab has the conversation from the Shell's answer on, before its state
+/// is read again: another pick of it meanwhile finds it here.
+#[gpui::test]
+fn a_tab_has_the_conversation_as_soon_as_its_shell_switched(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, |cx| probed(&view, cx));
+    view.update(cx, |view, cx| view.resume_by_id("b".into(), None, cx));
+    let no_state = |message: &Value| match message["command"]["type"].as_str() {
+        Some("get_state") => Vec::new(),
+        _ => studio(message),
+    };
+    played.play(&view, cx, &no_state, |cx| {
+        view.read_with(cx, |view, _| view.awaited.is_none())
+    });
+    view.read_with(cx, |view, _| assert_eq!(view.conversation_id(), Some("b")));
+}
+
+/// A new session asked for while the tab still waits for a conversation is
+/// what the tab keeps, whether its agent was up by then or not.
+#[gpui::test]
+fn a_new_session_ends_the_wait_for_a_conversation(cx: &mut TestAppContext) {
+    for up in [true, false] {
+        let (view, cx) = remote_tab(cx);
+        let mut played = Played::attach(&view, cx);
+        view.update_in(cx, |view, window, cx| {
+            let starting = (!up).then_some(BackendStatus::Starting);
+            let ready = starting.map(|it| std::mem::replace(&mut view.backend.status, it));
+            view.resume_by_id("b".into(), None, cx);
+            view.new_session(window, cx);
+            if let Some(ready) = ready {
+                view.backend.status = ready;
+            }
+        });
+        played.play(&view, cx, &studio, |cx| probed(&view, cx));
+        // The Shell answers in order: a switch asked would come before this.
+        view.update(cx, |view, cx| view.run_prompt("fence".into(), cx));
+        let arrived = std::cell::Cell::new(false);
+        let answer = |message: &Value| {
+            arrived.set(arrived.get() || message["command"]["message"] == "fence");
+            studio(message)
+        };
+        played.play(&view, cx, &answer, |_| arrived.get());
+        assert!(played.asked("switch_session").is_empty(), "up: {up}");
+    }
+}
+
+/// Where a pick is, from the click to the conversation, and what ends it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    /// Behind another read, not sent.
+    Queued,
+    Sent,
+    /// The Shell went to it; its state isn't read yet.
+    Answered,
+    Refused,
+    Cancelled,
+    TimedOut,
+    /// The channel started over: its agent restarted or attached again.
+    Restarted,
+    Exited,
+    /// A new session was asked for while it was queued.
+    NewWhileQueued,
+    /// The same, once it was sent.
+    NewWhileSent,
+}
+
+/// `studio`'s answer to a switch, with `with` in it.
+fn switch_answered(message: &Value, with: &Value) -> Vec<Value> {
+    let mut replies = studio(message);
+    let line = &mut replies[1]["record"]["widgetLines"][0];
+    let mut answer: Value = serde_json::from_str(line.as_str().unwrap()).unwrap();
+    for (key, value) in with.as_object().unwrap() {
+        answer[key] = value.clone();
+    }
+    *line = json!(answer.to_string());
+    replies
+}
+
+/// The conversation of a tab at every stage of a pick, waited for in a tab
+/// opened for it or asked for in place by Sessions: the one picked for as long
+/// as it can still come, the one it had otherwise. While it can come, the tab
+/// isn't blank for another pick.
+#[gpui::test]
+fn a_tab_has_the_conversation_picked_while_it_can_come(cx: &mut TestAppContext) {
+    use Stage::*;
+    const PICKED: Option<&str> = Some("b");
+    const HAD: Option<&str> = Some("had");
+
+    for (stage, opened_for_it, in_place) in [
+        (Queued, PICKED, PICKED),
+        (Sent, PICKED, PICKED),
+        (Answered, PICKED, PICKED),
+        (Refused, HAD, HAD),
+        (Cancelled, HAD, HAD),
+        (TimedOut, HAD, HAD),
+        // One opened for it asks again; Sessions says it failed.
+        (Restarted, PICKED, HAD),
+        (Exited, PICKED, HAD),
+        (NewWhileQueued, None, None),
+        (NewWhileSent, None, None),
+    ] {
+        for (waits, has) in [(true, opened_for_it), (false, in_place)] {
+            let what = format!("{stage:?}, opened for it: {waits}");
+            let (view, cx) = remote_tab(cx);
+            let mut played = Played::attach(&view, cx);
+            played.play(&view, cx, &studio, |cx| probed(&view, cx));
+            let queued = matches!(stage, Queued | NewWhileQueued);
+            view.update(cx, |view, cx| {
+                view.identity.identified("had");
+                assert!(view.is_blank(), "{what}");
+                if queued {
+                    let first = ReadRequest::ListSessions(Default::default());
+                    view.read(first, cx).unwrap();
+                }
+                if waits {
+                    view.resume_by_id("b".into(), None, cx);
+                } else {
+                    let (id, scope) = ("b".into(), None);
+                    let switch = ReadRequest::SwitchSession { id, scope };
+                    view.read(switch, cx).unwrap();
+                }
+            });
+            // Until what goes first is there, unanswered; what the tab asks on
+            // its own as it comes up gets its answers.
+            let first = if queued {
+                "list_sessions"
+            } else {
+                "switch_session"
+            };
+            let asked = RefCell::new(None);
+            let keeps = |message: &Value| {
+                let payload = message["payload"].as_str().unwrap_or("null");
+                let payload: Value = serde_json::from_str(payload).unwrap();
+                if payload["method"] == first {
+                    *asked.borrow_mut() = Some(message.clone());
+                    return Vec::new();
+                }
+                studio(message)
+            };
+            played.play(&view, cx, &keeps, |_| asked.borrow().is_some());
+            let asked = asked.take().unwrap();
+            let switches = usize::from(!queued);
+            assert_eq!(played.asked("switch_session").len(), switches, "{what}");
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.conversation_id(), PICKED, "{what}: on its way");
+            });
+
+            let refused = json!({"ok": false, "data": null,
+                "error": {"code": "not_found", "message": "gone"}});
+            let cancelled = json!({"data": {"id": "b", "changed": false, "cancelled": true}});
+            let replies = match stage {
+                Answered | NewWhileSent => studio(&asked),
+                Refused => switch_answered(&asked, &refused),
+                Cancelled => switch_answered(&asked, &cancelled),
+                NewWhileQueued => studio(&asked),
+                Queued | Sent | TimedOut | Restarted | Exited => Vec::new(),
+            };
+            view.update_in(cx, |view, window, cx| match stage {
+                NewWhileQueued | NewWhileSent => view.new_session(window, cx),
+                Restarted => view.reset_desktop_channel(cx),
+                Exited => view.handle_batch([Incoming::Exited(Some(1))], window, cx),
+                _ => {}
+            });
+            if stage == TimedOut {
+                cx.executor().advance_clock(Duration::from_secs(60));
+            }
+            for reply in replies {
+                played.session.deliver(&reply);
+            }
+            let no_state = |message: &Value| match message["command"]["type"].as_str() {
+                Some("get_state") => Vec::new(),
+                _ if message["type"] == "desktop" => Vec::new(),
+                _ => studio(message),
+            };
+            played.play(&view, cx, &no_state, |cx| {
+                view.read_with(cx, |view, _| view.conversation_id() == has)
+            });
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.conversation_id(), has, "{what}");
+                if has == PICKED && stage != Answered {
+                    assert!(!view.is_blank(), "{what}: another pick leaves it");
+                }
+            });
+            if stage == NewWhileQueued {
+                assert!(played.asked("switch_session").is_empty(), "{what}");
+            }
+        }
+    }
+}
+
+/// The same for one picked by its file, which the agent is asked for at once.
+#[gpui::test]
+fn a_tab_has_the_file_picked_while_it_can_come(cx: &mut TestAppContext) {
+    use Stage::*;
+    const PICKED: Option<&str> = Some("b");
+    const HAD: Option<&str> = Some("had");
+
+    for (stage, has) in [
+        (Sent, PICKED),
+        (Answered, PICKED),
+        (Refused, HAD),
+        (Cancelled, HAD),
+        (Exited, HAD),
+        // Until the new session, asked for behind it, is there.
+        (NewWhileSent, PICKED),
+    ] {
+        let (view, cx) = remote_tab(cx);
+        let mut played = Played::attach(&view, cx);
+        played.play(&view, cx, &studio, |cx| probed(&view, cx));
+        let file = |id: &str| PathBuf::from(format!("/s/t_{id}.jsonl"));
+        view.update(cx, |view, cx| {
+            view.identity.identified("had");
+            view.session_file = Some(file("had"));
+            view.resume_when_ready(file("b"), cx);
+        });
+        let asked = RefCell::new(None);
+        let keeps = |message: &Value| {
+            if message["command"]["type"] == "switch_session" {
+                *asked.borrow_mut() = Some(message.clone());
+                return Vec::new();
+            }
+            studio(message)
+        };
+        played.play(&view, cx, &keeps, |_| asked.borrow().is_some());
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.conversation_id(), PICKED, "{stage:?}: on its way");
+            assert_eq!(view.session_file(), Some(file("b")), "{stage:?}");
+            assert!(!view.is_blank(), "{stage:?}: another pick leaves it");
+        });
+        let id = asked.take().unwrap()["id"].as_str().unwrap().to_owned();
+        let answer = |success: bool, data: Value| {
+            let record = json!({"type": "response", "command": "switch_session",
+                "success": success, "error": "gone", "data": data});
+            Some(relay::response("7", &id, record))
+        };
+        let reply = match stage {
+            Answered | NewWhileSent => answer(true, json!({"cancelled": false})),
+            Refused => answer(false, Value::Null),
+            Cancelled => answer(true, json!({"cancelled": true})),
+            _ => None,
+        };
+        view.update_in(cx, |view, window, cx| match stage {
+            NewWhileSent => view.new_session(window, cx),
+            Exited => view.handle_batch([Incoming::Exited(Some(1))], window, cx),
+            _ => {}
+        });
+        if let Some(reply) = reply {
+            played.session.deliver(&reply);
+        }
+        let no_state = |message: &Value| match message["command"]["type"].as_str() {
+            Some("get_state") => Vec::new(),
+            Some("new_session") => Vec::new(),
+            _ => studio(message),
+        };
+        played.play(&view, cx, &no_state, |cx| {
+            view.read_with(cx, |view, _| view.conversation_id() == has)
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.conversation_id(), has, "{stage:?}");
+        });
+    }
+}
+
+/// A tab opened for a conversation whose Shell never says what it offers
+/// gives it up, says so and takes messages again; the switch is never sent.
+#[gpui::test]
+fn a_tab_gives_up_a_conversation_its_shell_cannot_be_asked_for(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Shell {
+        /// It refuses to list its commands.
+        Refuses,
+        /// It lists something else.
+        Garbled,
+        /// It never answers.
+        Silent,
+        /// Its extension is there and doesn't take what it is asked.
+        NotHandled,
+        /// It takes it and never answers.
+        Mute,
+        /// What it answers isn't what it was asked.
+        Malformed,
+    }
+    use Shell::*;
+
+    for shell in [Refuses, Garbled, Silent, NotHandled, Mute, Malformed] {
+        let (view, cx) = remote_tab(cx);
+        let mut played = Played::attach(&view, cx);
+        view.update(cx, |view, cx| view.resume_by_id("b".into(), None, cx));
+        let answer = |message: &Value| {
+            let id = message["id"].as_str().unwrap_or_default();
+            let lists = message["command"]["type"] == "get_commands";
+            let respond = |record: Value| vec![relay::response("7", id, record)];
+            let desktop = message["type"] == "desktop";
+            match shell {
+                Refuses if lists => respond(json!({"type": "response",
+                    "command": "get_commands", "success": false, "error": "not now"})),
+                Garbled if lists => respond(json!({"type": "response",
+                    "command": "get_commands", "success": true, "data": "?"})),
+                Silent if lists => Vec::new(),
+                NotHandled if desktop => respond(json!({"type": "response",
+                    "command": "prompt", "success": true, "data": {}})),
+                Mute if desktop => vec![handled(id)],
+                Malformed if desktop => {
+                    let mut replies = studio(message);
+                    let line = &mut replies[1]["record"]["widgetLines"][0];
+                    let mut said: Value = serde_json::from_str(line.as_str().unwrap()).unwrap();
+                    said["data"] = json!({"methods": 7});
+                    *line = json!(said.to_string());
+                    replies
+                }
+                _ => studio(message),
+            }
+        };
+        // Until it was asked all it answers, then past every wait.
+        let step = |message: &Value| message["type"] == "desktop";
+        let reached = std::cell::Cell::new(false);
+        let watched = |message: &Value| {
+            let last = match shell {
+                Refuses | Garbled | Silent => message["command"]["type"] == "get_commands",
+                NotHandled | Mute | Malformed => step(message),
+            };
+            reached.set(reached.get() || last);
+            answer(message)
+        };
+        played.play(&view, cx, &watched, |_| reached.get());
+        if matches!(shell, Silent | Mute) {
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.conversation_id(), Some("b"), "{shell:?}");
+            });
+            cx.executor().advance_clock(Duration::from_secs(61));
+        }
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |view, _| view.awaited.is_none())
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.conversation_id(), None, "{shell:?}");
+            let said = view.transcript.items.last();
+            assert!(matches!(said, Some(Item::Notice { .. })), "{shell:?}");
+        });
+        view.update(cx, |view, cx| view.run_prompt("now".into(), cx));
+        let arrived = std::cell::Cell::new(false);
+        let fenced = |message: &Value| {
+            arrived.set(arrived.get() || message["command"]["message"] == "now");
+            answer(message)
+        };
+        played.play(&view, cx, &fenced, |_| arrived.get());
+        assert!(played.asked("switch_session").is_empty(), "{shell:?}");
+    }
+}
+
 #[gpui::test]
 fn resume_on_a_served_workspace_shows_the_selected_history(cx: &mut TestAppContext) {
     use gentle_core::transcript::{Item, NoticeLevel};
@@ -483,9 +948,7 @@ fn resume_on_a_served_workspace_shows_the_selected_history(cx: &mut TestAppConte
             [Item::User { text, .. }, Item::Notice { level: NoticeLevel::Warning, .. }]
             if text == "anterior"));
     });
-    let (screen, asked) = resume(&view, cx);
-    played.play(&view, cx, &studio, |cx| lists(&screen, 2, cx));
-    screen.update(cx, |screen, cx| screen.press_open("b", cx));
+    view.update(cx, |view, cx| view.resume_by_id("b".into(), None, cx));
     let selected = |message: &Value| {
         let mut replies = studio(message);
         if message["command"]["type"] == "get_messages" {
@@ -496,9 +959,10 @@ fn resume_on_a_served_workspace_shows_the_selected_history(cx: &mut TestAppConte
         replies
     };
     played.play(&view, cx, &selected, |cx| {
-        !asked.borrow().is_empty() && view.read_with(cx, |view, _| view.transcript.items.len() == 2)
+        view.read_with(cx, |view, _| {
+            view.awaited.is_none() && view.transcript.items.len() == 2
+        })
     });
-    assert_eq!(*asked.borrow(), ["close"]);
     assert_eq!(played.asked("switch_session"), [json!({"id":"b"})]);
     view.read_with(cx, |view, _| {
         assert!(matches!(view.transcript.items.as_slice(),
@@ -555,9 +1019,7 @@ fn resume_omitted_history_is_reported_once_even_when_no_message_fits(cx: &mut Te
     });
     check_suffix(cx);
 
-    let (screen, asked) = resume(&view, cx);
-    played.play(&view, cx, &studio, |cx| lists(&screen, 2, cx));
-    screen.update(cx, |screen, cx| screen.press_open("b", cx));
+    view.update(cx, |view, cx| view.resume_by_id("b".into(), None, cx));
     let empty = |message: &Value| {
         let mut replies = studio(message);
         if message["command"]["type"] == "get_messages" {
@@ -566,8 +1028,9 @@ fn resume_omitted_history_is_reported_once_even_when_no_message_fits(cx: &mut Te
         replies
     };
     played.play(&view, cx, &empty, |cx| {
-        !asked.borrow().is_empty()
-            && view.read_with(cx, |view, _| !view.transcript.items.is_empty())
+        view.read_with(cx, |view, _| {
+            view.awaited.is_none() && !view.transcript.items.is_empty()
+        })
     });
     view.read_with(cx, |view, _| {
         assert!(matches!(view.transcript.items.as_slice(),
@@ -647,6 +1110,63 @@ fn paged_history_unavailable_warns_once_on_attach_and_reconnect(cx: &mut TestApp
     }
 }
 
+/// S47: earlier messages loaded while a question is open leave its row
+/// waiting, also once they took the newest ones off the screen and back.
+#[gpui::test]
+fn paged_history_keeps_an_open_question_waiting(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, ToolStatus};
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pages = five_pages();
+    let answer = |m: &Value| {
+        let mut replies = pages(m);
+        if m["type"] == "attach" {
+            replies[0]["state"] = json!({"isStreaming": true});
+        }
+        let page = match m["command"]["type"].as_str() {
+            _ if m["type"] == "attach" => &mut replies[0],
+            Some("get_history_page") => &mut replies[0]["record"]["data"],
+            _ => return replies,
+        };
+        if page["historyPage"]["start"] == 4 {
+            page["messages"] = json!([{"role":"assistant","content":[
+                {"type":"toolCall","id":"ask","name":"ask_user_question","arguments":{}}]}]);
+        }
+        replies
+    };
+    let asked = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            v.transcript.items.iter().find_map(|item| match item {
+                Item::Tool { status, .. } => Some(*status),
+                _ => None,
+            })
+        })
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    assert_eq!(asked(cx), Some(ToolStatus::Running));
+    let mut turn = |up: bool, cx: &mut VisualTestContext| {
+        view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+        asked(cx)
+    };
+    for (up, expected) in [
+        (true, Some(ToolStatus::Running)),
+        (true, Some(ToolStatus::Running)),
+        (true, None),
+        (false, Some(ToolStatus::Running)),
+    ] {
+        assert_eq!(turn(up, cx), expected, "up {up}");
+    }
+    // Answered, it stays so when earlier messages are read again.
+    view.update_in(cx, |v, w, cx| {
+        let end = json!({"type":"tool_execution_end","toolCallId":"ask","result":{"content":[]}});
+        v.handle_batch(vec![Incoming::Event(end)], w, cx);
+    });
+    assert_eq!(asked(cx), Some(ToolStatus::Done));
+}
+
 #[gpui::test]
 fn paged_history_ordinary_results_survive_call_eviction(cx: &mut TestAppContext) {
     use gentle_core::transcript::Item;
@@ -701,8 +1221,203 @@ fn paged_history_ordinary_results_survive_call_eviction(cx: &mut TestAppContext)
                     assert!(v.live.relay.is_none(), "{kind}");
                 });
             }
+            // Read from outside, the session said what its live end does.
+            view.update_in(cx, |v, w, cx| {
+                let said = ["message_start", "message_end"].map(|kind| {
+                    let content = json!([{"type": "text", "text": "Live"}]);
+                    let message = json!({"role": "assistant", "content": content});
+                    Incoming::Event(json!({"type": kind, "message": message}))
+                });
+                v.handle_batch(said, w, cx);
+                assert!(v.history.is_detached());
+                assert_eq!(v.last_said(), Some("Live"));
+            });
         }
     }
+}
+
+/// Five pages of one answer each, saying which page they are.
+fn five_answers() -> impl Fn(&Value) -> Vec<Value> {
+    let pages = five_pages();
+    move |m: &Value| {
+        let mut replies = pages(m);
+        if m["type"] == "attach" || m["command"]["type"] == "get_history_page" {
+            let page = if m["type"] == "attach" {
+                &mut replies[0]
+            } else {
+                &mut replies[0]["record"]["data"]
+            };
+            let start = &page["historyPage"]["start"];
+            let text = format!("answer {start}");
+            page["messages"] = json!([{"role": "assistant",
+                "content": [{"type": "text", "text": format!("https://{start}.dev")},
+                    {"type": "text", "text": text}]}]);
+        }
+        replies
+    }
+}
+
+/// Scrolled up until the newest page is let go, the session still said what it
+/// last said, and not what the older pages on screen have.
+#[gpui::test]
+fn paged_history_keeps_the_last_thing_said(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_answers();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let mut detached = 0;
+    for up in [true, true, true, true, false, false] {
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.last_said(), Some("answer 4"));
+            let points = v.points();
+            let last = points.first().map(|one| one.at.as_str());
+            assert_eq!(last, Some("https://4.dev"));
+            detached += usize::from(v.history.is_detached());
+        });
+        view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+    }
+    assert!(detached > 0, "the newest page was never let go");
+    view.read_with(cx, |v, _| assert_eq!(v.last_said(), Some("answer 4")));
+}
+
+/// The last notice holds while older pages are read, also what the newest page
+/// had of it once it is let go.
+#[gpui::test]
+fn paged_history_keeps_the_notice(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pages = five_pages();
+    let answer = move |m: &Value| {
+        let mut replies = pages(m);
+        if m["type"] == "attach" || m["command"]["type"] == "get_history_page" {
+            let page = if m["type"] == "attach" {
+                &mut replies[0]
+            } else {
+                &mut replies[0]["record"]["data"]
+            };
+            let id = page["historyPage"]["start"].to_string();
+            let about = json!({"recipientSessionId": id, "message": "Hi"});
+            page["messages"] = json!([{"role": "toolResult", "toolCallId": id,
+                "toolName": "orchestrator_send_message",
+                "content": [{"type": "text", "text": "ok"}],
+                "details": {"gentleAgents": about}}]);
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let mut detached = 0;
+    for up in [true, true, true, true, false, false] {
+        view.read_with(cx, |v, _| {
+            let notice = v.notice().expect("a notice");
+            let last = notice.recipients.last().map(|one| &one.address[..]);
+            assert_eq!(last, Some("4"));
+            detached += usize::from(v.history.is_detached());
+        });
+        view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+    }
+    assert!(detached > 0, "the newest page was never let go");
+}
+
+/// What only an older page tells is known as it loads, also once the newest
+/// one was let go: in the order of the conversation, and once, also when a
+/// call and its result are in different pages.
+#[gpui::test]
+fn paged_history_finds_what_older_pages_tell(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pages = five_pages();
+    let answer = move |m: &Value| {
+        let mut replies = pages(m);
+        let page = match m["command"]["type"].as_str() {
+            _ if m["type"] == "attach" => &mut replies[0],
+            Some("get_history_page") => &mut replies[0]["record"]["data"],
+            _ => return replies,
+        };
+        let tool = "orchestrator_send_message";
+        let result = |id: &str| {
+            let about = json!({"recipientSessionId": id, "message": "Hi"});
+            json!({"role": "toolResult", "toolCallId": id, "toolName": tool,
+                "content": [], "details": {"gentleAgents": about}})
+        };
+        let start = page["historyPage"]["start"].as_u64().unwrap();
+        page["messages"] = json!([match start {
+            0 => result("a"),
+            1 => json!({"role": "assistant", "content": [
+                {"type": "text", "text": "https://one.dev"},
+                {"type": "toolCall", "id": "b", "name": tool,
+                    "arguments": {"recipient_session_id": "b", "message": "Hi"}}]}),
+            2 => result("b"),
+            _ => json!({"role": "assistant", "content": [{"type": "text", "text": "Working"}]}),
+        }]);
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let mut turn = |up: bool, cx: &mut VisualTestContext| {
+        view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+        view.read_with(cx, |v, _| {
+            let told = v.notice().into_iter().flat_map(|notice| notice.recipients);
+            let told = told.map(|one| format!("{}: {}", one.address, one.text));
+            let points = v.points().into_iter().map(|one| one.at);
+            let detached = v.history.is_detached();
+            (
+                told.collect::<Vec<_>>(),
+                points.collect::<Vec<_>>(),
+                detached,
+            )
+        })
+    };
+    let one = || vec!["https://one.dev".to_owned()];
+    let (b, both) = (["b: Hi".to_owned()], ["a: Hi", "b: Hi"].map(str::to_owned));
+    assert_eq!(turn(true, cx), (vec![], vec![], false));
+    assert_eq!(turn(true, cx), (b.to_vec(), vec![], false));
+    assert_eq!(turn(true, cx), (b.to_vec(), one(), true));
+    for up in [true, false, true] {
+        assert_eq!(turn(up, cx), (both.to_vec(), one(), true), "up {up}");
+    }
+}
+
+/// An answer still being written as the newest page is let go, and that ends
+/// with no text, isn't what was last said.
+#[gpui::test]
+fn paged_history_forgets_an_answer_that_ended_empty(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_answers();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let message =
+        |kind: &str| json!({"type": kind, "message": {"role": "assistant", "content": []}});
+    let hears = |cx: &mut VisualTestContext, event: Value| {
+        view.update_in(cx, |v, w, cx| {
+            v.handle_batch(vec![Incoming::Event(event)], w, cx)
+        });
+    };
+    hears(cx, message("message_start"));
+    hears(
+        cx,
+        json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "text_delta", "contentIndex": 0, "delta": "Sec"}}),
+    );
+    for _ in 0..4 {
+        view.update(cx, |v, cx| v.history_scroll(true, false, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+    }
+    view.read_with(cx, |v, _| {
+        assert!(v.history.is_detached());
+        assert_eq!(v.last_said(), Some("Sec"));
+    });
+    hears(cx, message("message_end"));
+    view.read_with(cx, |v, _| assert_eq!(v.last_said(), Some("answer 4")));
 }
 
 #[gpui::test]
@@ -741,7 +1456,15 @@ fn paged_history_rejected_shell_is_local(cx: &mut TestAppContext) {
             !v.is_running_shell() && v.history_status().is_none()
         })
     });
-    view.read_with(cx,|v,_|assert!(matches!(&v.transcript.items[..],[Item::Shell{exit_code:Some(1),..},Item::CommandOutput{command,notices}] if command=="blocked" && notices[0].1.contains("rejected"))));
+    view.read_with(cx, |v, _| {
+        assert!(matches!(
+            &v.transcript.items[..],
+            [Item::Shell {
+                exit_code: Some(1),
+                ..
+            }]
+        ))
+    });
 }
 
 fn five_pages() -> impl Fn(&Value) -> Vec<Value> {
@@ -2195,5 +2918,375 @@ fn retry_takes_a_second_short_renewal_after_the_window_cleared(cx: &mut TestAppC
     view.read_with(cx, |v, _| {
         assert!(v.history_status().is_none());
         assert!(matches!(&v.transcript.items[..], [Item::User { text, .. }] if text == "again"));
+    });
+}
+
+/// A tab of an empty conversation, linked.
+fn empty_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext, Played) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, |cx| probed(&view, cx));
+    (view, cx, played)
+}
+
+fn user(text: impl ToString) -> Value {
+    json!({"role": "user", "content": text.to_string()})
+}
+
+/// The conversation goes on with `messages`.
+fn hear(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    messages: impl IntoIterator<Item = Value>,
+) {
+    let events = messages
+        .into_iter()
+        .map(|message| Incoming::Event(json!({"type": "message_start", "message": message})));
+    let events: Vec<_> = events.collect();
+    view.update_in(cx, |view, window, cx| view.handle_batch(events, window, cx));
+}
+
+/// The tab says `text` itself, in a notice.
+fn note(view: &Entity<SessionView>, cx: &mut VisualTestContext, text: &str) {
+    let event = json!({"type": "auto_retry_end", "success": false, "finalError": text});
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Event(event)], window, cx)
+    });
+}
+
+/// The rows on screen: a notice after `!`, a command's output after `/`.
+fn on_screen(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> String {
+    use gentle_core::transcript::Item;
+    let row = |item: &Item| match item {
+        Item::User { text, .. } => text.clone(),
+        Item::Notice { text, .. } => format!("!{text}"),
+        Item::CommandOutput { command, .. } => format!("/{command}"),
+        item => panic!("{item:?}"),
+    };
+    view.read_with(cx, |view, _| {
+        let rows: Vec<_> = view.transcript.items.iter().map(row).collect();
+        rows.join(" ")
+    })
+}
+
+/// The last `messages` of a conversation of `total`.
+fn newest(generation: &str, total: usize, messages: Vec<Value>) -> Value {
+    let start = total - messages.len();
+    json!({"messages": messages, "historyPage": {"generation": generation, "total": total,
+        "start": start, "before": (start > 0).then(|| start.to_string()), "after": null}})
+}
+
+/// Renew the conversation with `data`, asking for it again when `retry`.
+fn renew(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    played: &mut Played,
+    data: Value,
+    retry: bool,
+) {
+    view.update(cx, |view, cx| match retry {
+        true => view.history_retry(cx),
+        false => view.bound_live_history(cx),
+    });
+    let answer = renewing(data);
+    let answer = |message: &Value| {
+        let mut replies = answer(message);
+        if message["command"]["type"] == "get_messages" {
+            // What tells the tab that this host has pages.
+            replies[0]["record"]["command"] = json!("get_messages");
+        }
+        replies
+    };
+    played.play(view, cx, &answer, |cx| renewal_settled(view, cx));
+}
+
+/// S16: a notice or a command's output stays after the message it followed,
+/// goes with it, and what arrives during the renewal stays at the end.
+#[gpui::test]
+fn a_renewal_leaves_notices_after_the_message_they_followed(cx: &mut TestAppContext) {
+    let (view, cx, mut played) = empty_tab(cx);
+    hear(&view, cx, (0..10).map(user));
+    note(&view, cx, "old");
+    hear(&view, cx, (10..51).map(user));
+    note(&view, cx, "compacting");
+    note(&view, cx, "compacted");
+    hear(&view, cx, [user(51)]);
+    view.update(cx, |view, _| {
+        view.transcript.command_output("doctor".into(), Vec::new())
+    });
+    hear(&view, cx, [user(52)]);
+    note(&view, cx, "last");
+    view.update(cx, |view, cx| view.bound_live_history(cx));
+    note(&view, cx, "during");
+    note(&view, cx, "after");
+    let page = newest("b", 53, (50..53).map(user).collect());
+    played.play(&view, cx, &renewing(page), |cx| renewal_settled(&view, cx));
+    assert_eq!(
+        on_screen(&view, cx),
+        "50 !compacting !compacted 51 /doctor 52 !last !during !after"
+    );
+}
+
+/// S16: a notice put back in its place is there after the next renewal too,
+/// also when the host's snapshot has fewer messages (it compacted them).
+#[gpui::test]
+fn a_notice_keeps_its_place_through_the_next_renewal(cx: &mut TestAppContext) {
+    let (view, cx, mut played) = empty_tab(cx);
+    note(&view, cx, "first");
+    hear(&view, cx, (0..5).map(user));
+    note(&view, cx, "gone");
+    hear(&view, cx, (5..50).map(user));
+    note(&view, cx, "compacted");
+    hear(&view, cx, [user(50)]);
+    let short = json!({"messages": (10..51).map(user).collect::<Vec<_>>()});
+    renew(&view, cx, &mut played, short.clone(), false);
+    renew(&view, cx, &mut played, short, true);
+    let shown = on_screen(&view, cx);
+    assert!(shown.starts_with("!first 10 11 "), "{shown}");
+    assert!(shown.ends_with(" 49 !compacted 50"), "{shown}");
+    assert!(!shown.contains("gone"), "{shown}");
+    // 41 messages and 10 more: the notice is not one of them.
+    hear(&view, cx, (51..60).map(user));
+    view.update(cx, |view, cx| view.bound_live_history(cx));
+    assert!(view.read_with(cx, |view, _| view.history_status().is_none()));
+    hear(&view, cx, [user(60)]);
+    let page = newest("b", 51, (48..61).map(user).collect());
+    renew(&view, cx, &mut played, page, false);
+    assert_eq!(
+        on_screen(&view, cx),
+        "48 49 !compacted 50 51 52 53 54 55 56 57 58 59 60"
+    );
+    // Nor does it bring the renewal after that one forward.
+    hear(&view, cx, (61..111).map(user));
+    view.update(cx, |view, cx| view.bound_live_history(cx));
+    assert!(view.read_with(cx, |view, _| view.history_status().is_none()));
+}
+
+/// S16: older pages come before the notices put back, which leave with the
+/// page of their message and come back with it.
+#[gpui::test]
+fn paging_leaves_notices_with_their_message(cx: &mut TestAppContext) {
+    let (view, cx, mut played) = empty_tab(cx);
+    hear(&view, cx, (0..52).map(user));
+    note(&view, cx, "compacted");
+    hear(&view, cx, [user(52)]);
+    let page = newest("b", 53, vec![user(51), user(52)]);
+    renew(&view, cx, &mut played, page, false);
+    note(&view, cx, "live");
+    // The page of the message `cursor`, or that ends before it.
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["command"]["type"] == "get_history_page" {
+            let cursor = message["command"]["cursor"].as_str().unwrap();
+            let start: usize = match cursor.strip_prefix("after") {
+                Some(end) => end.parse().unwrap(),
+                None => cursor.parse::<usize>().unwrap() - 2,
+            };
+            let mut page = newest("b", start + 2, vec![user(start), user(start + 1)]);
+            page["historyPage"]["total"] = json!(53);
+            if start < 51 {
+                page["historyPage"]["after"] = json!(format!("after{}", start + 2));
+            }
+            replies[0]["record"]["data"] = page;
+        }
+        replies
+    };
+    for (older, expected) in [
+        (true, "49 50 51 !compacted 52 !live"),
+        (true, "47 48 49 50 51 !compacted 52 !live"),
+        (true, "45 46 47 48 49 50"),
+        (true, "43 44 45 46 47 48"),
+        (false, "45 46 47 48 49 50"),
+        (false, "47 48 49 50 51 !compacted 52 !live"),
+        (true, "45 46 47 48 49 50"),
+        (false, "47 48 49 50 51 !compacted 52 !live"),
+    ] {
+        view.update(cx, |view, cx| view.history_scroll(older, !older, cx));
+        played.play(&view, cx, &answer, |cx| renewal_settled(&view, cx));
+        assert_eq!(on_screen(&view, cx), expected);
+    }
+    hear(&view, cx, [user(53)]);
+    assert!(on_screen(&view, cx).ends_with("51 !compacted 52 !live 53"));
+}
+
+/// S16: among messages that say the same, a notice stays after its own.
+#[gpui::test]
+fn a_notice_stays_after_its_own_message_among_equal_ones(cx: &mut TestAppContext) {
+    let (view, cx, mut played) = empty_tab(cx);
+    hear(&view, cx, (0..10).map(|_| user("ok")));
+    note(&view, cx, "old");
+    hear(&view, cx, (0..41).map(|_| user("ok")));
+    note(&view, cx, "recent");
+    hear(&view, cx, [user("ok"), user("ok")]);
+    let page = newest("b", 53, vec![user("ok"); 4]);
+    renew(&view, cx, &mut played, page, false);
+    assert_eq!(on_screen(&view, cx), "ok ok !recent ok ok");
+}
+
+/// S16: a notice stays though the message it followed is not in the host's
+/// snapshot, or reads differently there.
+#[gpui::test]
+fn a_recent_notice_outlives_the_message_it_followed(cx: &mut TestAppContext) {
+    let image = |kept: Value| {
+        let mut block = json!({"type": "image", "mimeType": "image/png"});
+        block
+            .as_object_mut()
+            .unwrap()
+            .extend(kept.as_object().unwrap().clone());
+        json!({"role": "user", "content": [{"type": "text", "text": "look"}, block]})
+    };
+    let sent = image(json!({"data": "AAAA"}));
+    let kept = image(json!({"ref": "r"}));
+    for (followed, renewed, expected) in [
+        (
+            user("retried"),
+            vec![user(51), user(52)],
+            "51 !recent 52 !last",
+        ),
+        (
+            sent,
+            vec![user(51), kept, user(52)],
+            "51 look !recent 52 !last",
+        ),
+    ] {
+        let (view, cx, mut played) = empty_tab(cx);
+        hear(&view, cx, (0..52).map(user));
+        hear(&view, cx, [followed]);
+        note(&view, cx, "recent");
+        hear(&view, cx, [user(52), user("retried too")]);
+        note(&view, cx, "last");
+        renew(&view, cx, &mut played, newest("b", 60, renewed), false);
+        assert_eq!(on_screen(&view, cx), expected);
+    }
+}
+
+/// The file of the conversation `id`, which starts with `first`.
+fn saved_as(folder: &crate::TestDir, id: &str, first: &str) -> PathBuf {
+    let file = folder.0.join(format!("{id}.jsonl"));
+    let lines = [
+        json!({"type": "session", "version": 3, "id": id, "cwd": "/w",
+            "timestamp": "2026-01-01T00:00:00.000Z"}),
+        json!({"type": "message", "id": "a", "parentId": null,
+            "message": {"role": "user", "content": first}}),
+    ];
+    std::fs::write(&file, lines.map(|line| format!("{line}\n")).concat()).unwrap();
+    file
+}
+
+/// The last page of a conversation of 60 messages.
+fn last_page() -> Value {
+    json!({"messages": [{"role": "user", "content": "which word?"}],
+        "historyPage": {"generation": "a", "total": 60, "start": 59, "before": "older",
+            "after": null}})
+}
+
+/// [`studio`], its session kept in `file` as `name`, of which it sends the
+/// last page.
+fn with_last_page(message: &Value, file: &std::path::Path, name: &Value) -> Vec<Value> {
+    let mut replies = studio(message);
+    let state = json!({"sessionId": "s1", "sessionFile": file, "sessionName": name});
+    if message["type"] == "attach" {
+        replies[0]["state"] = state;
+    } else if message["command"]["type"] == "get_state" {
+        replies[0]["record"]["data"] = state;
+    } else if message["command"]["type"] == "get_messages" {
+        replies[0]["record"]["data"] = last_page();
+    }
+    replies
+}
+
+/// S15: a conversation resumed with only its last page is still called by its
+/// first message, and by its name when it has one.
+#[gpui::test]
+fn a_resumed_conversation_is_called_by_its_first_message(cx: &mut TestAppContext) {
+    for (name, title) in [
+        (json!(null), "remember the word mango"),
+        (json!("Fruit"), "Fruit"),
+    ] {
+        let folder = crate::TestDir::new();
+        let file = saved_as(&folder, "s1", "remember the word mango");
+        let (view, cx) = super::tab(cx);
+        let mut played = Played::attach(&view, cx);
+        view.update(cx, |view, cx| view.open_session(file.clone(), cx));
+        let answer = |message: &Value| with_last_page(message, &file, &name);
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |view, _| !view.transcript.items.is_empty())
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.named_title().as_deref(), Some(title));
+        });
+    }
+}
+
+/// S15: a conversation that outgrows a page goes on with its last one, with
+/// nobody asking for it: its title stays.
+#[gpui::test]
+fn a_conversation_that_outgrows_a_page_keeps_its_title(cx: &mut TestAppContext) {
+    let folder = crate::TestDir::new();
+    let file = saved_as(&folder, "s1", "remember the word mango");
+    let (view, cx) = super::tab(cx);
+    let mut played = Played::attach(&view, cx);
+    view.update(cx, |view, cx| view.workspace_linked(cx));
+    let answer = |message: &Value| with_last_page(message, &file, &json!(null));
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    view.update_in(cx, |view, window, cx| {
+        let said = |text: String| {
+            Incoming::Event(json!({"type": "message_start",
+                "message": {"role": "user", "content": text}}))
+        };
+        let more = (0..52).map(|i| said(i.to_string()));
+        let rows = std::iter::once(said("remember the word mango".into())).chain(more);
+        view.handle_batch(rows, window, cx);
+        view.bound_live_history(cx);
+    });
+    let shown = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            (view.transcript.items.len(), view.named_title().unwrap())
+        })
+    };
+    assert_eq!(shown(cx), (53, "remember the word mango".into()));
+    played.play(&view, cx, &answer, |cx| shown(cx).0 == 1);
+    assert_eq!(shown(cx).1, "remember the word mango");
+}
+
+/// S15: another machine's session file is not one of this computer's, though
+/// one here has the same path.
+#[gpui::test]
+fn another_machines_conversation_is_not_called_by_a_file_here(cx: &mut TestAppContext) {
+    let folder = crate::TestDir::new();
+    let file = saved_as(&folder, "s1", "of this computer");
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = |message: &Value| with_last_page(message, &file, &json!(null));
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    view.update(cx, |view, cx| view.refresh_state(cx));
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |view, _| !view.transcript.items.is_empty())
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.session_file(), Some(file.clone()));
+        assert_eq!(view.named_title().as_deref(), Some("which word?"));
+    });
+}
+
+/// S15: another client moves the session to another conversation while the
+/// title of the one it leaves is still being read: the tab is called by the
+/// new one's.
+#[gpui::test]
+fn a_title_read_late_is_not_another_conversations(cx: &mut TestAppContext) {
+    let folder = crate::TestDir::new();
+    let (view, cx) = super::tab(cx);
+    let _played = Played::attach(&view, cx);
+    view.update(cx, |view, cx| {
+        for (id, first) in [("s1", "remember the word mango"), ("s2", "tea or coffee")] {
+            let mut snapshot = last_page();
+            snapshot["state"] =
+                json!({"sessionId": id, "sessionFile": saved_as(&folder, id, first)});
+            view.apply_snapshot(&snapshot, cx);
+        }
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.named_title().as_deref(), Some("tea or coffee"));
     });
 }

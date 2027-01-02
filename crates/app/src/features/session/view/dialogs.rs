@@ -109,12 +109,12 @@ impl SessionView {
         };
         // Only the visible text changes. Mouse, keyboard and hint actions all
         // answer with the original RPC option, even after a language switch.
-        let review = match &dialog.method {
-            UiMethod::Select { options, .. } => review_labels(raw_title, options, cx),
+        let known = match &dialog.method {
+            UiMethod::Select { options, .. } => select_labels(raw_title, options, cx),
             _ => None,
         };
         let (title, current) = split_current(
-            review
+            known
                 .as_ref()
                 .map_or(raw_title, |(title, _, _)| title.as_str()),
         );
@@ -140,7 +140,7 @@ impl SessionView {
                     .justify_center()
                     .rounded_lg()
                     .bg(ui::accent().opacity(0.12))
-                    .child(Icon::new(icon).small().text_color(ui::accent())),
+                    .child(Icon::new(icon).small().text_color(ui::accent_icon_tinted())),
             )
             .child(
                 div()
@@ -206,13 +206,13 @@ impl SessionView {
                         );
                         continue;
                     }
-                    let label = match &review {
+                    let label = match &known {
                         Some((_, labels, _)) => labels[i].clone(),
                         None => checkbox
                             .map_or(option.as_str(), |(_, rest)| rest)
                             .to_string(),
                     };
-                    let is_current = match &review {
+                    let is_current = match &known {
                         Some((_, _, Some(index))) => i == *index,
                         _ => current.is_some_and(|c| option_matches(option, c)),
                     };
@@ -230,7 +230,9 @@ impl SessionView {
                             .child(div().flex_1().min_w_0().child(label))
                             .when(is_current, |this| {
                                 this.child(
-                                    Icon::new(IconName::Check).xsmall().text_color(ui::accent()),
+                                    Icon::new(IconName::Check)
+                                        .xsmall()
+                                        .text_color(ui::accent_icon()),
                                 )
                             })
                             .when(i < 9, |this| this.child(ui::kbd(format!("{}", i + 1))))
@@ -514,7 +516,7 @@ impl SessionView {
     }
 }
 
-pub(super) fn checkbox_box(checked: bool) -> Div {
+pub(crate) fn checkbox_box(checked: bool) -> Div {
     div()
         .size(rems(1.))
         .flex_shrink_0()
@@ -535,7 +537,7 @@ pub(super) fn checkbox_box(checked: bool) -> Div {
 }
 
 /// `ask_user_question` multi-select rows: `[x] label` / `[ ] label`.
-fn checkbox_option(option: &str) -> Option<(bool, &str)> {
+pub(crate) fn checkbox_option(option: &str) -> Option<(bool, &str)> {
     [
         ("[x] ", true),
         ("[X] ", true),
@@ -570,6 +572,57 @@ fn option_matches(option: &str, current: &str) -> bool {
             .get(..current.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(current))
             && option[current.len()..].starts_with([' ', '—', '-', '('])
+}
+
+/// What a select the app knows says in its language: its title, its options'
+/// labels and which one is in force. The tab's card and the Command center
+/// both show it, and answer with the option as it came. The phone has the same
+/// rule for the cards of the agents (`shownCard`, `crates/server/web/app.js`).
+pub(crate) fn select_labels(
+    title: &str,
+    options: &[String],
+    cx: &App,
+) -> Option<(String, Vec<String>, Option<usize>)> {
+    review_labels(title, options, cx)
+        .or_else(|| trust_labels(title, options, cx))
+        .or_else(|| permission_labels(title, options, cx))
+}
+
+/// The subscription agents send plain English choices. Antigravity keeps
+/// the provider's order; Claude's all-edits grant has a distinct scope.
+fn permission_labels(
+    title: &str,
+    options: &[String],
+    cx: &App,
+) -> Option<(String, Vec<String>, Option<usize>)> {
+    let wire = |key| language::catalog().text("en", key);
+    let (before, after) = wire("session.permission.ask").split_once("{tool}")?;
+    let (role, rest) = title.split_once(before)?;
+    if !role.is_empty() && !role.ends_with(": ") {
+        return None;
+    }
+    let (tool, subject) = rest.split_once(after)?;
+    if tool.is_empty() || tool.contains('\n') || !(subject.is_empty() || subject.starts_with(' ')) {
+        return None;
+    }
+
+    let once = "session.permission.once";
+    let session = "session.permission.session";
+    let edits = "session.permission.edits";
+    let deny = "session.permission.deny";
+    let mut keys = match options.len() {
+        2 => vec![once, deny],
+        3 if options[1] == wire(edits) => vec![once, edits, deny],
+        3 => vec![once, session, deny],
+        _ => return None,
+    };
+    let mut labels = Vec::new();
+    for option in options {
+        let index = keys.iter().position(|key| option == wire(key))?;
+        labels.push(language::text(cx, keys.swap_remove(index)));
+    }
+    let question = language::text(cx, "session.permission.ask").replace("{tool}", tool);
+    Some((format!("{role}{question}{subject}"), labels, None))
 }
 
 /// Pi selects carry plain strings, not action IDs. Recognize only the known
@@ -621,9 +674,45 @@ fn review_labels(
     }
 }
 
+/// [`review_labels`] for the question of `agent-rpc`
+/// (`crates/pi-rpc/src/agents/trust.rs`) about a project's own settings.
+fn trust_labels(
+    title: &str,
+    options: &[String],
+    cx: &App,
+) -> Option<(String, Vec<String>, Option<usize>)> {
+    let wire = |key| language::catalog().text("en", key);
+    let choices = [
+        ["session.trust.yes", "session.trust.no"],
+        ["session.trust.open", "session.trust.do_not_open"],
+    ];
+    let known = |keys: &&[&'static str; 2]| options.iter().eq(keys.map(wire).iter());
+    let labels = choices.iter().find(known)?;
+    let (heading, folder) = title.split_once('\n')?;
+    // A role's name can come before it.
+    let (before, after) = wire("session.trust.asks").split_once("{agent}")?;
+    let (role, rest) = heading.split_once(before)?;
+    let (agent, rest) = rest.split_once(after)?;
+    let mut says = language::text(cx, "session.trust.asks");
+    if !rest.is_empty() {
+        let only = wire("session.trust.only").replace("{agent}", agent);
+        if rest.strip_prefix(' ') != Some(&only) {
+            return None;
+        }
+        says = format!("{says} {}", language::text(cx, "session.trust.only"));
+    }
+    Some((
+        format!("{role}{}\n{folder}", says.replace("{agent}", agent)),
+        labels.map(|key| language::text(cx, key)).into(),
+        None,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{checkbox_option, language, option_matches, review_labels, split_current};
+    use super::{
+        checkbox_option, language, option_matches, review_labels, split_current, trust_labels,
+    };
     use gpui_kit::TestAppContext;
 
     #[gpui::test]
@@ -670,6 +759,85 @@ mod tests {
             assert!(review_labels("Unrelated", &options, cx).is_none());
             language::use_for_test("en", cx);
             assert_eq!(review_labels(title, &options, cx).unwrap().1, options);
+        });
+    }
+
+    #[gpui::test]
+    fn the_question_of_trust_is_in_the_users_language(cx: &mut TestAppContext) {
+        let asks = "Trust this folder? It has its own Claude settings, which can run commands on this computer.\nC:\\repo";
+        let only = "Trust this folder? It has its own Antigravity settings, which can run commands on this computer. Antigravity can't leave them out, so it only opens if you trust the folder.\n/repo";
+        let leaves = ["Trust", "Don't trust"].map(String::from);
+        let opens = ["Trust and open", "Don't open"].map(String::from);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for (title, options, said, labels) in [
+                (asks, &leaves, "¿Confías en esta carpeta? Tiene sus propios ajustes de Claude, que pueden ejecutar comandos en este equipo.\nC:\\repo", ["Confiar", "No confiar"]),
+                (only, &opens, "¿Confías en esta carpeta? Tiene sus propios ajustes de Antigravity, que pueden ejecutar comandos en este equipo. Antigravity no puede dejarlos fuera, así que solo se abre si confías en la carpeta.\n/repo", ["Confiar y abrir", "No abrir"]),
+            ] {
+                // One of a role says whose it is first.
+                for role in ["", "explorer: "] {
+                    let title = format!("{role}{title}");
+                    language::use_for_test("en", cx);
+                    let same = Some((title.clone(), options.to_vec(), None));
+                    assert_eq!(trust_labels(&title, options, cx), same);
+                    language::use_for_test("es", cx);
+                    let (heading, shown, _) = trust_labels(&title, options, cx).unwrap();
+                    assert_eq!(heading, format!("{role}{said}"));
+                    assert_eq!(shown, labels);
+                }
+            }
+            assert_eq!(trust_labels("Trust?\n/repo", &leaves, cx), None);
+            assert_eq!(trust_labels(asks, &["Yes".into(), "No".into()], cx), None);
+        });
+    }
+
+    #[gpui::test]
+    fn subscription_permission_labels_follow_the_language_not_the_subject(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for (title, heading, options, labels) in [
+                (
+                    "explorer: Allow Bash? echo 'Allow once?'",
+                    "explorer: ¿Permitir Bash? echo 'Allow once?'",
+                    vec!["Allow once", "Deny"],
+                    vec!["Permitir una vez", "Denegar"],
+                ),
+                (
+                    "Allow Bash?",
+                    "¿Permitir Bash?",
+                    vec!["Allow once", "Allow for this session", "Deny"],
+                    vec![
+                        "Permitir una vez",
+                        "Permitir durante esta sesión",
+                        "Denegar",
+                    ],
+                ),
+                (
+                    "Allow Edit? /w/a.txt",
+                    "¿Permitir Edit? /w/a.txt",
+                    vec!["Allow once", "Allow all edits for this session", "Deny"],
+                    vec![
+                        "Permitir una vez",
+                        "Permitir todas las ediciones durante esta sesión",
+                        "Denegar",
+                    ],
+                ),
+            ] {
+                let options = options.into_iter().map(String::from).collect::<Vec<_>>();
+                language::use_for_test("es", cx);
+                let (shown, choices, current) = super::select_labels(title, &options, cx).unwrap();
+                assert_eq!(shown, heading);
+                assert_eq!(choices, labels);
+                assert_eq!(current, None);
+                assert!(super::select_labels("Pick one", &options, cx).is_none());
+                let other = ["Allow once", "Remember", "Deny"].map(String::from);
+                assert!(super::select_labels(title, &other, cx).is_none());
+                language::use_for_test("en", cx);
+                assert_eq!(
+                    super::select_labels(title, &options, cx),
+                    Some((title.into(), options, None))
+                );
+            }
         });
     }
 

@@ -31,7 +31,8 @@ use pi_rpc::desktop_rpc::{
     TelemetryToggle, ThreadItem, UpdateState, UsageLimit, UsageLimitScope, UsageRefresh,
     UsageResetAt, UsageStatsDay, UsageStatsModel, UsageStatsProvider, UsageStatsTotals,
     UsageStatsTruncated, UsageStatus, UsageWindow, VoiceDownload, VoiceInstallResult,
-    VoiceOkResult, VoiceStatus, VoiceTranscript, VoiceUpdate, WIDGET_KEY, decode_payload,
+    VoiceMicrophone, VoiceMicrophoneChoice, VoiceMicrophoneUpdate, VoiceOkResult, VoiceSettings,
+    VoiceSettingsChange, VoiceStatus, VoiceTranscript, VoiceUpdate, WIDGET_KEY, decode_payload,
     decode_widget,
 };
 use pi_rpc::{Response, UiMethod, UiRequest};
@@ -1345,7 +1346,7 @@ fn full_agent() -> DesktopAgent {
         active_tool: None,
         usage: DesktopAgentUsage {
             total: 15234,
-            cost: 0.0421,
+            cost: Some(0.0421),
             input: Some(12000),
             output: Some(3234),
             cache: Some(5000),
@@ -1533,6 +1534,30 @@ fn agent_entries_decode_model_usage_cost_and_breakdown() {
         "usage": { "total": 0, "cost": 0.0 },
     }));
     assert_eq!(no_model.model, None);
+}
+
+/// `null` is a cost nobody knows; one that is missing or wrong is refused.
+#[test]
+fn an_agents_cost_can_be_unknown() {
+    let list = |usage: Value| {
+        let agent = json!({ "id": "a1", "agent": "explore", "status": "completed",
+            "lastStep": "completed", "usage": usage });
+        let line = response_line("desktop-1", json!({ "agents": [agent] }));
+        record_response(decode_widget(&widget(&line)).unwrap().unwrap()).list_subagents()
+    };
+    let known = list(json!({ "total": 1, "cost": null })).unwrap();
+    assert_eq!(known.agents[0].usage.cost, None);
+    for wrong in [
+        json!({ "total": 1 }),
+        json!({ "total": 1, "cost": -0.5 }),
+        json!({ "total": 1, "cost": "cheap" }),
+    ] {
+        let refused = list(wrong.clone());
+        assert!(
+            matches!(refused, Err(DesktopRpcError::MalformedPayload(_))),
+            "{wrong}"
+        );
+    }
 }
 
 #[test]
@@ -2163,6 +2188,7 @@ fn voice_update_verifies_the_exact_event_name_and_carries_the_one_shot_transcrip
                 truncated: false,
             }),
             partial: None,
+            level: None,
         }
     );
 
@@ -2190,6 +2216,32 @@ fn voice_update_verifies_the_exact_event_name_and_carries_the_one_shot_transcrip
     assert_eq!(decoded.partial.as_deref(), Some("hola"));
     assert!(decoded.status.recording);
     assert_eq!(decoded.transcript, None);
+
+    // So does how loud the voice is, from 0 to 10; anything else is refused.
+    for (level, expected) in [
+        (json!(7), Some(7)),
+        (json!(0), Some(0)),
+        (json!(null), None),
+    ] {
+        let mut heard = voice_status_data();
+        heard["level"] = level;
+        let heard = record_event(
+            decode_widget(&widget(&event_line(7, "voice_update", heard)))
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(heard.voice_update().unwrap().level, expected);
+    }
+    for level in [json!(11), json!(-1), json!("7")] {
+        let mut heard = voice_status_data();
+        heard["level"] = level;
+        let heard = record_event(
+            decode_widget(&widget(&event_line(8, "voice_update", heard)))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(heard.voice_update().is_err());
+    }
 
     // An explicit null is absence, like the transcript's optional fields.
     let mut null_partial = voice_status_data();
@@ -2433,6 +2485,7 @@ fn full_provider() -> ProviderUsage {
                 UsageWindow {
                     label: "5h/week".into(),
                     used_percent: 42.5,
+                    unlimited: false,
                     window_seconds: 18000.0,
                     reset_at: UsageResetAt::At(1789200000000.0),
                     used: Some(76.5),
@@ -2441,6 +2494,7 @@ fn full_provider() -> ProviderUsage {
                 UsageWindow {
                     label: "48h/month".into(),
                     used_percent: 0.0,
+                    unlimited: false,
                     window_seconds: 172800.0,
                     reset_at: UsageResetAt::Null,
                     used: None,
@@ -2618,6 +2672,58 @@ fn subscription_usage_and_rate_limit_allow_empty_window_label() {
     .rate_limit()
     .unwrap();
     assert_eq!(event.snapshots, vec![provider]);
+}
+
+#[test]
+fn subscription_usage_accepts_an_unlimited_window_without_a_percentage() {
+    // `gentle-pi:usage-source/v1` projects an unlimited window as
+    // `{ unlimited: true }` and drops any numeric percentage for it, so a
+    // window without `usedPercent` is well formed exactly when it is
+    // unlimited. Refusing it rejected the whole record and blanked every
+    // provider in the panel.
+    let provider = single_usage_provider(json!({
+        "provider": "opencode-go",
+        "status": "ok",
+        "limits": [{
+            "name": "plan",
+            "limitReached": false,
+            "windows": [{
+                "label": "month",
+                "unlimited": true,
+                "windowSeconds": 2_592_000,
+                "resetAt": 1789200000000u64,
+            }],
+        }],
+    }));
+    assert_eq!(provider.limits.len(), 1);
+    let window = &provider.limits[0].windows[0];
+    assert_eq!(window.label, "month");
+    assert!(window.unlimited);
+    // The absent percentage reads as zero and the reset point is kept, so the
+    // row still renders its timing.
+    assert_eq!(window.used_percent, 0.0);
+    assert_eq!(window.reset_at, UsageResetAt::At(1789200000000.0));
+
+    // The exemption is the flag, not the missing percentage: a window that
+    // does not claim to be unlimited still has to carry one, and the flag
+    // stays a boolean.
+    for data in [
+        json!({ "provider": "x", "status": "ok", "limits": [{ "name": "n", "limitReached": false, "windows": [{ "label": "w", "unlimited": false, "windowSeconds": 60, "resetAt": null }] }] }),
+        json!({ "provider": "x", "status": "ok", "limits": [{ "name": "n", "limitReached": false, "windows": [{ "label": "w", "unlimited": "yes", "usedPercent": 10, "windowSeconds": 60, "resetAt": null }] }] }),
+    ] {
+        let response = record_response(
+            decode_widget(&widget(&response_line(
+                "desktop-1",
+                json!({ "providers": [data.clone()] }),
+            )))
+            .unwrap()
+            .unwrap(),
+        );
+        assert!(
+            response.subscription_usage().is_err(),
+            "{data} should not decode as subscription usage"
+        );
+    }
 }
 
 #[test]
@@ -5366,7 +5472,7 @@ fn capabilities_expose_the_profile_apply_method_and_event() {
 
 /// The `capabilities` methods of Gentle Shell 5.0.0 plus the telemetry and
 /// voice slices of upstream main, as the spec and a live backend list them.
-const MAIN_METHODS: [&str; 39] = [
+const MAIN_METHODS: [&str; 43] = [
     "capabilities",
     "get_snapshot",
     "get_config",
@@ -5384,6 +5490,10 @@ const MAIN_METHODS: [&str; 39] = [
     "voice_start",
     "voice_stop",
     "voice_cancel",
+    "voice_settings",
+    "voice_set_settings",
+    "voice_test_start",
+    "voice_test_stop",
     "apply_profile",
     "list_subagents",
     "cancel_subagent",
@@ -5446,13 +5556,17 @@ const RELEASE_4_8_EVENTS: [&str; 7] = [
     "profile_applied",
     "agents_update",
 ];
-const NEW_METHODS: [DesktopMethod; 25] = [
+const NEW_METHODS: [DesktopMethod; 29] = [
     DesktopMethod::GetJobOutput,
     DesktopMethod::VoiceStatus,
     DesktopMethod::VoiceInstall,
     DesktopMethod::VoiceStart,
     DesktopMethod::VoiceStop,
     DesktopMethod::VoiceCancel,
+    DesktopMethod::VoiceSettings,
+    DesktopMethod::VoiceSetSettings,
+    DesktopMethod::VoiceTestStart,
+    DesktopMethod::VoiceTestStop,
     DesktopMethod::GetSubagentThread,
     DesktopMethod::ListSessions,
     DesktopMethod::SwitchSession,
@@ -5631,6 +5745,7 @@ fn new_methods_with_required_params_only_come_from_their_typed_requests() {
         DesktopMethod::SetReviewMode,
         DesktopMethod::SetBackgroundSubagents,
         DesktopMethod::SetTelemetry,
+        DesktopMethod::VoiceSetSettings,
     ] {
         assert_eq!(
             DesktopRequest::new("desktop-1", method, json!({})),
@@ -5655,6 +5770,9 @@ fn new_methods_with_required_params_only_come_from_their_typed_requests() {
         DesktopMethod::GetAuthStatus,
         DesktopMethod::ReloadCredentials,
         DesktopMethod::GetTelemetry,
+        DesktopMethod::VoiceSettings,
+        DesktopMethod::VoiceTestStart,
+        DesktopMethod::VoiceTestStop,
     ] {
         let mut session = DesktopSession::new();
         let request = session.issue(method).unwrap();
@@ -6280,6 +6398,18 @@ fn snapshot_decodes_the_spec_session_sections() {
         .snapshot()
         .unwrap();
     assert_eq!(unbound.session, None);
+}
+
+/// The lists Claude and Antigravity left before 0.2.1 have no ids: Gentle Shell
+/// says them so when it goes on with the conversation.
+#[test]
+fn a_task_without_an_id_leaves_the_snapshot_readable() {
+    let mut sections = live_session_sections();
+    sections["todo"]["items"] = json!([{ "title": "Ship it", "state": "pending", "note": null }]);
+    let data = json!({ "schema": SCHEMA, "sequence": 4, "state": { "session": sections } });
+    let snapshot = ok_response(data).snapshot().unwrap();
+    let items = snapshot.session.unwrap().todo.unwrap().items;
+    assert_eq!(items[0].title, "Ship it");
 }
 
 #[test]
@@ -7818,6 +7948,119 @@ fn profile_binding_reads_clears_and_changes_decode_the_spec_shapes() {
     assert!(
         ok_response(json!({ "kind": "pinned", "profile": "fast", "origin": "session" }))
             .profile_binding()
+            .is_err()
+    );
+}
+
+// --- voice_settings, voice_set_settings and voice_microphone --------------
+
+fn voice_settings_data() -> Value {
+    json!({
+        "installed": true,
+        "microphone": { "id": "webcam", "name": "Webcam" },
+        "microphones": [{ "id": "headset", "name": "Headset", "default": true }],
+        "vocabulary": ["engram", "Vetácora"],
+        "vocabulary_limit": 100,
+    })
+}
+
+#[test]
+fn voice_settings_decode_the_choice_the_list_and_the_words() {
+    let settings = ok_response(voice_settings_data()).voice_settings().unwrap();
+    assert_eq!(
+        settings,
+        VoiceSettings {
+            installed: true,
+            microphone: Some(VoiceMicrophoneChoice {
+                id: "webcam".into(),
+                name: "Webcam".into(),
+            }),
+            microphones: Some(vec![VoiceMicrophone {
+                id: "headset".into(),
+                name: "Headset".into(),
+                is_default: true,
+            }]),
+            vocabulary: vec!["engram".into(), "Vetácora".into()],
+            vocabulary_limit: 100,
+        }
+    );
+    let mut unset = voice_settings_data();
+    unset["microphone"] = json!(null);
+    unset["microphones"] = json!(null);
+    let unset = ok_response(unset).voice_settings().unwrap();
+    assert_eq!((unset.microphone, unset.microphones), (None, None));
+    for (field, wrong) in [
+        ("microphone", json!({ "id": "webcam" })),
+        ("microphones", json!([{ "id": "a", "name": "b" }])),
+        ("vocabulary", json!([1])),
+        ("vocabulary", json!(null)),
+        ("vocabulary_limit", json!("100")),
+    ] {
+        let mut data = voice_settings_data();
+        data[field] = wrong;
+        assert!(ok_response(data).voice_settings().is_err(), "{field}");
+    }
+}
+
+#[test]
+fn a_voice_settings_change_sends_only_the_setting_it_names() {
+    for (change, params) in [
+        (
+            VoiceSettingsChange::Microphone(Some(VoiceMicrophoneChoice {
+                id: "webcam".into(),
+                name: "Webcam".into(),
+            })),
+            r#"{"microphone":{"id":"webcam","name":"Webcam"}}"#,
+        ),
+        (
+            VoiceSettingsChange::Microphone(None),
+            r#"{"microphone":null}"#,
+        ),
+        (
+            VoiceSettingsChange::Vocabulary(vec!["engram".into()]),
+            r#"{"vocabulary":["engram"]}"#,
+        ),
+    ] {
+        let mut session = DesktopSession::new();
+        let request = session.issue_voice_set_settings(&change).unwrap();
+        assert_eq!(
+            request.payload(),
+            payload("desktop-1", "voice_set_settings", params)
+        );
+    }
+}
+
+#[test]
+fn voice_microphone_events_carry_the_test_and_its_level() {
+    let event = json!({ "microphones": null, "testing": true, "level": 7, "error": null });
+    let update = some_event(1, "voice_microphone", event.clone())
+        .voice_microphone()
+        .unwrap();
+    assert_eq!(
+        update,
+        VoiceMicrophoneUpdate {
+            microphones: None,
+            testing: true,
+            level: 7,
+            error: None,
+        }
+    );
+    let mut failed = event.clone();
+    failed["error"] = json!("microphone_missing");
+    let failed = some_event(1, "voice_microphone", failed)
+        .voice_microphone()
+        .unwrap();
+    assert_eq!(failed.error.as_deref(), Some("microphone_missing"));
+    let mut loud = event.clone();
+    loud["level"] = json!(11);
+    assert!(
+        some_event(1, "voice_microphone", loud)
+            .voice_microphone()
+            .is_err()
+    );
+    assert!(
+        some_event(1, "voice_update", event)
+            .voice_microphone()
             .is_err()
     );
 }

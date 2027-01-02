@@ -106,7 +106,7 @@ fn avatar(status: &str, model: Option<&str>, size: f32) -> Div {
                 div()
                     .absolute()
                     .inset_0()
-                    .child(ui::ring_spinner(ui::petal(), px16(size))),
+                    .child(ui::ring_spinner(ui::accent_icon(), px16(size))),
             )
         })
         .child(match model.and_then(gentle_core::provider_brand::of) {
@@ -126,7 +126,7 @@ fn task_row(task: &TodoTask, index: usize) -> AnyElement {
             .xsmall()
             .text_color(ui::success())
             .into_any_element(),
-        "in_progress" => ui::ring_spinner(ui::petal(), px16(11.)).into_any_element(),
+        "in_progress" => ui::ring_spinner(ui::accent_icon(), px16(11.)).into_any_element(),
         "pending" => div()
             .size(px16(9.))
             .rounded_full()
@@ -176,7 +176,7 @@ fn task_row(task: &TodoTask, index: usize) -> AnyElement {
 fn step_row(step: Step) -> AnyElement {
     let running = step.status == ToolStatus::Running;
     let marker = match step.status {
-        ToolStatus::Running => ui::ring_spinner(ui::petal(), px16(11.)).into_any_element(),
+        ToolStatus::Running => ui::ring_spinner(ui::accent_icon(), px16(11.)).into_any_element(),
         ToolStatus::Failed => Icon::new(IconName::X)
             .xsmall()
             .text_color(ui::danger())
@@ -272,7 +272,7 @@ impl SessionView {
             None => language::text(cx, "session.todo.board_title"),
         };
         let marker = if busy {
-            ui::ring_spinner(ui::petal(), px16(13.)).into_any_element()
+            ui::ring_spinner(ui::accent_icon(), px16(13.)).into_any_element()
         } else if progress.finished() {
             Icon::new(IconName::Check)
                 .small()
@@ -291,7 +291,7 @@ impl SessionView {
             .turn_since()
             .filter(|_| busy)
             .map(|since| super::clock(since.elapsed()));
-        let helpers = self.helpers();
+        let helpers = self.newest_helpers();
         let marks = h_flex().flex_none().gap_0p5().children(
             helpers
                 .iter()
@@ -490,7 +490,7 @@ impl SessionView {
     /// Each helper with its mark, what it works on, its model and step, and
     /// how long it has run; a click opens its activity.
     fn board_agents(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let helpers = self.helpers();
+        let helpers = self.newest_helpers();
         if helpers.is_empty() {
             return None;
         }
@@ -528,7 +528,7 @@ impl SessionView {
             .label()
             .filter(|label| !label.trim().is_empty())
             .map_or_else(
-                || helper.agent().to_string(),
+                || helper.shown_agent(),
                 |label| gentle_core::text::first_line(label, 60),
             );
         // The model without its provider, then the step it is on.
@@ -619,7 +619,7 @@ impl SessionView {
             .map(|row| {
                 let id = row.id().to_string();
                 let marker = if row.is_running() {
-                    ui::ring_spinner(ui::petal(), px16(11.)).into_any_element()
+                    ui::ring_spinner(ui::accent_icon(), px16(11.)).into_any_element()
                 } else if row.failed() {
                     Icon::new(IconName::X)
                         .xsmall()

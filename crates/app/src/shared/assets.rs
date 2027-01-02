@@ -29,6 +29,7 @@ gpui_kit::assets::icon_assets!(
         OctagonX,
         Columns2,
         Rows2,
+        Rows3,
         GripHorizontal,
         Pencil,
         Bot,
@@ -53,6 +54,8 @@ gpui_kit::assets::icon_assets!(
         X,
         Zap,
         Paperclip,
+        // The Command center.
+        Radar,
         // Configuration → Agent UI.
         Shapes,
         // Configuration → Water reminder.
@@ -184,7 +187,11 @@ gpui_kit::assets::icon_assets!(
         Atom,
         Bug,
         Puzzle,
-        Cat
+        Cat,
+        // A workspace row's fold and +: see `workspace_row_icons_are_in_the_binary`.
+        ChevronDown,
+        ChevronRight,
+        Plus
     ]
 );
 
@@ -407,6 +414,31 @@ mod tests {
                 "{path} must be embedded for the voice states"
             );
         }
+    }
+
+    /// GPUI Kit's own set is read from the crate's folder in a debug build,
+    /// so a user who can't read it (another account, another computer) sees
+    /// none of it. A workspace row's fold and + are in the binary.
+    #[test]
+    fn workspace_row_icons_are_in_the_binary() {
+        use gpui_kit::assets::IconName;
+        for icon in [
+            IconName::ChevronDown,
+            IconName::ChevronRight,
+            IconName::Plus,
+        ] {
+            let path = icon.path();
+            assert!(
+                matches!(AppAssets.load(&path), Ok(Some(Cow::Borrowed(_)))),
+                "{path} is read from disk"
+            );
+        }
+    }
+
+    #[test]
+    fn minimal_view_icon_is_bundled() {
+        let path = gpui_kit::assets::IconName::Rows3.path();
+        assert!(AppAssets.load(&path).is_ok_and(|svg| svg.is_some()));
     }
 
     #[test]

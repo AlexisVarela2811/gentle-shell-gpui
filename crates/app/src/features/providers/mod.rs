@@ -1,13 +1,15 @@
 //! Providers: sign in to model providers (OAuth or API key) without a terminal.
 //! This file keeps the view's types and constructor; children add `impl`s.
 //! For a tab following another machine's session it signs in on that
-//! machine, with its own helper and credentials (`remote::open_login`).
+//! machine, with its own helper and credentials (`remote::open_login`). The
+//! user's own Claude and Antigravity are two more, with a sign-in of their own.
 
 use std::path::PathBuf;
 
 use gentle_core::backend::Backend;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
+use pi_rpc::remote::relay::Agent;
 use pi_rpc::{AuthPrompt, ProviderInfo};
 
 use crate::shared::language;
@@ -22,6 +24,9 @@ pub enum ProvidersEvent {
     /// Credentials changed; sessions should reload their models: this
     /// computer's (`None`), or those of the machine whose key it is.
     Changed(Option<String>),
+    /// Somebody signed in to Claude or Antigravity, or installed it, there:
+    /// only their models are others.
+    AgentChanged(Option<String>),
     /// Agents run in a backend: sign in there, in a terminal in this folder
     /// with this command typed (`gentle-shell`, then `/login`).
     Terminal(PathBuf, String),
@@ -40,6 +45,11 @@ pub(crate) struct OnMachine {
 
 struct Flow {
     provider: String,
+    /// The program that signs in, or is installed, when it is one of its own.
+    agent: Option<Agent>,
+    install: bool,
+    /// A code was given already.
+    answered: bool,
     log: Vec<String>,
     auth_url: Option<(String, Option<String>)>,
     device: Option<(String, String)>,
@@ -59,6 +69,13 @@ pub struct ProvidersView {
     pending_logout: Option<ProviderInfo>,
     helper: Option<login::Helper>,
     error: Option<String>,
+    /// Why the list has only some.
+    notice: Option<String>,
+    /// What to sign in to, or install, as soon as the list is there.
+    start: Option<Agent>,
+    /// It was opened for that, from a conversation, which is where the person
+    /// goes back to.
+    straight: bool,
     providers: Vec<ProviderInfo>,
     filter: Entity<InputState>,
     answer: Entity<InputState>,
@@ -115,10 +132,12 @@ impl ProvidersView {
 
     /// For a tab following a session of `machine`: its providers, signed
     /// in and out there (`logout`: `Some(true)` for `/logout`, `Some(false)`
-    /// for `/login`, `None` for the screen itself).
+    /// for `/login`, `None` for the screen itself); `start` as for
+    /// [`Self::starting`].
     pub(crate) fn for_machine(
         machine: OnMachine,
         logout: Option<bool>,
+        start: Option<Agent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -127,9 +146,16 @@ impl ProvidersView {
             Some(false) => Mode::Login,
             Some(true) => Mode::Logout,
         };
-        let mut this = Self::blank(mode, window, cx);
+        let mut this = Self::blank(mode, window, cx).starting(start);
         this.start_on_machine(machine, window, cx);
         this
+    }
+
+    /// It goes straight to sign in to `agent`, or to install it.
+    pub(crate) fn starting(mut self, agent: Option<Agent>) -> Self {
+        self.start = agent;
+        self.straight = agent.is_some();
+        self
     }
 
     /// The other machine it signs in on, when it does.
@@ -195,6 +221,9 @@ impl ProvidersView {
             pending_logout: None,
             helper: None,
             error: None,
+            notice: None,
+            start: None,
+            straight: false,
             providers: Vec::new(),
             filter,
             answer,

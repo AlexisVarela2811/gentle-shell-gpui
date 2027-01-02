@@ -98,6 +98,16 @@ pub(super) fn host(window: &Window) -> Result<Host, String> {
 }
 
 impl NativeView {
+    pub(super) fn popup_focused(&self) -> bool {
+        // SAFETY: this just queries the foreground HWND, without dereferencing it.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == self.popup }
+    }
+
+    pub(super) fn screen_rect(&self) -> Option<[f64; 4]> {
+        let (x, y, w, h, visible) = self.placed?;
+        visible.then_some([x.into(), y.into(), w.into(), h.into()])
+    }
+
     /// Pumps the thread's messages until WebView2 is ready
     /// (`webview2_com::wait_with_pump`), so it must run outside any GPUI
     /// update: GPUI's window procedure re-enters and would panic.
@@ -235,6 +245,13 @@ impl NativeView {
         }
     }
 
+    /// The color behind the page.
+    pub(super) fn set_background(&self, color: (u8, u8, u8, u8)) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.set_background_color(color);
+        }
+    }
+
     pub(super) fn evaluate(&self, script: &str) {
         if let Some(webview) = &self.webview {
             let _ = webview.evaluate_script(script);
@@ -326,7 +343,7 @@ impl Drop for NativeView {
 
 /// The page lives in its own native window here, which gives the keyboard
 /// back when the app's window is clicked.
-pub(super) fn reclaim_keyboard(_window: &Window) {}
+pub(super) fn reclaim_keyboard(_window: &mut Window, _cx: &mut gpui_kit::App) {}
 
 /// Everything written to `stream`, from the start.
 fn read_stream(stream: &windows::Win32::System::Com::IStream) -> Result<Vec<u8>, String> {

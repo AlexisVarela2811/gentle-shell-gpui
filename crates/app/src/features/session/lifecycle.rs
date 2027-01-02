@@ -2,6 +2,7 @@
 //! conversation (now or once the turn ends), resuming a saved session and
 //! the conversation state a fresh start or switch resets.
 
+use std::hash::{BuildHasher as _, RandomState};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -13,12 +14,16 @@ use gpui_kit::*;
 use pi_rpc::PiProcess;
 
 use pi_rpc::desktop_rpc::DesktopMethod;
+use pi_rpc::extensions::RELOAD_MODELS;
 
-use super::SessionView;
+use super::command_center::Refused;
+use super::rpc::UNSEEN_TURN_CHECK;
+use super::state::desktop::Step;
 use super::state::desktop::permission::Report;
-use super::state::{BackendStatus, Link, Preload, Preloaded, Provisional};
+use super::state::{BackendStatus, Link, ModelsReload, Preload, Preloaded, Provisional};
 use super::view;
 use super::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport};
+use super::{SessionEvent, SessionView, attachments};
 use crate::shared::language;
 use gentle_core::remote_machines::{ServerTrouble, local_agent_error};
 use gentle_core::transcript::{NoticeLevel, Transcript};
@@ -96,7 +101,12 @@ impl SessionView {
         if !self.backend.started || self.asleep {
             return;
         }
-        if self.transcript.items.is_empty() {
+        // Another agent reads none of Gentle Shell's, but lists its models.
+        if self.agent.is_some() {
+            self.refresh_models(cx);
+            return;
+        }
+        if self.transcript.items.is_empty() && !self.in_turn() {
             self.start(window, cx);
         } else {
             let waiting = language::text(cx, "session.lifecycle.reload_models");
@@ -139,6 +149,88 @@ impl SessionView {
         }
     }
 
+    /// The model picker opened: the agent reads its `models.json` again, as
+    /// Pi's own `/model` does, and the list follows. Until then, and with an
+    /// agent that can't, the picker shows the last list.
+    pub(super) fn want_models_reload(&mut self, cx: &mut Context<Self>) {
+        match &mut self.models.reload {
+            ModelsReload::Asked { again, .. } => *again = true,
+            reload => *reload = ModelsReload::Wanted,
+        }
+        self.sync_models_reload(cx);
+    }
+
+    /// Ask for the reload the open picker wants, once the agent seems idle.
+    /// Pi rebuilds its providers from the file: a turn whose provider was
+    /// renamed there would fail at its next request, and another client's can
+    /// start unseen. So only the command of the app's extension is asked,
+    /// which looks and reads in the agent itself; never `reload_credentials`,
+    /// which reads in a turn too.
+    pub(super) fn sync_models_reload(&mut self, cx: &mut Context<Self>) {
+        if self.models.reload != ModelsReload::Wanted || !self.asks_on_its_own() {
+            return;
+        }
+        if !self.live.model_picker {
+            self.models.reload = ModelsReload::Idle;
+            return;
+        }
+        // Until this agent listed its commands they are the last one's, and
+        // one without the command would take it for a message.
+        if self.busy() || self.usage.compacting || self.desktop.step() == Step::Idle {
+            return;
+        }
+        let command = RELOAD_MODELS.trim_start_matches('/');
+        if !self.commands.iter().any(|(name, _)| name == command) {
+            self.models.reload = ModelsReload::Idle;
+            return;
+        }
+        let id = RandomState::new().hash_one(());
+        self.models.reload = ModelsReload::Asked { id, again: false };
+        // Its widget says how it went.
+        self.run_extension_command(
+            format!("{RELOAD_MODELS} {id}"),
+            cx,
+            move |result, this, cx| {
+                if result.is_err() {
+                    this.models_reload_answered(id, "failed", cx);
+                }
+            },
+        );
+    }
+
+    /// What the agent said of the reload `id`: read the list again. One that
+    /// failed leaves the list as it was, and the tab running. A `busy` agent
+    /// is asked again: at the end of the turn, or shortly if the tab sees none.
+    pub(super) fn models_reload_answered(&mut self, id: u64, result: &str, cx: &mut Context<Self>) {
+        let asked = move |this: &Self| match this.models.reload {
+            ModelsReload::Asked { id: asked, again } if asked == id => Some(again),
+            _ => None,
+        };
+        let Some(again) = asked(self) else {
+            return;
+        };
+        if result == "busy" {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(UNSEEN_TURN_CHECK).await;
+                let _ = this.update(cx, |this, cx| {
+                    if asked(this).is_some() {
+                        this.models.reload = ModelsReload::Wanted;
+                        this.sync_models_reload(cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        self.models.reload = match again {
+            true => ModelsReload::Wanted,
+            false => ModelsReload::Idle,
+        };
+        if result == "reloaded" {
+            self.refresh_models(cx);
+        }
+    }
+
     /// Start again a tab whose backend never came up (gentle-shell missing
     /// or broken, then fixed by onboarding; its folder back). Running and
     /// unstarted tabs are left alone; a backend that exited before any
@@ -174,8 +266,13 @@ impl SessionView {
         }
     }
 
-    /// Restart the backend in another folder; the conversation starts fresh.
+    /// Restart the backend in another folder; the conversation starts fresh,
+    /// and a message that waited for the old one comes back. A tab that follows
+    /// another machine's session goes on with it.
     pub fn change_cwd(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote.is_none() {
+            self.give_back_moved(cx);
+        }
         self.paths = std::sync::Arc::new(super::view::PathLookup::new(cwd.clone()));
         self.cwd = cwd;
         // A conversation still waiting to be resumed belongs to the old folder.
@@ -194,8 +291,9 @@ impl SessionView {
     /// backend). A tab in the middle of a turn switches when the turn ends.
     pub fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A tab not started yet starts on the new version anyway, and one
-        // asleep has no agent to move: its next wake starts the new one.
-        if !self.backend.started || self.asleep {
+        // asleep has no agent to move: its next wake starts the new one. The
+        // update isn't another agent's.
+        if !self.backend.started || self.asleep || self.agent.is_some() {
             return;
         }
         let waiting = language::text(cx, "session.lifecycle.updated");
@@ -314,7 +412,7 @@ impl SessionView {
     /// `/reload`: a fresh backend on the same conversation (picks up new
     /// extensions and settings); mid-turn it waits for the turn to end.
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.transcript.running || !self.extension.dialogs.is_empty() {
+        if self.in_turn() || !self.extension.dialogs.is_empty() {
             self.backend.restart_pending = true;
             let note = language::text(cx, "session.lifecycle.reload");
             self.note(note, cx);
@@ -340,7 +438,9 @@ impl SessionView {
             self.permission
                 .set_permission_mode(self.desktop.session(), wire_mode, Some(true));
         match mode_action(applied.report.as_ref()) {
-            ModeAction::Legacy if !self.is_remote() => self.legacy_choose_mode(mode, window, cx),
+            ModeAction::Legacy if !self.is_remote() && self.agent.is_none() => {
+                self.legacy_choose_mode(mode, window, cx)
+            }
             _ => self.apply_permission(applied, cx),
         }
     }
@@ -370,7 +470,7 @@ impl SessionView {
         }
         if !self.backend.started {
             // A tab not started yet starts in the saved mode anyway.
-        } else if self.transcript.items.is_empty() {
+        } else if self.transcript.items.is_empty() && !self.in_turn() {
             self.start(window, cx);
         } else {
             let waiting = mode_switch(cx, mode);
@@ -413,13 +513,27 @@ impl SessionView {
     /// Restart the backend on the same conversation now, or, mid-turn or with
     /// a dialog open, once that settles (`waiting` tells the user).
     fn restart_when_idle(&mut self, waiting: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.transcript.running || !self.extension.dialogs.is_empty() {
+        if self.in_turn() || !self.extension.dialogs.is_empty() {
             self.backend.restart_pending = true;
             self.transcript.notice(NoticeLevel::Info, waiting.into());
             cx.notify();
         } else {
             self.restart_backend(window, cx);
         }
+    }
+
+    /// Restart the backend if it waits for a turn or a dialog that is over;
+    /// whether it did.
+    pub(super) fn restart_if_due(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let due = self.restart_due();
+        if due {
+            self.restart_backend(window, cx);
+        }
+        due
+    }
+
+    pub(super) fn restart_due(&self) -> bool {
+        self.backend.restart_pending && !self.in_turn() && self.extension.dialogs.is_empty()
     }
 
     pub(super) fn restart_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -441,7 +555,11 @@ impl SessionView {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.remote.is_none() && crate::features::onboarding::setup_running(cx) {
+        // Setup installs Gentle Shell: another agent doesn't wait for it.
+        if self.remote.is_none()
+            && self.agent.is_none()
+            && crate::features::onboarding::setup_running(cx)
+        {
             self.start_after_setup(window, cx);
             return;
         }
@@ -453,9 +571,17 @@ impl SessionView {
         self.backend.after_setup = false;
         self._after_setup = Task::ready(());
         self.shutdown_backend();
+        // A process of the tab's own ends here; a server's session is
+        // attached again, and its snapshot tells what it got.
+        if self.process().is_some() {
+            self.give_back_held(cx);
+        }
+        self.shown_attachment = None;
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
+        self.backend.opening = false;
+        self.identity.backend_gone();
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
         self.reconnecting = false;
@@ -470,6 +596,7 @@ impl SessionView {
         self.backend.version = None;
         self.backend.startup = crate::features::diagnostics::StartupClock::start();
         self.models.loaded = false;
+        self.models.reload = ModelsReload::Idle;
         // This tab now has a backend of its own to ask: the previous one's
         // Desktop answers and event numbering are gone.
         self.desktop.reset();
@@ -480,9 +607,11 @@ impl SessionView {
         self.expanded.clear();
         self.live = view::Live::default();
         self.extension.dialogs.clear();
+        self.extension.asked_before.clear();
         self.extension.statuses.clear();
         self.extension.widgets.clear();
         self.activity.agents = None;
+        self.activity.run_agents = Default::default();
         self.activity.jobs.clear();
         self.activity.job_commands.clear();
         self.activity.phase = None;
@@ -503,6 +632,7 @@ impl SessionView {
         // resume for when the folder is back, never resuming it elsewhere.
         if !self.cwd.is_dir() {
             self.backend.status = BackendStatus::FolderMissing;
+            self.give_back_held(cx);
             self.models.provisional = Provisional::Off;
             self._provisional = Task::ready(());
             // The replaced backend's events (its exit) no longer reach the tab.
@@ -548,6 +678,7 @@ impl SessionView {
         // The backend chosen when the tab first started: a restart resumes
         // its conversation there, wherever new tabs go now.
         let runs_on = self.runs_on.clone();
+        let agent = self.agent;
         let served = self.served.clone();
         let attach = std::mem::take(&mut self.attach_served);
         let title = cwd
@@ -572,7 +703,9 @@ impl SessionView {
             if here && let Err(why) = this_machine_up(&this, cx).await {
                 let _ = this.update(cx, |this, cx| {
                     this.backend.status = BackendStatus::Failed(why);
+                    this.give_back_held(cx);
                     this.backend.launching_session = None;
+                    this.sync_chrome(cx);
                     cx.notify();
                 });
                 return;
@@ -590,7 +723,13 @@ impl SessionView {
                     // holds (asked before the distro's first agent).
                     let mut env = env;
                     env.extend(crate::features::backend::engram::launch_env(&runs_on));
-                    let spec = crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
+                    // Another agent is its server's to find and start.
+                    let spec = match agent {
+                        Some(_) => None,
+                        None => Some(crate::features::backend::launch_spec(
+                            &runs_on, &cwd, &env, &files,
+                        )?),
+                    };
                     let resolved = std::time::Instant::now();
                     // A conversation listed from this computer's view of the
                     // backend's home reads there as the backend's path.
@@ -604,12 +743,14 @@ impl SessionView {
                     anyhow::Ok((spec, runs_on, resume, resolved, launch))
                 })
                 .await;
-            let (mut spec, runs_on, resume, resolved, launch) = match built {
+            let (spec, runs_on, resume, resolved, launch) = match built {
                 Ok(built) => built,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
+                        this.give_back_held(cx);
                         this.backend.launching_session = None;
+                        this.sync_chrome(cx);
                         cx.notify();
                     });
                     return;
@@ -625,15 +766,9 @@ impl SessionView {
             }
             let started = match launch {
                 Some(launch) => {
-                    let asked = this.update(cx, |_, cx| {
-                        crate::features::remote::start_here(
-                            served.as_deref(),
-                            attach,
-                            &folder,
-                            &launch,
-                            resume.as_deref(),
-                            cx,
-                        )
+                    let asked = this.update(cx, |this, cx| {
+                        let resume = resume.as_deref();
+                        this.open_here(served.as_deref(), attach, &folder, &launch, resume, cx)
                     });
                     let started = match asked {
                         Err(_) => return,
@@ -651,7 +786,9 @@ impl SessionView {
                         Err(why) => {
                             let _ = this.update(cx, |this, cx| {
                                 this.backend.status = BackendStatus::Failed(why);
+                                this.give_back_held(cx);
                                 this.backend.launching_session = None;
+                                this.sync_chrome(cx);
                                 cx.notify();
                             });
                             return;
@@ -659,6 +796,7 @@ impl SessionView {
                     };
                     let followed = this.update(cx, |this, cx| {
                         this.served = Some(id.clone());
+                        this.backend.opening = false;
                         crate::features::remote::follow(
                             &crate::features::remote::SessionRef {
                                 machine: gentle_core::remote_machines::THIS_MACHINE.into(),
@@ -677,6 +815,11 @@ impl SessionView {
                     }
                 }
                 None => {
+                    // Only a WSL distro's or a container's agent comes here,
+                    // which is always Gentle Shell.
+                    let Some(mut spec) = spec.clone() else {
+                        return;
+                    };
                     if let Some(path) = &resume {
                         spec.args.push("--session".into());
                         spec.args.push(path.clone());
@@ -693,7 +836,9 @@ impl SessionView {
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
+                        this.give_back_held(cx);
                         this.backend.launching_session = None;
+                        this.sync_chrome(cx);
                         cx.notify();
                     });
                     return;
@@ -705,7 +850,7 @@ impl SessionView {
             let probe = {
                 let runs_on = runs_on.clone();
                 cx.background_executor()
-                    .spawn(async move { crate::features::backend::shell_version(&runs_on, &spec) })
+                    .spawn(async move { crate::features::backend::shell_version(&runs_on, &spec?) })
             };
             let ok = this.update(cx, |this, cx| {
                 this.backend.status = BackendStatus::Ready(link);
@@ -740,6 +885,28 @@ impl SessionView {
         cx.notify();
     }
 
+    /// Ask this computer's server for its agent
+    /// ([`crate::features::remote::start_here`]).
+    pub(crate) fn open_here(
+        &mut self,
+        served: Option<&str>,
+        attach: bool,
+        folder: &str,
+        launch: &pi_rpc::remote::relay::Launch,
+        resume: Option<&str>,
+        cx: &mut App,
+    ) -> Result<async_channel::Receiver<Result<String, String>>, String> {
+        let asked = crate::features::remote::start_here(served, attach, folder, launch, resume, cx);
+        self.backend.opening = asked.is_ok();
+        asked
+    }
+
+    /// Whether its agent may already run in this computer's server, in a
+    /// session not known here yet: nobody could end it there.
+    pub(crate) fn opening_here(&self) -> bool {
+        self.backend.opening && matches!(self.backend.status, BackendStatus::Starting)
+    }
+
     pub(super) fn workspace_linked(&mut self, cx: &mut Context<Self>) {
         // The server already asked for state and messages. A loss before
         // its snapshot would fail any requests we sent now, including a
@@ -751,17 +918,95 @@ impl SessionView {
         }
         self.sync_genui_mode(cx);
         self.refresh_state(cx);
-        self.run_pending_actions(cx);
+        let waiting = self.backend.pending_prompt.as_ref();
+        if waiting.is_some_and(|message| !message.attached.images.is_empty()) {
+            // The state asked for says whether its model takes them, and then
+            // the message goes.
+            self.open_pending_session(cx);
+        } else {
+            self.run_pending_actions(cx);
+        }
     }
 
-    pub(super) fn run_pending_actions(&mut self, cx: &mut Context<Self>) {
+    fn open_pending_session(&mut self, cx: &mut Context<Self>) {
         // Kept until the switch lands, so the window saves this
         // path rather than the blank session it replaces.
         if let Some(path) = self.backend.pending_session.clone() {
             self.open_session(path, cx);
         }
-        if let Some(prompt) = self.backend.pending_prompt.take() {
-            self.run_text(prompt, cx);
+    }
+
+    pub(super) fn run_pending_actions(&mut self, cx: &mut Context<Self>) {
+        self.open_pending_session(cx);
+        self.run_pending_prompt(cx);
+    }
+
+    /// Send the message that waits, now that its agent can get it. Its files
+    /// are looked for first, off the UI thread, and it goes on waiting. So does
+    /// one with images while a session is resumed: its model decides, and its
+    /// state, asked for then, comes here again.
+    pub(super) fn run_pending_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = &self.backend.pending_prompt else {
+            return;
+        };
+        if !message.attached.images.is_empty() && self.backend.pending_session.is_some() {
+            return;
+        }
+        let (id, files) = (message.id, message.attached.files.clone());
+        if files.is_empty() {
+            self.deliver(id, None, cx);
+            return;
+        }
+        let check = cx
+            .background_executor()
+            .spawn(async move { attachments::missing_files(&files, |path| path.is_file()) });
+        cx.spawn(async move |this, cx| {
+            let gone = check.await;
+            let _ = this.update(cx, |this, cx| {
+                // Lost meanwhile, it goes once it is back.
+                let lost = this.awaiting_workspace_snapshot || this.reconnecting;
+                if this.stopped() {
+                    let why = language::text(cx, "command_center.refused.stopped");
+                    this.deliver(id, Some(why), cx);
+                } else if this.link().is_some() && !lost {
+                    this.deliver(id, gone, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Send the message `id`, if it is still the one that waits. It goes back
+    /// when `not` says why it can't, when the tab went on to another
+    /// conversation than the one it is for, and when it is unfit for the agent
+    /// now that it is known. While an edit of a queued message waits it stays:
+    /// it goes behind those queued again, once the edit ends. While the turn is
+    /// being stopped too: the stop would take it along.
+    pub(super) fn deliver(&mut self, id: u64, not: Option<String>, cx: &mut Context<Self>) {
+        if not.is_none() && (self.edit_waiting() || self.live.stopping.is_some()) {
+            return;
+        }
+        let moved = self.conversation() != self.backend.prompt_for;
+        let waiting = &mut self.backend.pending_prompt;
+        let Some(message) = waiting.take_if(|message| message.id == id) else {
+            return;
+        };
+        let moved = moved.then(|| language::text(cx, "command_center.moved"));
+        match not.or(moved).or_else(|| self.unfit(&message, cx)) {
+            Some(why) => cx.emit(SessionEvent::Settled {
+                message,
+                refused: Some(Refused::Unfit(why)),
+            }),
+            None => self.run_from_outside(message, cx),
+        }
+        cx.notify();
+    }
+
+    /// Give back the message that waits: its conversation isn't the tab's now.
+    pub(super) fn give_back_moved(&mut self, cx: &mut Context<Self>) {
+        if let Some(message) = &self.backend.pending_prompt {
+            let (id, why) = (message.id, language::text(cx, "command_center.moved"));
+            self.deliver(id, Some(why), cx);
         }
     }
 
@@ -772,6 +1017,7 @@ impl SessionView {
             return;
         };
         self.reconnecting = false;
+        self.remote_shown = None;
         self._io = Task::ready(());
         match crate::features::remote::follow(&at, cx) {
             Ok((session, rx)) => {
@@ -780,7 +1026,10 @@ impl SessionView {
                     apply_incoming(&this, &rx, cx).await;
                 });
             }
-            Err(error) => self.backend.status = BackendStatus::Failed(error),
+            Err(error) => {
+                self.backend.status = BackendStatus::Failed(error);
+                self.give_back_held(cx);
+            }
         }
         self.sync_chrome(cx);
         cx.notify();
@@ -794,7 +1043,8 @@ impl SessionView {
     /// this computer reads for the tab's backend counts (`backend::
     /// agent_settings`); display only, never sent to the agent.
     fn read_provisional_model(&mut self, cx: &mut Context<Self>) {
-        if self.models.current.is_some() {
+        // That default is Gentle Shell's, not another agent's.
+        if self.models.current.is_some() || self.agent.is_some() {
             self.models.provisional = Provisional::Off;
             self._provisional = Task::ready(());
             return;
@@ -873,6 +1123,8 @@ impl SessionView {
             seeded: self.prompt_history.clone(),
         });
         self.backend.startup.file_shown();
+        // A tab in the background isn't drawn, which would do it.
+        self.sync_view(cx);
         cx.notify();
     }
 
@@ -913,6 +1165,8 @@ impl SessionView {
 
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
+        self.conversation_read = false;
+        self.interrupted = false;
         self.history.clear();
         self.transcript = Transcript::default();
         self.backend.preload = Preload::Off;
@@ -924,6 +1178,7 @@ impl SessionView {
         self.session_name = None;
         self.restored_title = None;
         self.activity.agents = None;
+        self.activity.run_agents = Default::default();
         self.live = view::Live::default();
         self.capture = None;
         self.usage.reset_session_stats();
@@ -944,10 +1199,60 @@ impl SessionView {
         let (process, rx) = PiProcess::spawn(spec).expect("the stand-in backend starts");
         // Never the real one when it is first drawn.
         self.backend.started = true;
+        // A process of the tab's own, as a custom command's.
+        self.runs_on
+            .get_or_insert(gentle_core::backend::Backend::Command { prefix: Vec::new() });
         self.backend.status = BackendStatus::Ready(Link::Local(process));
+        self.run_pending_actions(cx);
         self._io = cx.spawn_in(window, async move |this, cx| {
             apply_incoming(&this, &rx, cx).await;
         });
+    }
+
+    /// Follow `served`, listed by this machine's server, as this tab's
+    /// session: its stand-in process goes.
+    #[cfg(all(test, unix))]
+    pub(crate) fn follow_stand_in(
+        &mut self,
+        served: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = crate::features::remote::SessionRef {
+            machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+            machine_name: "This machine".into(),
+            session: served.into(),
+            title: served.into(),
+        };
+        let (session, rx) = crate::features::remote::follow(&at, cx).unwrap();
+        self.served = Some(served.into());
+        self.backend.status = BackendStatus::Ready(Link::Remote(session));
+        self._io = cx.spawn_in(window, async move |this, cx| {
+            apply_incoming(&this, &rx, cx).await;
+        });
+    }
+
+    /// Ask the stand-in backend what a real one is asked once it is up.
+    #[cfg(all(test, unix))]
+    pub(crate) fn ask_stand_in(&mut self, cx: &mut Context<Self>) {
+        self.refresh_state(cx);
+    }
+
+    /// Write `mark` to the stand-in backend, the way answers go: whatever was
+    /// sent before reaches it first. False when nothing reads it any more.
+    #[cfg(all(test, unix))]
+    pub(crate) fn mark(&self, mark: &str) -> bool {
+        let answer = pi_rpc::UiAnswer::Value(String::new());
+        self.link()
+            .is_some_and(|link| link.respond_ui(mark, answer).is_ok())
+    }
+
+    /// Its model is `name`, which takes no images.
+    #[cfg(all(test, unix))]
+    pub(crate) fn takes_no_images(&mut self, name: &str) {
+        let model =
+            serde_json::json!({"provider": "p", "id": name, "name": name, "input": ["text"]});
+        self.models.current = super::state::ModelInfo::parse(&model);
     }
 }
 
@@ -1086,7 +1391,7 @@ enum ModeAction {
     /// The peer does not offer the live switch: keep the legacy save+restart
     /// path once.
     Legacy,
-    /// A failure (or a second in-flight selection): report, never fall back.
+    /// A failure: report, never fall back.
     Report,
 }
 
@@ -1125,9 +1430,10 @@ mod tests {
             ["docker", "exec", "-i", "workspace"],
         ] {
             let launch = prefix.map(str::to_string);
-            let spec =
-                pi_rpc::remote_backend(&launch, None, &[], |file| Some(file.display().to_string()))
-                    .unwrap();
+            let spec = pi_rpc::remote_backend(&launch, None, None, &[], |file| {
+                Some(file.display().to_string())
+            })
+            .unwrap();
             let child = super::direct_agent_spec(&spec);
             let owner = "GENTLE_SHELL_GPUI_GIT_OWNER=1";
             assert!(!spec.args.iter().any(|arg| arg == owner));
@@ -1148,6 +1454,14 @@ mod tests {
             );
             assert_eq!(vars.iter().filter(|arg| *arg == owner).count(), 1);
         }
+        // gentle-ai's managed install names no `gentle-shell`.
+        let managed = crate::features::backend::managed_at("/i");
+        let launch = ["wsl.exe".to_string()];
+        let spec = pi_rpc::remote_backend(&launch, Some(&managed), None, &[], |_| None).unwrap();
+        let child = super::direct_agent_spec(&spec);
+        let at = |wanted: &str| child.args.iter().position(|arg| arg == wanted).unwrap();
+        assert!(at("env") < at("GENTLE_SHELL_GPUI_GIT_OWNER=1"));
+        assert!(at("GENTLE_SHELL_GPUI_GIT_OWNER=1") < at("/i/runtime/node/bin/node"));
     }
 
     fn reloaded(reloaded: bool, aborted: bool) -> ReadOutcome {

@@ -51,7 +51,11 @@ impl MemoryView {
         }
         let shown = self.unavailable.is_none();
         let here = language::text(cx, "memory.machines.this_computer");
-        std::iter::once((None, here, shown && !self.folder.is_remote()))
+        // Also while read through another of this computer's addresses.
+        let reads_here = self.folder.machine().is_none_or(|machine| {
+            crate::features::remote::is_this_computer(machine.fingerprint(), cx)
+        });
+        std::iter::once((None, here, shown && reads_here))
             .chain(machines.into_iter().map(|machine| {
                 let current = shown
                     && self
@@ -484,7 +488,7 @@ impl Render for MemoryView {
                         d.child(self.project_picker(cx))
                     })
                     .when(self.loading, |d| {
-                        d.child(Spinner::new().small().color(ui::accent()))
+                        d.child(Spinner::new().small().color(ui::accent_icon()))
                     })
                     .child(
                         ActionButton::new("memory-close")
@@ -868,6 +872,142 @@ mod tests {
             );
             assert!(view.items.is_empty());
         });
+    }
+
+    /// What This project shows on this computer, read in a copy of this test
+    /// binary with Engram asked at `port` and `program` as its `engram`: the
+    /// error, or nothing when it is empty without one.
+    #[cfg(unix)]
+    fn read_here(cx: &mut TestAppContext, test: &str, port: u16, program: &str) -> Option<String> {
+        use super::super::client::tests::CHILD;
+        const SHOWS: &str = "the panel shows: ";
+        if std::env::var_os(CHILD).is_some() {
+            init(cx);
+            let folder = crate::features::backend::Folder::here(std::env::temp_dir());
+            let (memory, cx) = loaded(cx, folder);
+            memory.read_with(cx, |view, _| {
+                assert!(!view.loading && view.items.is_empty());
+                println!("{SHOWS}{}", view.error.as_deref().unwrap_or_default());
+            });
+            return None;
+        }
+        let home = crate::TestDir::new();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("features::memory::view::tests::{test}"),
+                "--exact",
+                "--nocapture",
+            ])
+            .envs([
+                (CHILD, "1"),
+                ("HOME", &home.0.to_string_lossy()),
+                ("ENGRAM_URL", &format!("http://127.0.0.1:{port}")),
+                ("ENGRAM_BIN", program),
+            ])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        let shown = said.lines().find_map(|line| line.split_once(SHOWS));
+        let (_, shown) = shown.unwrap_or_else(|| {
+            panic!("{said}{}", String::from_utf8_lossy(&output.stderr));
+        });
+        Some(shown.to_string())
+    }
+
+    /// S14: this computer's Engram that can't be read says why, as another
+    /// machine's does.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn this_computers_engram_failing_shows_why(cx: &mut TestAppContext) {
+        use super::super::client::tests::{not_engram, nothing_listening};
+        use std::os::unix::fs::PermissionsExt as _;
+        let test = "this_computers_engram_failing_shows_why";
+        let folder = crate::TestDir::new();
+        let engram = folder.0.join("engram");
+        std::fs::write(&engram, "#!/bin/sh\necho engram 3.9.0\n").unwrap();
+        std::fs::set_permissions(&engram, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let engram = engram.to_string_lossy();
+        for (port, why) in [
+            (nothing_listening(), "Engram is not running."),
+            (not_engram(), "Engram didn't answer: "),
+        ] {
+            let Some(shown) = read_here(cx, test, port, &engram) else {
+                return;
+            };
+            assert!(shown.starts_with(why), "{shown:?}");
+        }
+    }
+
+    /// A computer that never had Engram has nothing remembered, and nothing
+    /// wrong.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_computer_without_engram_shows_no_error(cx: &mut TestAppContext) {
+        let test = "a_computer_without_engram_shows_no_error";
+        let port = super::super::client::tests::nothing_listening();
+        let shown = read_here(cx, test, port, "/nowhere/engram");
+        assert_eq!(shown.unwrap_or_default(), "");
+    }
+
+    /// S14: docked and shown again, it has what was saved meanwhile, with the
+    /// search and the memory chosen as they were, also when the matches no
+    /// longer hold it; while it stays shown it reads nothing.
+    #[gpui_kit::test]
+    fn shown_again_it_reads_what_was_saved_since(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        init(cx);
+        static SAVED: AtomicBool = AtomicBool::new(false);
+        let (studio, reads) = machine(|read| {
+            let memory = |id: i64| serde_json::json!({"id": id, "title": "m", "type": "decision"});
+            let body = match read["kind"].as_str() {
+                Some("project") => serde_json::json!({"project": "shop"}),
+                Some("observation") => memory(read["id"].as_i64().unwrap()),
+                Some("search") if SAVED.load(Ordering::SeqCst) => {
+                    serde_json::json!([memory(9), memory(1)])
+                }
+                Some("search") => serde_json::json!([memory(1), memory(2)]),
+                _ => serde_json::json!([]),
+            };
+            Ok(serde_json::json!({"status": 200, "body": body}))
+        });
+        let folder = crate::features::backend::Folder::on(studio, "/home/me/app");
+        let (memory, cx) = loaded(cx, folder);
+        cx.update(|window, cx| {
+            memory.update(cx, |view, cx| {
+                view.query
+                    .update(cx, |query, cx| query.set_value("tea", window, cx));
+                view.reload(cx);
+            })
+        });
+        until(cx, &memory, |view| view.items.len() == 2);
+        memory.update(cx, |view, _| view.selected = Some(2));
+        SAVED.store(true, Ordering::SeqCst);
+        let _: Vec<_> = reads.try_iter().collect();
+
+        memory.update(cx, |view, cx| {
+            view.set_shown(true, cx);
+            assert!(!view.loading, "it was shown already");
+            view.set_shown(false, cx);
+            assert!(!view.loading, "nobody sees it");
+            view.set_shown(true, cx);
+        });
+        until(cx, &memory, |_| true);
+        memory.read_with(cx, |view, cx| {
+            let ids: Vec<_> = view.items.iter().map(|o| o.id).collect();
+            assert_eq!(ids, [2, 9, 1]);
+            assert_eq!(view.selected, Some(2));
+            assert_eq!(view.query.read(cx).value(), "tea");
+        });
+        let mut kinds: Vec<_> = std::iter::from_fn(|| {
+            reads
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .ok()
+                .map(|read| read["kind"].as_str().unwrap_or_default().to_string())
+        })
+        .take(3)
+        .collect();
+        kinds.sort();
+        assert_eq!(kinds, ["observation", "projects", "search"]);
     }
 
     /// Draw until `done` holds of the screen; it fails once about five

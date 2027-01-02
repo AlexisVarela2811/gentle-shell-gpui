@@ -26,7 +26,9 @@ use gpui_kit::component::diff::{
 };
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Rope, RopeExt as _};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextView, TextViewState};
+use gpui_kit::component::text::{
+    FrontmatterPlugin, MarkdownExtensions, TextView, TextViewState, TextViewStyle,
+};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -297,6 +299,20 @@ impl FileView {
         };
         this.load_there(false, window, cx);
         this
+    }
+
+    /// Why it shows none of its file, as its notice says it; `None` while it
+    /// shows it, reads it or offers to load it anyway.
+    pub fn refused(&self) -> Option<String> {
+        match &self.body {
+            Body::Notice {
+                title,
+                detail,
+                load_anyway: false,
+                ..
+            } => Some(format!("{title}: {detail}")),
+            _ => None,
+        }
     }
 
     /// Another machine's file read there off the UI thread, then shown.
@@ -1139,6 +1155,7 @@ impl FileView {
             .scrollable(true)
             .selectable(true)
             .stream_fade(false)
+            .style(TextViewStyle::default().table_cell(ui::prose_table_cell()))
             .image_source(move |uri| {
                 diagrams.image(uri).unwrap_or_else(|| {
                     if here {
@@ -1235,7 +1252,7 @@ impl FileView {
         let has_mode = !toggle_labels.is_empty();
         // Include conservative room for xsmall buttons and their gaps.
         // The compact mode menu and diff wrapping control remain usable.
-        let action_count = 2
+        let action_count = 3
             + usize::from(edit.is_some())
             + usize::from(has_mode)
             + usize::from(diff_mode.is_some());
@@ -1488,8 +1505,9 @@ impl FileView {
                         .on_click(cx.listener(|this, _, window, cx| this.save(&Save, window, cx))),
                 )
             })
-            // Another machine's file isn't one here to open.
+            // Another machine's file isn't one here to open or show.
             .when(self.machine_folder().is_none(), |d| {
+                let folder_path = path.clone();
                 d.child(
                     ActionButton::new("file-view-reveal")
                         .ghost()
@@ -1497,6 +1515,14 @@ impl FileView {
                         .icon(Icon::new(IconName::ExternalLink))
                         .tooltip(language::text(cx, "files.viewer.open_default"))
                         .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&path))),
+                )
+                .child(
+                    ActionButton::new("file-view-reveal-folder")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::FolderOpen))
+                        .tooltip(language::text(cx, super::tree::reveal_key()))
+                        .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&folder_path))),
                 )
             })
             .child({

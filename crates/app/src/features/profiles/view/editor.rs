@@ -69,6 +69,8 @@ impl ProfilesView {
         tags.extend(Self::account(&marks, cx));
         let unused = !(marks.in_session || marks.active || marks.pinned);
         let unsaved = self.change_count() > 0;
+        // None at the Command center: there is nothing to apply it to.
+        let in_front = self.session.is_some();
         let session = if self.applied_in_session() {
             ActionButton::new("use-session")
                 .small()
@@ -84,8 +86,13 @@ impl ProfilesView {
                     .when(!unsaved, |b| b.primary())
                     .icon(Icon::new(IconName::CircleCheck))
                     .label(language::text(cx, "profiles.footer.use_session"))
-                    .tooltip(language::text(cx, "profiles.footer.use_session_tip"))
-                    .disabled(self.busy)
+                    .tooltip(if in_front {
+                        language::text(cx, "profiles.footer.use_session_tip")
+                    } else {
+                        language::text(cx, "profiles.footer.use_session_needs_tab")
+                    })
+                    .debug_selector(|| "use-session".into())
+                    .disabled(self.busy || !in_front)
                     .on_click(cx.listener(|this, _, _, cx| this.use_in_session(cx))),
             )
         };
@@ -361,6 +368,38 @@ impl ProfilesView {
             .child(self.render_row(ALL_ROW, name, None, cx))
     }
 
+    /// Something about the profile to know, in view while it is so.
+    fn note(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+        let text = text.into();
+        h_flex()
+            .id(id)
+            .role(Role::Note)
+            .aria_label(text.clone())
+            .gap_2()
+            .px_3()
+            .py_2()
+            .items_start()
+            .rounded_lg()
+            .bg(ui::warning().opacity(0.08))
+            .text_xs()
+            .text_color(ui::muted())
+            .child(
+                Icon::new(IconName::TriangleAlert)
+                    .xsmall()
+                    .flex_shrink_0()
+                    .text_color(ui::warning()),
+            )
+            .child(div().flex_1().min_w_0().child(text))
+    }
+
+    /// Why a review among `agents` doesn't work, under their row.
+    fn broken_review(&self, agents: &[String], cx: &App) -> Option<Div> {
+        self.has_broken_review(agents).then(|| {
+            let why = language::text(cx, "profiles.say.reviews_refused");
+            div().pt_2().child(Self::note("broken-review", why))
+        })
+    }
+
     fn render_job(&self, job: Job, agents: &[String], cx: &mut Context<Self>) -> AnyElement {
         let (title, hint) = job_texts(job);
         let title = language::text(cx, title);
@@ -404,8 +443,17 @@ impl ProfilesView {
         });
         let key = job_row(job);
         let row = self.render_row(&key, Self::row_name(title.clone(), hint), toggle, cx);
+        let no_rdd = (job == Job::Orchestrator && self.skips_rdd()).then(|| {
+            let note = Self::note("no-rdd", language::text(cx, "profiles.job.no_rdd"));
+            div()
+                .pt_2()
+                .child(note.debug_selector(|| "orchestrator-no-rdd".into()))
+        });
         Self::row_card(&key, &title)
             .child(row)
+            .children(no_rdd)
+            // Open, the agent that has it says so.
+            .when(!open, |d| d.children(self.broken_review(agents, cx)))
             .when(open, |d| {
                 d.children(agents.iter().map(|agent| {
                     let hint = is_review_role(agent)
@@ -429,6 +477,7 @@ impl ProfilesView {
                         .aria_label(SharedString::from(agent.clone()))
                         .pt_2()
                         .child(self.render_row(agent, name, None, cx))
+                        .children(self.broken_review(std::slice::from_ref(agent), cx))
                 }))
             })
             .into_any_element()
@@ -525,24 +574,11 @@ impl ProfilesView {
                     .pb_4()
                     .gap_2()
                     .child(self.render_workflow(cx))
-                    .children(notes.map(|note| {
-                        h_flex()
-                            .gap_2()
-                            .px_3()
-                            .py_2()
-                            .items_start()
-                            .rounded_lg()
-                            .bg(ui::warning().opacity(0.08))
-                            .text_xs()
-                            .text_color(ui::muted())
-                            .child(
-                                Icon::new(IconName::TriangleAlert)
-                                    .xsmall()
-                                    .flex_shrink_0()
-                                    .text_color(ui::warning()),
-                            )
-                            .child(div().flex_1().min_w_0().child(note))
-                    }))
+                    .children(
+                        notes
+                            .enumerate()
+                            .map(|(i, text)| Self::note(("profile-note", i), text)),
+                    )
                     .child(
                         h_flex()
                             .flex_wrap()
@@ -562,6 +598,24 @@ impl ProfilesView {
                     )
                     .child(self.render_all(cx))
                     .children(jobs)
+                    .child(
+                        h_flex()
+                            .px_1()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(ui::muted())
+                                    .whitespace_normal()
+                                    .child(language::text(cx, "profiles.table.providers")),
+                            )
+                            .child(crate::features::settings::privacy_link(
+                                "profiles-privacy",
+                                cx,
+                            )),
+                    )
                     .child(self.render_facts(cx)),
             )
             .into_any_element()

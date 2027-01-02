@@ -13,7 +13,7 @@ use pi_rpc::remote::{Connection, RemoteSession, Stream};
 use serde_json::{Value, json};
 
 use super::super::SessionView;
-use super::super::state::{BackendStatus, Link};
+use super::super::state::{BackendStatus, Link, ModelInfo};
 use crate::features::profiles::{ConfigSupport, ProfilesView};
 use crate::shared::language;
 
@@ -25,7 +25,7 @@ const TAG: u64 = 3;
 pub(super) const MACHINE: &str = "studio";
 
 /// A tab following session "7" of [`MACHINE`].
-fn remote_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+pub(super) fn remote_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
@@ -46,18 +46,23 @@ fn remote_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestC
 /// [`MACHINE`]'s server as the tab reaches it: what the tab sends arrives
 /// on `host`, and what the host sends is handed to `session`, whose items
 /// the tab applies.
-pub(super) struct Played {
-    session: Arc<RemoteSession>,
+pub(in crate::features) struct Played {
+    pub(super) session: Arc<RemoteSession>,
     items: async_channel::Receiver<Incoming>,
     host: async_channel::Receiver<Value>,
     _host: Connection,
+    /// What the tab followed before: its end isn't the session's.
+    _was: BackendStatus,
     /// Every message the tab sent, in order.
-    pub(super) sent: Vec<Value>,
+    pub(in crate::features) sent: Vec<Value>,
 }
 
 impl Played {
     /// Follow session "7" through a loopback connection, attached.
-    pub(super) fn attach(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Self {
+    pub(in crate::features) fn attach(
+        view: &Entity<SessionView>,
+        cx: &mut VisualTestContext,
+    ) -> Self {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let tab = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -66,14 +71,16 @@ impl Played {
         let host = Connection::plain(Stream::Tcp(host), "tab".into()).unwrap();
         let (session, items) = RemoteSession::new("7");
         session.attach(Arc::new(tab));
-        view.update(cx, |view, _| {
-            view.backend.status = BackendStatus::Ready(Link::Remote(session.clone()));
+        let followed = BackendStatus::Ready(Link::Remote(session.clone()));
+        let was = view.update(cx, |view, _| {
+            std::mem::replace(&mut view.backend.status, followed)
         });
         Self {
             session,
             items,
             host: host.incoming(),
             _host: host,
+            _was: was,
             sent: Vec::new(),
         }
     }
@@ -82,7 +89,7 @@ impl Played {
     /// back, until `done` holds once everything that arrived on either side
     /// was handled. Never a quiet period: a condition that doesn't come
     /// within [`PLAY_DEADLINE`] fails the test.
-    pub(super) fn play(
+    pub(in crate::features) fn play(
         &mut self,
         view: &Entity<SessionView>,
         cx: &mut VisualTestContext,
@@ -729,7 +736,6 @@ fn use_in_session_on_a_remote_tab_off_rpc_names_the_machine(cx: &mut TestAppCont
     let mut played = Played::attach(&view, cx);
     let refuses = Cell::new(false);
     let (screen, _) = refused_once(&view, &mut played, &refuses, cx);
-    let sent = played.sent.len();
     screen.update(cx, |screen, cx| screen.press_use_in_session(cx));
     cx.run_until_parked();
     screen.read_with(cx, |screen, cx| {
@@ -737,8 +743,11 @@ fn use_in_session_on_a_remote_tab_off_rpc_names_the_machine(cx: &mut TestAppCont
             language::text(cx, "profiles.error.remote_unserved").replace("{machine}", MACHINE);
         assert_eq!(screen.status(), Some(why.as_str()));
     });
-    assert!(played.host.try_recv().is_err(), "nothing sent");
-    assert_eq!(played.sent.len(), sent);
+    // The refresh that was refused may still be reading.
+    while let Ok(message) = played.host.try_recv() {
+        let payload = message["payload"].as_str().unwrap_or_default();
+        assert!(payload.contains(r#""method":"get_config""#), "{message}");
+    }
 }
 
 /// Export on a remote tab opens in the home folder: that machine's Gentle
@@ -860,7 +869,7 @@ fn all_agents_at_max_saves_what_each_model_takes(cx: &mut TestAppContext) {
 }
 
 /// Each row offers what its model takes, an unknown model every effort, and
-/// All agents what any of them takes: a pick is saved as it was offered.
+/// All agents what all of them take: a pick is saved as it was offered.
 #[gpui::test]
 fn the_efforts_offered_are_the_ones_the_model_takes(cx: &mut TestAppContext) {
     let every = gentle_core::profiles::THINKING_LEVELS;
@@ -871,12 +880,39 @@ fn the_efforts_offered_are_the_ones_the_model_takes(cx: &mut TestAppContext) {
             ["off", "low", "medium", "high"]
         );
         assert_eq!(screen.offered_efforts(Some("review-validator")), every);
-        assert_eq!(screen.offered_efforts(None), every);
+        assert_eq!(screen.offered_efforts(None), ["low", "medium", "high"]);
         screen.edit_effort("low", cx);
     });
     for agent in ["orchestrator", "review-refuter", "review-validator"] {
         assert_eq!(saved[agent]["thinking"], "low", "{agent}");
     }
+}
+
+/// A model of the user's Claude that the session doesn't list offers no effort,
+/// and its own once the list arrives with the screen open.
+#[gpui::test]
+fn the_efforts_of_a_model_of_claude_arrive_with_its_list(cx: &mut TestAppContext) {
+    const SONNET: &str = "claude-code/claude-sonnet-5-5";
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, connected(&view));
+    let screen = profiles(&view, cx);
+    played.play(&view, cx, &studio, listing(&screen));
+    let offered = |cx: &mut VisualTestContext| {
+        screen.update(cx, |screen, cx| {
+            screen.edit_model("review-refuter", SONNET, cx);
+            screen.offered_efforts(Some("review-refuter"))
+        })
+    };
+    assert!(offered(cx).is_empty());
+    let model = json!({"provider": "claude-code", "id": "claude-sonnet-5-5", "reasoning": true,
+        "thinkingLevelMap": {"off": null, "minimal": null, "medium": null, "max": "max"}});
+    let listed = view.update(cx, |view, cx| {
+        view.offer_models(vec![ModelInfo::parse(&model).unwrap()], cx);
+        view.model_choices()
+    });
+    screen.update(cx, |screen, cx| screen.set_models(listed, cx));
+    assert_eq!(offered(cx), ["low", "high", "max"]);
 }
 
 /// A model with no map of its levels takes them up to high, and one that

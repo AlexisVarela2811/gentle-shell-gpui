@@ -11,7 +11,9 @@
 
 use std::time::{Duration, Instant};
 
+use crate::features::session::agents::now_ms;
 use gentle_core::commands::SlashCommand;
+use gentle_core::questionnaire;
 use gentle_core::tools::TodoTask;
 use pi_rpc::desktop_rpc::{
     Capabilities, CommandSource, DesktopEvent, PendingQuestionKind, SessionContext,
@@ -49,7 +51,7 @@ pub(in crate::features::session) struct Sections {
     current: Option<SessionSections>,
     /// When the pending question on record was first seen, by its
     /// `openedAt`.
-    question_seen: Option<(String, Instant)>,
+    question_seen: Option<QuestionSeen>,
     /// The copy moved since [`Self::take_changed`].
     changed: bool,
 }
@@ -165,14 +167,55 @@ impl Sections {
     }
 
     /// The question the session waits on, once it has waited
-    /// [`QUESTION_GRACE`] at `now`.
+    /// [`QUESTION_GRACE`] at `now`. One the app gets by dialogs waits for
+    /// nobody without one: its agent has the answer, or asks again.
     pub(in crate::features::session) fn pending_question(
         &self,
         now: Instant,
     ) -> Option<&SessionPendingQuestion> {
         let question = self.current.as_ref()?.pending_question.as_ref()?.as_ref()?;
-        let (_, seen) = self.question_seen.as_ref()?;
-        (now.saturating_duration_since(*seen) >= QUESTION_GRACE).then_some(question)
+        let seen = self.question_seen.as_ref()?;
+        let waits = now.saturating_duration_since(seen.at) >= QUESTION_GRACE;
+        (waits && !seen.has_dialogs).then_some(question)
+    }
+
+    /// The dialog titled `title` closed. When it asked what is on record,
+    /// all of that comes by dialogs.
+    pub(in crate::features::session) fn dialog_closed(&mut self, title: &str) {
+        let choice = format!(": {title}");
+        let asked = self.questionnaire().or(self.choice()).is_some_and(|feed| {
+            let title = match feed.kind {
+                PendingQuestionKind::Choice => &choice,
+                _ => title,
+            };
+            let first = (feed.header.as_deref(), &feed.question[..]);
+            let rest = feed.questions.iter();
+            let rest = rest.map(|asked| (asked.header.as_deref(), &asked.question[..]));
+            std::iter::once(first)
+                .chain(rest)
+                .any(|(header, question)| {
+                    let header = header.filter(|_| feed.kind != PendingQuestionKind::Choice);
+                    // It looks for one among several: the only one is found too.
+                    questionnaire::step(title, [(header, question), (None, "")].into_iter())
+                        .is_some_and(|step| step.index == 0)
+                })
+        });
+        if let Some(seen) = &mut self.question_seen {
+            seen.has_dialogs |= asked;
+        }
+    }
+
+    /// A dialog closed: the next one of the question on record may still
+    /// come, so its [`QUESTION_GRACE`] starts again.
+    pub(in crate::features::session) fn restart_grace(&mut self) {
+        if let Some(seen) = &mut self.question_seen {
+            seen.at = Instant::now();
+        }
+    }
+
+    /// When the question on record was first seen, in Unix milliseconds.
+    pub(in crate::features::session) fn question_since(&self) -> Option<u64> {
+        self.question_seen.as_ref().map(|seen| seen.unix_ms)
     }
 
     /// The `ask_user_question` questionnaire the session waits on, right
@@ -184,6 +227,13 @@ impl Sections {
             .as_ref()?
             .as_ref()
             .filter(|question| question.kind == PendingQuestionKind::Questionnaire)
+    }
+
+    /// The `ask_user_choice` question the session waits on, right away as
+    /// [`Self::questionnaire`].
+    pub(in crate::features::session) fn choice(&self) -> Option<&SessionPendingQuestion> {
+        let asked = self.current.as_ref()?.pending_question.as_ref()?.as_ref();
+        asked.filter(|question| question.kind == PendingQuestionKind::Choice)
     }
 
     /// Whether a question waits that is not shown yet.
@@ -247,11 +297,26 @@ impl Sections {
             .and_then(|sections| sections.pending_question.as_ref()?.as_ref())
             .map(|question| question.opened_at.clone());
         self.question_seen = match (opened, self.question_seen.take()) {
-            (Some(opened), Some((seen, at))) if seen == opened => Some((seen, at)),
-            (Some(opened), _) => Some((opened, Instant::now())),
+            (Some(opened), Some(seen)) if seen.opened == opened => Some(seen),
+            (Some(opened), _) => Some(QuestionSeen {
+                opened,
+                at: Instant::now(),
+                unix_ms: now_ms(),
+                has_dialogs: false,
+            }),
             (None, _) => None,
         };
     }
+}
+
+/// The question on record, by when it opened, and when it was first seen.
+struct QuestionSeen {
+    opened: String,
+    at: Instant,
+    /// The same moment by the clock that also runs while the computer sleeps.
+    unix_ms: u64,
+    /// A dialog of it closed ([`Sections::dialog_closed`]).
+    has_dialogs: bool,
 }
 
 /// Fold an event's sections into the copy: each section it carries replaces

@@ -4,16 +4,19 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gentle_core::profiles::{OrchestratorMode, ProfilesFile, Routing, parse_profiles};
+use gentle_core::profiles::{Job, OrchestratorMode, ProfilesFile, Routing, parse_profiles};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
-    AppContext as _, Context, Entity, Focusable as _, KeyBinding, Keystroke, ScrollHandle, Task,
-    TestAppContext, VisualTestContext, Window, px, size,
+    AppContext as _, Context, Entity, Focusable as _, KeyBinding, Keystroke, Modifiers,
+    ScrollHandle, Task, TestAppContext, VisualTestContext, Window, px, size,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::library::Library;
-use super::{ALL_ROW, Backend, Confirm, Leave, ModelChoice, ProfilesEvent, ProfilesView, parked};
+use super::{
+    ALL_ROW, Backend, Confirm, Leave, ModelChoice, ProfilesEvent, ProfilesView, job_row, parked,
+};
+use crate::features::session::{InertTestBackend, SessionView};
 use crate::features::workspace::CloseOverlay;
 
 const AGENTS: [&str; 3] = ["gentle-ai-worker", "review-risk", "my-agent"];
@@ -67,6 +70,7 @@ fn screen(file: ProfilesFile, window: &mut Window, cx: &mut Context<ProfilesView
         local_loaded: false,
         definitions: None,
         clearing: None,
+        asked: None,
         seeding: false,
         profiles_moved: false,
         io_jobs: 0,
@@ -164,6 +168,32 @@ fn panes(cx: &mut VisualTestContext) -> (bool, bool) {
         cx.debug_bounds("profiles-list-pane").is_some(),
         cx.debug_bounds("profiles-editor-pane").is_some(),
     )
+}
+
+/// "Use in this session" needs one in front: with none (the Command center)
+/// it is off; with one it applies the profile, as always.
+#[gpui::test]
+fn using_a_profile_in_the_session_needs_one(cx: &mut TestAppContext) {
+    for in_front in [false, true] {
+        let (view, events, cx) = opened(&["daily"], 1200., 16., cx);
+        view.update_in(cx, |view, window, cx| {
+            if in_front {
+                cx.set_global(InertTestBackend(Default::default()));
+                let cwd = std::env::temp_dir();
+                view.session = Some(cx.new(|cx| SessionView::new(cwd, None, window, cx, false)));
+            }
+            view.show_profile("daily".into(), cx);
+        });
+        draw(cx);
+        let button = cx.debug_bounds("use-session").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        draw(cx);
+        assert_eq!(events.borrow().contains(&"other"), in_front);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.status.is_some()),
+            in_front
+        );
+    }
 }
 
 #[gpui::test]
@@ -316,4 +346,342 @@ fn opening_on_a_profile_shows_it_and_its_group(cx: &mut TestAppContext) {
         assert_eq!(view.rows(cx).len(), listed + 9, "its group opened");
     });
     draw(cx);
+}
+
+const SONNET: &str = "claude-code/claude-sonnet-5-5";
+const GEMINI: &str = "antigravity/gemini-3-pro";
+
+/// [`opened`] on `daily`, in a tab whose session offers the user's Claude and
+/// Antigravity or not.
+fn beside_subscriptions(
+    offered: bool,
+    cx: &mut TestAppContext,
+) -> (Entity<ProfilesView>, &mut VisualTestContext) {
+    let (view, _, cx) = opened(&["daily"], 900., 16., cx);
+    view.update_in(cx, |view, window, cx| {
+        cx.set_global(InertTestBackend(Default::default()));
+        let cwd = std::env::temp_dir();
+        view.session = Some(cx.new(|cx| SessionView::new(cwd, None, window, cx, false)));
+        view.show_profile("daily".into(), cx);
+        if offered {
+            let models = [SONNET, GEMINI].map(|model| {
+                let (provider, id) = model.split_once('/').unwrap();
+                ModelChoice {
+                    provider: provider.into(),
+                    id: id.into(),
+                    name: id.into(),
+                    thinking_levels: vec!["low", "high"],
+                }
+            });
+            Rc::make_mut(&mut view.models).extend(models);
+        }
+    });
+    (view, cx)
+}
+
+fn typed(view: &Entity<ProfilesView>, key: &str, id: &str, cx: &mut VisualTestContext) {
+    view.update_in(cx, |view, window, cx| {
+        view.open_custom(key, window, cx);
+        let input = view.custom_input.clone();
+        input.update(cx, |input, cx| input.set_value(id, window, cx));
+        view.submit_custom(window, cx);
+    });
+}
+
+fn model_of(view: &Entity<ProfilesView>, key: &str, cx: &mut VisualTestContext) -> Option<String> {
+    view.read_with(cx, |view, _| view.draft.get(key)?.model.clone())
+}
+
+fn tone(view: &Entity<ProfilesView>, cx: &mut VisualTestContext) -> Option<&'static str> {
+    view.read_with(cx, |view, _| view.status_tone())
+}
+
+/// S14: they are offered as any other provider, by name and never as an id to
+/// type, for the orchestrator, every agent at once and each role. Antigravity
+/// can't do the reviews: there its models are listed off (`- `), under why
+/// (S18). A session that has none (in WSL, a container) offers none.
+#[gpui::test]
+fn the_providers_by_subscription_are_offered_as_any_other(cx: &mut TestAppContext) {
+    let before = ["Inherit", "# anthropic", OPUS, "# openai-codex", SOL];
+    for offered in [false, true] {
+        let (view, cx) = beside_subscriptions(offered, cx);
+        let with = |more: &[&str]| -> Vec<String> {
+            let more = if offered { more } else { &[] };
+            names(&[&before[..], more, &["Custom"]].concat())
+        };
+        let theirs = [
+            "# Anthropic · subscription",
+            SONNET,
+            "# Gemini · subscription",
+            GEMINI,
+        ];
+        view.read_with(cx, |view, cx| {
+            for key in ["orchestrator", ALL_ROW, "gentle-ai-worker"] {
+                assert_eq!(view.offered(key, cx), with(&theirs), "{key}");
+            }
+            let off = format!("- {GEMINI}");
+            let reviews = [theirs[0], theirs[1], theirs[2], "! reviews", &off];
+            assert_eq!(view.offered("review-risk", cx), with(&reviews));
+        });
+    }
+}
+
+/// A list that comes while the picker is open keeps what it highlights, on
+/// whichever row it is now: Enter picks that.
+#[gpui::test]
+fn a_new_list_keeps_what_the_picker_highlights(cx: &mut TestAppContext) {
+    let (view, _, cx) = opened(&["daily"], 900., 16., cx);
+    view.update_in(cx, |view, window, cx| {
+        view.show_profile("daily".into(), cx);
+        view.set_model_menu(Some("my-agent".into()), window, cx);
+        for _ in 0..2 {
+            view.model_menu_key(&Keystroke::parse("down").unwrap(), window, cx);
+        }
+        let first = ModelChoice {
+            provider: "a-new-one".into(),
+            ..models().remove(0)
+        };
+        view.set_models([vec![first], models()].concat(), cx);
+        view.model_menu_key(&Keystroke::parse("enter").unwrap(), window, cx);
+    });
+    assert_eq!(model_of(&view, "my-agent", cx).as_deref(), Some(SOL));
+}
+
+/// S14 and S16: any agent takes Claude, the reviews too, which don't take
+/// Antigravity; the row of all sets that one on the rest and says so.
+#[gpui::test]
+fn every_agent_takes_claude_and_the_reviews_no_antigravity(cx: &mut TestAppContext) {
+    let (view, cx) = beside_subscriptions(true, cx);
+    typed(&view, "orchestrator", SONNET, cx);
+    assert_eq!(model_of(&view, "orchestrator", cx).as_deref(), Some(SONNET));
+    assert_eq!(tone(&view, cx), Some("info"));
+    // Refused, and nothing changes.
+    typed(&view, "review-risk", GEMINI, cx);
+    assert_eq!(model_of(&view, "review-risk", cx), None);
+    assert_eq!(tone(&view, cx), Some("bad"));
+    typed(&view, ALL_ROW, GEMINI, cx);
+    for key in ["orchestrator", "gentle-ai-worker", "my-agent"] {
+        assert_eq!(model_of(&view, key, cx).as_deref(), Some(GEMINI), "{key}");
+    }
+    assert_eq!(model_of(&view, "review-risk", cx), None);
+    assert_eq!(tone(&view, cx), Some("warn"));
+    typed(&view, ALL_ROW, SONNET, cx);
+    for key in ["orchestrator", "gentle-ai-worker", "review-risk"] {
+        assert_eq!(model_of(&view, key, cx).as_deref(), Some(SONNET), "{key}");
+    }
+    assert_eq!(tone(&view, cx), Some("info"));
+    typed(&view, "my-agent", GEMINI, cx);
+    // A provider alone is no model.
+    typed(&view, "my-agent", "claude-code/", cx);
+    assert_eq!(model_of(&view, "my-agent", cx).as_deref(), Some(GEMINI));
+    assert_eq!(tone(&view, cx), Some("bad"));
+}
+
+#[gpui::test]
+fn one_this_session_cant_run_is_told(cx: &mut TestAppContext) {
+    let (view, cx) = beside_subscriptions(false, cx);
+    for key in ["gentle-ai-worker", "review-risk"] {
+        typed(&view, key, SONNET, cx);
+        assert_eq!(tone(&view, cx), Some("warn"), "{key}");
+    }
+    typed(&view, "gentle-ai-worker", "somewhere/else", cx);
+    assert_eq!(tone(&view, cx), Some("info"));
+}
+
+const NO_REVIEWS: &str =
+    "Antigravity can't do reviews: it needs its tools to start, and a review has none.";
+const NO_RDD: &str =
+    "With Antigravity as the orchestrator, RDD (Gentle AI's code reviews) doesn't run.";
+
+/// What a screen reader finds with `role`: each one's name, and whether it
+/// offers no click.
+fn heard(role: &str, cx: &mut VisualTestContext) -> Vec<(String, bool)> {
+    cx.simulate_accessibility_activation();
+    draw(cx);
+    let tree = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .unwrap();
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    let mut nodes = vec![&tree];
+    let mut found = Vec::new();
+    while let Some(node) = nodes.pop() {
+        let aria = &node["aria"];
+        if aria["role"] == role {
+            let label = aria["label"].as_str().unwrap_or_default().to_string();
+            let clicks = aria["on_action"].as_array();
+            let clicks = clicks.is_some_and(|all| all.iter().any(|action| action == "Click"));
+            found.push((label, !clicks));
+        }
+        match node {
+            Value::Array(items) => nodes.extend(items),
+            Value::Object(items) => nodes.extend(items.values()),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// How many times the screen says `text` as a note.
+fn noted(text: &str, cx: &mut VisualTestContext) -> usize {
+    let notes = heard("Note", cx);
+    notes.iter().filter(|(label, _)| label == text).count()
+}
+
+fn menu(view: &Entity<ProfilesView>, key: Option<&str>, search: &str, cx: &mut VisualTestContext) {
+    view.update_in(cx, |view, window, cx| {
+        view.set_model_menu(key.map(str::to_string), window, cx);
+        let field = view.model_search.clone();
+        field.update(cx, |field, cx| field.set_value(search, window, cx));
+    });
+    draw(cx);
+}
+
+/// S18: in a review's picker Antigravity's models show off, with why once
+/// over them, also when only they match the search. No click nor key picks
+/// one. It holds narrow and at any interface size.
+#[gpui::test]
+fn a_review_shows_antigravity_off_with_why(cx: &mut TestAppContext) {
+    let (view, cx) = beside_subscriptions(true, cx);
+    let review = job_row(Job::Review);
+    view.update(cx, |view, cx| {
+        // Two, so that the job opens and has a row for each.
+        view.names.push("review-readability".into());
+        view.library.open_jobs.push(Job::Review);
+        cx.notify();
+    });
+    for rem in [12.8, 16., 24.] {
+        cx.update(|window, _| window.set_rem_size(px(rem)));
+        for (key, search) in [(&*review, ""), ("review-risk", "gemini")] {
+            menu(&view, Some(key), search, cx);
+            let options = heard("ListBoxOption", cx);
+            for (name, off) in &options {
+                assert_eq!(*off, name == "gemini-3-pro", "{name} at {rem}");
+            }
+            assert!(options.iter().any(|(_, off)| *off), "{options:?}");
+            assert!(
+                options
+                    .iter()
+                    .all(|(name, _)| !name.starts_with("No model matches"))
+            );
+            assert_eq!(noted(NO_REVIEWS, cx), 1, "{search} at {rem}");
+
+            // They are the last of a list that scrolls.
+            view.update(cx, |view, cx| {
+                view.model_scroll.scroll_to_bottom();
+                cx.notify();
+            });
+            draw(cx);
+            let why = cx.debug_bounds("model-menu-no-reviews").unwrap();
+            let row = cx.debug_bounds("model-menu-off").unwrap();
+            assert!(why.bottom() <= row.top(), "over them at {rem}");
+            assert!(why.right() <= row.right(), "inside the list at {rem}");
+            cx.simulate_click(row.center(), Modifiers::none());
+            draw(cx);
+            assert_eq!(view.read_with(cx, |view, _| view.change_count()), 0);
+            assert!(cx.debug_bounds("model-menu-off").is_some(), "still open");
+            // Enter after as many keys as reach any row.
+            for downs in 0..options.len() {
+                menu(&view, None, "", cx);
+                menu(&view, Some(key), search, cx);
+                view.update_in(cx, |view, window, cx| {
+                    for key in vec!["down"; downs].into_iter().chain(["enter"]) {
+                        view.model_menu_key(&Keystroke::parse(key).unwrap(), window, cx);
+                    }
+                });
+                assert_ne!(model_of(&view, "review-risk", cx).as_deref(), Some(GEMINI));
+                view.update(cx, |view, cx| view.discard(cx));
+            }
+        }
+    }
+    // The row of all still takes it, with no reason to give.
+    menu(&view, Some(ALL_ROW), "", cx);
+    assert!(heard("ListBoxOption", cx).iter().all(|(_, off)| !off));
+    assert_eq!(noted(NO_REVIEWS, cx), 0);
+}
+
+/// S18: a profile saved with Antigravity in a review says on that row that it
+/// doesn't work and why, on its agent's once the job is open, until it has
+/// another model.
+#[gpui::test]
+fn a_saved_review_on_antigravity_says_it_doesnt_work(cx: &mut TestAppContext) {
+    let (view, cx) = beside_subscriptions(true, cx);
+    assert_eq!(noted(NO_REVIEWS, cx), 0);
+    saved_on_antigravity(&view, "review-risk", cx);
+    assert_eq!(noted(NO_REVIEWS, cx), 1);
+    assert_eq!(noted(NO_RDD, cx), 0);
+    view.update(cx, |view, cx| {
+        view.names.push("review-readability".into());
+        view.library.open_jobs.push(Job::Review);
+        cx.notify();
+    });
+    assert_eq!(noted(NO_REVIEWS, cx), 1, "only the agent that has it");
+    view.update(cx, |view, cx| {
+        view.set_model("review-risk", Some(SONNET.into()), cx)
+    });
+    assert_eq!(noted(NO_REVIEWS, cx), 0);
+}
+
+/// `daily`, saved with `agent` on Antigravity, shown.
+fn saved_on_antigravity(view: &Entity<ProfilesView>, agent: &str, cx: &mut VisualTestContext) {
+    let text = json!({
+        "kind": "gentle-pi.agent_model_profiles", "version": 1, "active": "daily",
+        "profiles": {"daily": {agent: {"model": GEMINI, "thinking": "high"}}},
+    });
+    view.update(cx, |view, cx| {
+        view.discard(cx);
+        view.file = parse_profiles(&text.to_string()).unwrap().0;
+        view.show_profile("daily".into(), cx);
+    });
+    draw(cx);
+}
+
+/// S18: while the orchestrator is on Antigravity its row says that RDD won't
+/// run, in a saved profile too, and nothing is blocked by it.
+#[gpui::test]
+fn the_orchestrator_on_antigravity_says_rdd_doesnt_run(cx: &mut TestAppContext) {
+    let (view, cx) = beside_subscriptions(true, cx);
+    assert_eq!(noted(NO_RDD, cx), 0);
+    for key in ["orchestrator", ALL_ROW] {
+        view.update(cx, |view, cx| view.set_model(key, Some(GEMINI.into()), cx));
+        assert_eq!(noted(NO_RDD, cx), 1, "{key}");
+        // Another action's words at the bottom don't take it away.
+        view.update(cx, |view, cx| {
+            view.set_thinking(ALL_ROW, Some("low".into()), cx)
+        });
+        assert_eq!(noted(NO_RDD, cx), 1, "{key}");
+        view.update(cx, |view, cx| {
+            view.set_model("orchestrator", Some(SONNET.into()), cx)
+        });
+        assert_eq!(noted(NO_RDD, cx), 0, "{key}");
+    }
+    saved_on_antigravity(&view, "orchestrator", cx);
+    for (width, rem) in [(1300., 16.), (500., 12.8), (500., 16.), (900., 24.)] {
+        cx.update(|window, _| window.set_rem_size(px(rem)));
+        cx.simulate_resize(size(px(width), px(900.)));
+        draw(cx);
+        assert_eq!(noted(NO_RDD, cx), 1, "{width} at {rem}");
+        let pane = cx.debug_bounds("profiles-editor-pane").unwrap();
+        let privacy = cx.debug_bounds("profiles-privacy").unwrap();
+        assert!(privacy.left() >= pane.left() && privacy.right() <= pane.right());
+        let note = cx.debug_bounds("orchestrator-no-rdd").unwrap();
+        assert!(note.left() >= pane.left() && note.right() <= pane.right());
+        assert!(note.bottom() <= pane.bottom(), "in view at {width}, {rem}");
+    }
+    view.update(cx, |view, cx| view.use_in_session(cx));
+    assert_eq!(tone(&view, cx), Some("good"));
+}
+
+impl ProfilesView {
+    /// The screen on this computer's files, `daily` shown, for `session`.
+    pub(crate) fn on_files(
+        session: Entity<SessionView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = screen(store(&["daily"]), window, cx);
+        view._subscriptions = vec![cx.observe(&session, |view, _, cx| view.session_changed(cx))];
+        view.session = Some(session);
+        view.show_profile("daily".into(), cx);
+        view
+    }
 }

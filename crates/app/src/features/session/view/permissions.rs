@@ -24,15 +24,28 @@ impl SessionView {
         cx.notify();
     }
 
+    /// The mode this session ends up in. On a Shell that only takes one by
+    /// restarting, the saved default; else its own.
+    pub(in crate::features::session) fn mode_to_be(&self) -> Option<PermissionMode> {
+        self.default_mode
+            .filter(|_| self.agent.is_none() && self.permission.confirmed().mode.is_none())
+            .or(self.mode)
+    }
+
     pub(super) fn render_mode_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // The chip is this session's mode. Picking one switches it now over
         // Desktop RPC; on a Shell without it the backend restarts on the same
         // conversation, mid-turn once the turn ends, and the chip shows both
         // until then.
         let current = self.mode;
-        let default = self.default_mode.or(current);
+        let default = self.mode_to_be();
         let pending = default.filter(|d| current.is_some_and(|c| c != *d));
-        let (icon, color) = mode_style(current);
+        let folder_edits = self.permission.confirmed().folder_edits;
+        let (icon, color) = if folder_edits && current == Some(PermissionMode::Normal) {
+            (IconName::FolderOpen, ui::warning())
+        } else {
+            mode_style(current)
+        };
         let weak = cx.entity().downgrade();
         let permissions = language::text(cx, "session.permissions.title");
         let label = match (current, pending) {
@@ -56,18 +69,24 @@ impl SessionView {
                 format!("{mode} {label}")
             }
         };
-        // Every mode is its icon alone, in its color: Normal quiet, the
-        // riskier ones in their warning tones; the name is in the tooltip.
+        let tooltip = if folder_edits {
+            let grant = language::text(cx, "session.permissions.folder_edits");
+            format!("{tooltip} · {grant}")
+        } else {
+            tooltip
+        };
         let trigger = Button::new("mode-picker")
             .ghost()
             .xsmall()
             .rounded(px(999.))
             .icon(Icon::new(icon))
-            .text_color(if current == Some(PermissionMode::Normal) {
-                ui::faint()
-            } else {
-                color
-            })
+            .text_color(
+                if !folder_edits && current == Some(PermissionMode::Normal) {
+                    ui::faint()
+                } else {
+                    color
+                },
+            )
             .tooltip(tooltip);
         let toggle = weak.clone();
         Popover::new("mode-popover")
@@ -100,10 +119,13 @@ impl SessionView {
                         let (icon, color) = mode_style(Some(mode));
                         let weak = weak.clone();
                         let is_current = default == Some(mode);
+                        let name = language::text(cx, mode.label_key());
+                        let says = language::text(cx, mode.description_key());
                         h_flex()
                             .id(("mode", i))
+                            .debug_selector(move || mode.id().into())
                             .role(Role::ListBoxOption)
-                            .aria_label(language::text(cx, mode.label_key()))
+                            .aria_label(name.clone())
                             .aria_selected(is_current)
                             // The keyboard's row, apart from the mode in force.
                             .when(i == cursor, |this| this.aria_active_descendant())
@@ -136,18 +158,20 @@ impl SessionView {
                                             .text_size(rems(13. / 16.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(ui::fg())
-                                            .child(language::text(cx, mode.label_key())),
+                                            .child(name),
                                     )
                                     .child(
                                         div()
                                             .text_size(rems(12. / 16.))
                                             .text_color(ui::muted())
-                                            .child(language::text(cx, mode.description_key())),
+                                            .child(says),
                                     ),
                             )
                             .when(is_current, |this| {
                                 this.child(
-                                    Icon::new(IconName::Check).small().text_color(ui::accent()),
+                                    Icon::new(IconName::Check)
+                                        .small()
+                                        .text_color(ui::accent_icon()),
                                 )
                             })
                             .on_click(cx.listener(
@@ -175,7 +199,33 @@ impl SessionView {
                             .pb_1()
                             .child(ui::section_label(permissions.clone())),
                     )
+                    .when(folder_edits, |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .px_2()
+                                .text_size(rems(12. / 16.))
+                                .text_color(ui::warning())
+                                .child(language::text(cx, "session.permissions.folder_edits")),
+                        )
+                    })
                     .children(rows)
+                    // The mode keeps its name when the model changes, and what
+                    // it asks for doesn't stay the same.
+                    .child(
+                        div()
+                            .debug_selector(|| "permissions-normal-by-agent".into())
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .px_2()
+                            .pt_1p5()
+                            .text_size(rems(11. / 16.))
+                            .text_color(ui::muted())
+                            .child(language::text(cx, "session.permissions.normal_by_agent")),
+                    )
                     .child(
                         div()
                             .px_2()
@@ -200,8 +250,8 @@ impl SessionView {
                     content,
                     PermissionMode::ALL.len(),
                     move |i, state, window, cx| {
-                        state.dismiss(window, cx);
                         let mode = PermissionMode::ALL[i];
+                        state.dismiss(window, cx);
                         let _ = pick.update(cx, |this, cx| this.choose_mode(mode, window, cx));
                     },
                 );

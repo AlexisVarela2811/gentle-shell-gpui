@@ -527,6 +527,16 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
         keyed(t("palette.commands.browse_tabs_why"), &ws::BrowseTabs, None),
         PaletteAction::BrowseTabs,
     ));
+    rows.push(row(
+        IconName::Radar,
+        t("command_center.name"),
+        keyed(
+            t("palette.commands.command_center_why"),
+            &ws::ShowCommandCenter,
+            None,
+        ),
+        PaletteAction::CommandCenter,
+    ));
     if tab_layout == TabLayout::Vertical {
         rows.push(row(
             IconName::PanelLeft,
@@ -537,6 +547,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
                 None,
             ),
             PaletteAction::ToggleCompactSidebar,
+        ));
+        rows.push(row(
+            IconName::PanelLeft,
+            t("palette.commands.toggle_tabs_sidebar"),
+            t("palette.commands.toggle_tabs_sidebar_why"),
+            PaletteAction::ToggleTabsSidebar,
         ));
     }
     rows
@@ -693,6 +709,15 @@ mod tests {
 
     fn action(name: &str, cx: &App) -> Option<PaletteAction> {
         command_row(command(name, "detail", false), cx).map(|row| row.action)
+    }
+
+    #[gpui::test]
+    fn the_command_center_has_a_command(cx: &mut TestAppContext) {
+        for layout in [TabLayout::Horizontal, TabLayout::Vertical] {
+            let (detail, action) = row(cx, layout, "Command center").expect("its command");
+            assert_eq!(action, PaletteAction::CommandCenter);
+            assert_eq!(detail, "Every session, and the ones that need you");
+        }
     }
 
     #[gpui::test]
@@ -955,6 +980,18 @@ mod tests {
                 PaletteAction::ToggleCompactSidebar
             ))
         );
+    }
+
+    /// Showing and hiding the tab sidebar is offered only with vertical
+    /// tabs: horizontal ones have nothing to hide.
+    #[gpui::test]
+    fn the_tab_sidebar_is_shown_and_hidden_only_with_vertical_tabs(cx: &mut TestAppContext) {
+        let title = "Show or hide the tab sidebar";
+        assert_eq!(
+            row(cx, TabLayout::Vertical, title).map(|(_, action)| action),
+            Some(PaletteAction::ToggleTabsSidebar)
+        );
+        assert_eq!(row(cx, TabLayout::Horizontal, title), None);
     }
 
     #[gpui::test]

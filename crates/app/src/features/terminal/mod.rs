@@ -357,12 +357,14 @@ impl Drop for TerminalView {
     }
 }
 
-/// The local login shell: its program and arguments.
+/// The local login shell (`$SHELL`, else the account's): its program and
+/// arguments.
 #[cfg(unix)]
 fn login_shell() -> (String, Vec<String>) {
     let program = std::env::var("SHELL")
         .ok()
         .filter(|s| !s.is_empty() && Path::new(s).exists())
+        .or_else(|| pi_rpc::account_shell()?.into_os_string().into_string().ok())
         .or_else(|| {
             Path::new("/bin/zsh")
                 .exists()
@@ -450,6 +452,11 @@ fn spawn_pty(
         ("TERM".to_string(), "xterm-256color".to_string()),
         ("COLORTERM".to_string(), "truecolor".to_string()),
         ("TERM_PROGRAM".to_string(), "GentleShell".to_string()),
+        // What is typed here is the user's, even if an agent started this app.
+        (
+            crate::platform::instance::AGENT_ENV.to_string(),
+            String::new(),
+        ),
     ]);
     #[cfg(target_os = "macos")]
     if local
@@ -932,6 +939,11 @@ impl TerminalView {
 
     pub(crate) fn relay_machine(&self) -> Option<&str> {
         self.relay.as_ref().map(|relay| relay.machine.as_str())
+    }
+
+    /// What the pane says went wrong: its shell didn't start, or was cut off.
+    pub(crate) fn error(&self) -> Option<&SharedString> {
+        self.error.as_ref()
     }
 
     /// The machine (its key) and the relay's id of the shell this pane
@@ -3354,6 +3366,46 @@ mod tests {
     use rio_vt::event::{RioEvent, WindowId};
     use rio_vt::performer::handler::Processor;
 
+    /// In copies of this program: the environment is shared by every test.
+    #[cfg(unix)]
+    #[test]
+    fn the_login_shell_is_shell_or_the_accounts() {
+        const CHILD: &str = "GENTLE_TEST_LOGIN_SHELL";
+        if std::env::var_os(CHILD).is_some() {
+            let expected = std::env::var_os("SHELL")
+                .map(std::path::PathBuf::from)
+                .or_else(pi_rpc::account_shell);
+            let (program, args) = super::login_shell();
+            // An account with no login shell has nothing to compare with.
+            if let Some(expected) = expected {
+                assert_eq!(std::path::PathBuf::from(program), expected);
+            }
+            assert_eq!(args, ["-l"]);
+            return;
+        }
+        for shell in [Some("/bin/sh"), None] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "features::terminal::tests::the_login_shell_is_shell_or_the_accounts",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("SHELL");
+            if let Some(shell) = shell {
+                child.env("SHELL", shell);
+            }
+            let out = child.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "SHELL={shell:?}: {said}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
     /// A window showing the terminal `build` makes, and the number of
     /// [`super::TerminalEvent::ShellWrote`] it told so far.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -5090,6 +5142,55 @@ mod tests {
             no_master.is_none(),
             "a backend's shell has no master side kept"
         );
+    }
+
+    /// A terminal is the user's, even in an app that an agent started: what
+    /// they type there doesn't pass for the agent's (`instance::run_by_agent`).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_terminals_commands_are_the_users() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use rio_vt::event::WindowSize;
+        use rio_vt::event::sync::FairMutex;
+
+        let dir = std::env::temp_dir().join(format!("gentle-pty-user-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (events, _rx) = async_channel::unbounded();
+        let listener = Listener {
+            events,
+            relay: false,
+        };
+        let term = Crosswords::new(
+            CrosswordsSize::new(20, 4),
+            CursorShape::Block,
+            listener.clone(),
+            WindowId::from(0),
+            0,
+            0,
+        );
+        let size = WindowSize {
+            rows: 4,
+            cols: 20,
+            width: 160,
+            height: 64,
+        };
+        let shell = || {
+            let marker = crate::platform::instance::AGENT_ENV;
+            let script = format!("echo \"[${{{marker}-inherited}}]\" > part && mv part marker");
+            ("/bin/sh".to_string(), vec!["-c".to_string(), script])
+        };
+        let term = Arc::new(FairMutex::new(term));
+        let _pty = super::spawn_pty(&dir, term, listener, size, None, shell).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut marker = std::fs::read_to_string(dir.join("marker"));
+        while marker.is_err() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            marker = std::fs::read_to_string(dir.join("marker"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(marker.unwrap(), "[]\n");
     }
 
     /// S14 (orca-hyperlinks T1): the program in the terminal's foreground,

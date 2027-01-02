@@ -236,6 +236,9 @@ pub struct GenUi {
     /// The item each surface's live card is drawn at: its latest
     /// `gentle_ui` tool item. Earlier items of the same id are superseded.
     homes: HashMap<usize, String>,
+    /// The items with a version of a surface that an earlier item has too: of
+    /// the ones no longer live, only the first keeps a row.
+    repeated: HashSet<usize>,
     /// Surfaces the agent closed, by the item that closed them.
     closed: HashSet<usize>,
     expanded: Option<String>,
@@ -296,7 +299,9 @@ impl GenUi {
         // Each id's latest version and live card, in conversation order.
         let mut latest: HashMap<String, Snapshot> = HashMap::new();
         let mut homes: HashMap<String, usize> = HashMap::new();
+        let mut seen = HashSet::new();
         self.closed.clear();
+        self.repeated.clear();
         for (ix, item) in items.iter().enumerate() {
             let (snapshot, args, inserted) = match item {
                 Item::Tool {
@@ -322,6 +327,9 @@ impl GenUi {
                         .map(str::to_string)
                 });
                 if let Some(id) = id {
+                    if !seen.insert(id.clone()) {
+                        self.repeated.insert(ix);
+                    }
                     homes.insert(id, ix);
                 }
             }
@@ -462,6 +470,10 @@ impl GenUi {
                 self.pins.push(id.to_string());
             }
             self.pinned_shown = Some(id.to_string());
+            // Drawn in one place at a time: it leaves the conversation's.
+            if self.expanded.as_deref() == Some(id) {
+                self.set_expanded(None, cx);
+            }
         } else {
             self.pins.retain(|p| p != id);
             if self.pinned_shown.as_deref() == Some(id) {
@@ -518,12 +530,19 @@ impl GenUi {
         &self.pins
     }
 
+    /// Whether the pinned surface `id` is in the side panel now: a view is
+    /// drawn in one place, and the expanded one isn't here.
+    fn in_side_panel(&self, id: &str) -> bool {
+        self.expanded.as_deref() != Some(id)
+    }
+
     /// The side panel with the pinned surfaces (tabs when there are
-    /// several); `None` when nothing pinned is open.
+    /// several); `None` when there is none to show in it.
     pub fn render_pinned(&self, cx: &App) -> Option<AnyElement> {
         let pinned: Vec<(String, Surface, String)> = self
             .pins
             .iter()
+            .filter(|id| self.in_side_panel(id))
             .filter_map(|id| {
                 let surface = self.surfaces.get(id)?;
                 Some((id.clone(), surface.clone(), surface.title(cx)))
@@ -539,7 +558,7 @@ impl GenUi {
             .or_else(|| pinned.last().map(|(id, ..)| id))
             .cloned()
             .unwrap_or_default();
-        Some(pinned::panel(&pinned, &shown, self.expanded.as_deref(), cx))
+        Some(pinned::panel(&pinned, &shown, cx))
     }
 
     /// Open the templates manager (`view`, whose events `subscription`
@@ -669,8 +688,19 @@ impl GenUi {
         }
         match self.render_home(ix, &title, cx) {
             Some(live) => live,
+            None if self.hides(ix, item) => div().into_any_element(),
             None => view::superseded_row(&title, snapshot.map_or(0, |s| s.version), false, cx),
         }
+    }
+
+    /// Whether item `ix` is an older version that shows nothing: the first
+    /// one already says that the surface is below.
+    pub fn hides(&self, ix: usize, item: &Item) -> bool {
+        let done = ToolStatus::Done;
+        matches!(item, Item::Tool { status, .. } if *status == done)
+            && self.repeated.contains(&ix)
+            && !self.homes.contains_key(&ix)
+            && !self.closed.contains(&ix)
     }
 
     /// The live surface whose card is drawn at item `ix`, or where it went

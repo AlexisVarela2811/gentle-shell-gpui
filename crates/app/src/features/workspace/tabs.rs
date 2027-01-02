@@ -8,7 +8,12 @@ impl Workspace {
         self.next_id
     }
 
+    /// The tab on screen: none in an empty workspace, nor while the Command
+    /// center shows in its place.
     pub(super) fn tab(&self) -> Option<&Tab> {
+        if self.home.is_some() {
+            return None;
+        }
         let space = self.space()?;
         space.tabs.get(space.active)
     }
@@ -84,10 +89,18 @@ impl Workspace {
         let Some(pane) = self.panes.get(&rename.pane) else {
             return;
         };
-        // Enter and Escape hand the keyboard back to the agent; a click
-        // elsewhere keeps its new focus.
+        // Enter and Escape hand the keyboard back to the agent, or to what
+        // is on screen when the agent isn't; a click elsewhere keeps its new
+        // focus.
         if focused {
-            pane.item.focus.focus(window, cx);
+            if self
+                .tab()
+                .is_some_and(|tab| tab.state.contains(&rename.pane))
+            {
+                pane.item.focus.focus(window, cx);
+            } else {
+                self.focus_active(window, cx);
+            }
         }
         if commit
             && !name.is_empty()
@@ -99,42 +112,30 @@ impl Workspace {
     }
 
     pub(super) fn tab_mut(&mut self) -> Option<&mut Tab> {
+        if self.home.is_some() {
+            return None;
+        }
         let space = self.space_mut()?;
         space.tabs.get_mut(space.active)
     }
 
-    /// Tab `tab_id` dropped on the tab at `to`: it takes that place, the
-    /// tabs between shift over, and the shown tab stays shown.
+    /// Tab `tab_id` of the shown workspace dropped on the tab at `to`: it
+    /// takes that drawn place, the tabs between shift over, and the shown tab
+    /// stays shown. Pinned tabs form a separate group in both horizontal and
+    /// vertical layouts, so a drop across it does nothing.
     pub(super) fn move_tab(&mut self, tab_id: usize, to: usize, cx: &mut Context<Self>) {
-        let Some(space) = self.space_mut() else {
-            return;
-        };
-        let Some(from) = space.tabs.iter().position(|t| t.id == tab_id) else {
-            return;
-        };
-        if from == to || to >= space.tabs.len() {
-            return;
-        }
-        // Pinned tabs form a separate group in both horizontal and vertical layouts.
-        if space.tabs[from].pinned != space.tabs[to].pinned {
-            return;
-        }
-        let shown = space.tabs.get(space.active).map(|t| t.id);
-        let tab = space.tabs.remove(from);
-        space.tabs.insert(to, tab);
-        if let Some(shown) = shown {
-            space.active = space.tabs.iter().position(|t| t.id == shown).unwrap_or(0);
-        }
-        self.schedule_save(cx);
-        cx.notify();
+        self.move_tab_drawn(self.current, tab_id, to, cx);
     }
 
     /// Which tabs of the shown workspace are agent tabs: their focused pane
     /// is an agent, built or not (what the sidebar marks a tab by).
     pub(super) fn agent_tabs(&self) -> Vec<bool> {
-        let Some(space) = self.space() else {
-            return Vec::new();
-        };
+        self.space()
+            .map_or_else(Vec::new, |space| self.agent_tabs_in(space))
+    }
+
+    /// The same of any workspace.
+    pub(super) fn agent_tabs_in(&self, space: &Space) -> Vec<bool> {
         space
             .tabs
             .iter()

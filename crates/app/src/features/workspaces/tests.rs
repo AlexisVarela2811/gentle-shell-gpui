@@ -16,6 +16,7 @@ fn sample() -> SavedState {
         session: Some(PathBuf::from("/tmp/sessions/a.jsonl")),
         title: None,
         served: None,
+        agent: None,
     };
     let terminal = SavedPane {
         kind: PaneKind::Terminal,
@@ -24,6 +25,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        agent: None,
     };
     let file = SavedPane {
         kind: PaneKind::File,
@@ -32,6 +34,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        agent: None,
     };
     SavedState {
         version: VERSION,
@@ -94,6 +97,7 @@ fn sample() -> SavedState {
         machine_workspaces: Vec::new(),
         machine_pins: Vec::new(),
         folded_machines: Vec::new(),
+        command_center: Vec::new(),
     }
 }
 
@@ -565,4 +569,70 @@ fn tab_stamps_round_trip_and_are_optional() {
     let back: SavedState = serde_json::from_value(json).unwrap();
     assert_eq!(back.workspaces, state.workspaces);
     assert!(back.workspaces[1].tabs[0].stamps.is_unset());
+}
+
+/// What is written in the Command center round-trips. A file from before it
+/// loads with none, and a value that doesn't read, whole or in part, leaves
+/// the rest of the state as it was.
+#[test]
+fn a_damaged_command_center_message_keeps_the_rest() {
+    use serde_json::{Value, json};
+    let state = serde_json::to_value(sample()).unwrap();
+    assert!(state.get("command_center").is_none());
+    let old: SavedState = serde_json::from_value(state.clone()).unwrap();
+    assert_eq!(old, sample());
+    let far = json!({"text": "go on", "name": "far",
+        "to": {"session": {"machine": "SHA256:box", "session": "s1"}}});
+    let new = json!({"text": "fix it", "why": "No key", "to": "new"});
+    let odd = json!({"text": "x", "to": {"someone": 3}});
+    for (saved, read) in [
+        (json!([far, new]), json!([far, new])),
+        (json!([far, odd]), json!([far])),
+        (json!([far, 7]), json!([far])),
+        (json!(null), Value::Null),
+        (json!("damaged"), Value::Null),
+        (json!({"text": 3}), Value::Null),
+    ] {
+        let mut file = state.clone();
+        file["command_center"] = saved.clone();
+        let read_state: SavedState = serde_json::from_value(file).unwrap();
+        assert_eq!(read_state.workspaces, sample().workspaces, "{saved}");
+        let again = serde_json::to_value(&read_state).unwrap();
+        let kept = again.get("command_center").unwrap_or(&Value::Null);
+        assert_eq!(*kept, read, "{saved}");
+    }
+}
+
+/// S7: a tab says its agent only when it isn't Gentle Shell, so the file is
+/// the one there was; an older app reads past it. One this app doesn't know
+/// takes only its own pane away: it never comes back as Gentle Shell.
+#[test]
+fn a_tab_says_its_agent_only_when_it_is_not_gentle_shell() {
+    use pi_rpc::remote::relay::Agent;
+    let leaf = |state: &SavedState| {
+        let json = serde_json::to_value(state).unwrap();
+        json["workspaces"][0]["tabs"][0]["layout"]["leaf"].clone()
+    };
+    let mut state = sample();
+    assert!(leaf(&state).get("agent").is_none());
+    for (agent, name) in [
+        (Agent::Claude, "claude"),
+        (Agent::Antigravity, "antigravity"),
+    ] {
+        let PaneTree::Leaf(pane) = &mut state.workspaces[0].tabs[0].layout else {
+            panic!("the sample's first tab is one pane");
+        };
+        pane.agent = Some(agent);
+        assert_eq!(leaf(&state)["agent"], name);
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(serde_json::from_str::<SavedState>(&json).unwrap(), state);
+    }
+    let dir = crate::TestDir::new();
+    let path = dir.0.join("workspaces.json");
+    let mut json = serde_json::to_value(&state).unwrap();
+    json["workspaces"][0]["tabs"][0]["layout"]["leaf"]["agent"] = "from_a_newer_build".into();
+    std::fs::write(&path, json.to_string()).unwrap();
+    let read = load_from(&path).expect("the file still loads");
+    assert_eq!(read.workspaces.len(), state.workspaces.len());
+    assert!(read.workspaces[0].tabs.is_empty());
 }

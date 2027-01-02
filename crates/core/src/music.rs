@@ -20,6 +20,12 @@
 //! Only `ok`, `running`, `playing`, `volume` (a whole percent 0–100), `name`,
 //! `genre` and `mood` are guaranteed. The snapshot never carries a key, mode,
 //! bpm or spectrum, so the desktop degrades those displays to empty.
+//!
+//! On macOS and Linux the app reads the state and sends the simple controls
+//! over the player's own socket instead: [`wire`].
+
+pub mod library;
+pub mod wire;
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -42,6 +48,9 @@ pub struct MusicState {
     pub bpm: f32,
     /// Not part of the ctl snapshot; stays empty.
     pub spectrum: Vec<f32>,
+    /// The piece you hear, over the socket of an engine that keeps pieces;
+    /// the ctl snapshot never has it.
+    pub audible: Option<library::Audible>,
 }
 
 impl MusicState {
@@ -75,19 +84,20 @@ pub enum CtlError {
 /// `nothing_playing` error is returned as [`CtlError::NothingPlaying`] so the
 /// caller can treat an action against an absent player as cleanly stopped.
 pub fn parse_ctl(stdout: &str) -> Result<Option<MusicState>, CtlError> {
+    let value = envelope(stdout)?;
+    Ok((value["running"] == true).then(|| state_of(&value)))
+}
+
+/// The machine envelope of an action that went well.
+fn envelope(stdout: &str) -> Result<Value, CtlError> {
     let value: Value = stdout
         .lines()
         .rev()
         .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
         .ok_or(CtlError::Malformed)?;
     match value["ok"].as_bool() {
+        Some(true) => Ok(value),
         Some(false) => Err(error_of(&value)),
-        Some(true) => {
-            if value["running"] != true {
-                return Ok(None);
-            }
-            Ok(Some(state_of(&value)))
-        }
         None => Err(CtlError::Malformed),
     }
 }
@@ -117,6 +127,7 @@ fn state_of(value: &Value) -> MusicState {
         mode: String::new(),
         bpm: 0.,
         spectrum: Vec::new(),
+        audible: None,
     }
 }
 

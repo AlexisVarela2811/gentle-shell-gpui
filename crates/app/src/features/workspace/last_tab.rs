@@ -57,6 +57,10 @@ impl Workspace {
         cx: &mut Context<Self>,
         keep: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        let keep = move |this: &mut Self, space, window: &mut Window, cx: &mut Context<Self>| {
+            this.welcome_if_nothing_open(window, cx);
+            keep(this, space, window, cx);
+        };
         if self.spaces.len() < 2 {
             keep(self, space, window, cx);
             return;
@@ -65,6 +69,14 @@ impl Workspace {
             LastTabClose::KeepOpen => keep(self, space, window, cx),
             LastTabClose::CloseWorkspace => self.close_emptied_workspace(space, window, cx),
             LastTabClose::Ask => self.ask_close_workspace(space, Rc::new(keep), window, cx),
+        }
+    }
+
+    /// With no tab left in any workspace there is nothing to stay for: the
+    /// Command center comes, which welcomes.
+    fn welcome_if_nothing_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home.is_none() && self.spaces.iter().all(|space| space.tabs.is_empty()) {
+            self.show_command_center(window, cx);
         }
     }
 
@@ -97,7 +109,12 @@ impl Workspace {
         );
         let shows = self
             .previous_workspace(space)
-            .filter(|_| space == self.current)
+            // The Command center stays, or comes with nothing open: closing
+            // shows nothing else.
+            .filter(|_| {
+                let left = self.spaces.iter().any(|space| !space.tabs.is_empty());
+                space == self.current && self.home.is_none() && left
+            })
             .map(|previous| {
                 format!(
                     " {} \u{201c}{}\u{201d}.",

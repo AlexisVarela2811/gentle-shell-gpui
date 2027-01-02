@@ -13,7 +13,7 @@ use super::layout::{control, section_described, setting, stacked, switch};
 use super::previews::{Choice, Group, widen_note};
 use super::{SettingsEvent, SettingsView};
 use crate::features::workspaces::{
-    LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, TabLayout, ToolPlacement,
+    LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, TabLayout, TabsSidebar, ToolPlacement,
 };
 use crate::shared::{language, ui};
 
@@ -496,7 +496,11 @@ fn preset_card(
                     d.child(ui::chip(default_chip, ui::muted()))
                 })
                 .when(selected, |d| {
-                    d.child(Icon::new(IconName::Check).xsmall().text_color(ui::accent()))
+                    d.child(
+                        Icon::new(IconName::Check)
+                            .xsmall()
+                            .text_color(ui::accent_icon_tinted()),
+                    )
                 }),
         )
         .child(
@@ -518,6 +522,7 @@ fn choose_tabs(p: &mut LayoutProfile, layout: TabLayout) {
     }
     p.tabs_visible = true;
     p.tabs_sidebar_hidden = false;
+    p.tabs_sidebar = TabsSidebar::Automatic;
 }
 
 /// The tabs choices, in the order of their labels.
@@ -811,7 +816,7 @@ impl SettingsView {
                         Some(_) => placement_preview(placement, &tools).into_any_element(),
                         None => Icon::new(placement_icon(placement))
                             .small()
-                            .text_color(ui::accent())
+                            .text_color(ui::accent_icon_tinted())
                             .into_any_element(),
                     })
                     .child(

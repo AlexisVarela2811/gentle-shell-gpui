@@ -120,12 +120,17 @@ impl SettingsView {
                     .gap_2()
                     .text_xs()
                     .text_color(ui::muted())
-                    .child(Spinner::new().xsmall().color(ui::accent()))
+                    .child(Spinner::new().xsmall().color(ui::accent_icon()))
                     .child(language::text(cx, "settings.integrations.music.looking")),
             );
         };
         let busy = self.music.job.is_some();
-        let (state, color) = if status.usable() {
+        let (state, color) = if status.usable() && status.outdated {
+            (
+                language::text(cx, "settings.integrations.music.outdated"),
+                ui::warning(),
+            )
+        } else if status.usable() {
             (
                 language::text(cx, "settings.integrations.music.ready"),
                 ui::success(),
@@ -226,13 +231,20 @@ impl SettingsView {
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_music(cx))),
                     )
-                    .when(!status.usable(), |d| {
+                    .when(!status.usable() || status.outdated, |d| {
                         d.child(
                             ActionButton::new("music-install")
                                 .small()
                                 .primary()
                                 .icon(Icon::new(IconName::ArrowDown))
-                                .label(language::text(cx, "settings.integrations.music.install"))
+                                .label(language::text(
+                                    cx,
+                                    if status.outdated {
+                                        "settings.integrations.music.update"
+                                    } else {
+                                        "settings.integrations.music.install"
+                                    },
+                                ))
                                 .disabled(busy)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let label = language::text(
@@ -251,7 +263,7 @@ impl SettingsView {
                         .gap_2()
                         .text_xs()
                         .text_color(ui::muted())
-                        .child(Spinner::new().xsmall().color(ui::accent()))
+                        .child(Spinner::new().xsmall().color(ui::accent_icon()))
                         .child(format!("{job}…")),
                 )
             })

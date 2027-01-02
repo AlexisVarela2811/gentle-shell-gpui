@@ -1,21 +1,29 @@
 //! A web page drawn by the system's web view where GPUI lays this element
 //! out. The browser card puts one in its body, the device panel one per
 //! device tab and generative UI one per expanded HTML surface (sandboxed).
-//! The native view sits above everything GPUI draws, so it hides while a
-//! screen or a dialog covers the window, and it only exists while the
-//! surface is shown: a hidden page costs no web process. A page an agent
-//! drives keeps running out of sight, until the agent leaves it alone for
-//! [`PARKED_PAGE_IDLE`].
+//! The native view sits above everything GPUI draws on Windows and Linux,
+//! where it gives way to a toast over it (see `toasts.rs`); on macOS GPUI
+//! draws over it. It hides while a screen or a dialog covers the window, and
+//! it only exists while the surface is shown: a hidden page costs no web
+//! process. A page an agent drives keeps running out of sight, until the
+//! agent leaves it alone for [`PARKED_PAGE_IDLE`].
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use gentle_core::browser::{PARKED_PAGE_IDLE, Profile};
 
+#[cfg(target_os = "macos")]
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Sandbox, native, page_background, pump_interval};
+use super::{Sandbox, external, native, page_background, pump_interval};
+use crate::shared::button::ActionButton;
+#[cfg(target_os = "macos")]
+use crate::shared::floating;
+use crate::shared::language;
 use crate::shared::ui;
 
 thread_local! {
@@ -62,17 +70,34 @@ pub struct WebSurface {
     /// Not on screen (the card is in the tray, the tab isn't active): no
     /// native view exists, unless it is live.
     hidden: bool,
+    /// What the card around the page is painted with, from the back: its
+    /// rounded corners show it (on macOS, where GPUI paints them).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    card: Vec<Hsla>,
     /// The native web view, created after the surface is first laid out.
     view: Option<native::NativeView>,
+    /// Stands for the web view where a headless window can't have one.
+    #[cfg(all(test, target_os = "macos"))]
+    hosted: Option<gpui_kit::NativeView>,
+    /// The window the page was last drawn in.
+    #[cfg(target_os = "macos")]
+    window: Option<AnyWindowHandle>,
     /// A headless window cannot host a system web view. Record the placement
     /// calls at that boundary instead, including their visibility argument.
     #[cfg(test)]
     pub(crate) placements: Option<Rc<std::cell::Cell<(usize, bool)>>>,
+    /// The toasts over the page at its last recorded placement.
+    #[cfg(test)]
+    pub(crate) under_toasts: Vec<Bounds<Pixels>>,
     /// The view is being built (see `place`).
     creating: bool,
     failed: Option<String>,
     /// This view's share of the GTK pump while a native view exists (Linux).
     _pump: Option<Rc<Task<()>>>,
+    /// Paints behind each page the native view loads; see
+    /// [`Self::paint_behind`].
+    #[cfg(not(target_os = "macos"))]
+    _painting: Option<Task<()>>,
     /// Ends the native view of a driven page out of sight once no operation
     /// reached it for [`PARKED_PAGE_IDLE`] (see [`Self::park`]).
     _parking: Option<Task<()>>,
@@ -102,6 +127,30 @@ fn loadable(url: &str) -> Option<String> {
 }
 
 impl WebSurface {
+    pub(super) fn cursor_rect(&self) -> Option<[f64; 4]> {
+        if self.hidden || self.covered {
+            return None;
+        }
+        self.view.as_ref()?.screen_rect()
+    }
+
+    pub(crate) fn cursor_point(
+        &self,
+        window: &Window,
+        captured: [f64; 4],
+        viewport: [f64; 4],
+    ) -> Option<(f64, f64)> {
+        let point = gentle_core::browser::cursor_point(captured, self.cursor_rect()?, viewport)?;
+        #[cfg(any(target_os = "macos", windows))]
+        let view = self.view.as_ref()?;
+        let active = window.is_window_active();
+        #[cfg(target_os = "macos")]
+        let active = active || view.visible_at(point.0, point.1);
+        #[cfg(windows)]
+        let active = active || view.popup_focused();
+        (active || native::page_focused()).then_some(point)
+    }
+
     pub fn new(url: String, script: Option<String>) -> Self {
         Self {
             url,
@@ -111,12 +160,21 @@ impl WebSurface {
             live: false,
             covered: false,
             hidden: false,
+            card: vec![ui::panel()],
             view: None,
+            #[cfg(all(test, target_os = "macos"))]
+            hosted: None,
+            #[cfg(target_os = "macos")]
+            window: None,
             #[cfg(test)]
             placements: None,
+            #[cfg(test)]
+            under_toasts: Vec::new(),
             creating: false,
             failed: None,
             _pump: None,
+            #[cfg(not(target_os = "macos"))]
+            _painting: None,
             _parking: None,
             _window_moves: None,
             popups: None,
@@ -165,6 +223,11 @@ impl WebSurface {
         self.view.as_ref().is_some_and(|view| view.has_keyboard())
     }
 
+    /// The colors of the card around the page, one over the other.
+    pub fn set_card(&mut self, card: Vec<Hsla>) {
+        self.card = card;
+    }
+
     /// An isolated page served by `sandbox`, starting at `url` (one of its
     /// [`super::sandbox_url`]s).
     pub fn sandboxed(url: String, sandbox: Sandbox) -> Self {
@@ -183,6 +246,8 @@ impl WebSurface {
     pub fn set_profile(&mut self, profile: Profile, cx: &mut Context<Self>) {
         if self.profile != profile {
             self.profile = profile;
+            #[cfg(target_os = "macos")]
+            self.release_keyboard(cx);
             self.view = None;
             self._pump = None;
             self.failed = None;
@@ -225,6 +290,17 @@ impl WebSurface {
     /// Why the page can't run, if it can't.
     pub fn failure(&self) -> Option<&str> {
         self.failed.as_deref()
+    }
+
+    /// What the page's room says when it can't run. On Wayland that is
+    /// always why, read while drawing so it follows the interface language.
+    pub(super) fn failure_note(&self, cx: &App) -> Option<String> {
+        let error = self.failed.as_ref()?;
+        Some(if external::window_on_wayland(cx) {
+            language::text(cx, "browser.needs_x11")
+        } else {
+            error.clone()
+        })
     }
 
     /// Run `script`; `done` gets its value as JSON. False when no view runs.
@@ -317,8 +393,61 @@ impl WebSurface {
             if covered && let Some(view) = &mut self.view {
                 view.conceal();
             }
+            #[cfg(target_os = "macos")]
+            {
+                if covered {
+                    self.release_keyboard(cx);
+                }
+                // The workspace finds out what covers a page while it draws,
+                // when a notification asks for no other frame: this one does,
+                // as the page shows or hides by being drawn or not.
+                let this = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                });
+            }
             cx.notify();
         }
+    }
+
+    /// Host a page with no web view in it, as a headless window can; its
+    /// focus is what a click in the page takes.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn host_test_page(&mut self, window: &mut Window, cx: &mut App) -> FocusHandle {
+        // SAFETY: the test platform never reads the view it is given.
+        let page = unsafe { gpui_kit::NativeView::new(std::ptr::NonNull::dangling(), window, cx) }
+            .unwrap();
+        native::know_page(&page, cx);
+        let focus = page.focus_handle(cx);
+        self.hosted = Some(page);
+        focus
+    }
+
+    /// The page as GPUI hosts it.
+    #[cfg(target_os = "macos")]
+    fn page(&self) -> Option<&gpui_kit::NativeView> {
+        #[cfg(test)]
+        if self.hosted.is_some() {
+            return self.hosted.as_ref();
+        }
+        self.view.as_ref()?.page()
+    }
+
+    /// The page is about to hide or go: if it has the keyboard by the end of
+    /// this update, the app gets it back.
+    #[cfg(target_os = "macos")]
+    fn release_keyboard(&self, cx: &mut App) {
+        let (Some(page), Some(window)) = (self.page(), self.window) else {
+            return;
+        };
+        let focus = page.focus_handle(cx);
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                if focus.is_focused(window) {
+                    native::reclaim_keyboard(window, cx);
+                }
+            });
+        });
     }
 
     #[cfg(test)]
@@ -332,6 +461,8 @@ impl WebSurface {
     /// URL.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.hidden = true;
+        #[cfg(target_os = "macos")]
+        self.release_keyboard(cx);
         if self.live {
             if let Some(view) = &mut self.view {
                 view.conceal();
@@ -377,17 +508,71 @@ impl WebSurface {
         if self.failed.is_some() || self.creating || self.hidden {
             return;
         }
-        let visible = !self.covered;
+        // A page under a toast is clipped around it where the system can
+        // (Linux), and hidden on Windows. On macOS the toast floats over it.
+        #[cfg(any(test, not(target_os = "macos")))]
+        let toasts = super::toasts::toasts_over(bounds, window, cx);
+        #[cfg(any(test, not(target_os = "macos")))]
+        let visible = !self.covered && (!cfg!(target_os = "windows") || toasts.is_empty());
         #[cfg(test)]
         if let Some(placements) = &self.placements {
             placements.set((placements.get().0 + 1, visible));
+            self.under_toasts = toasts;
             return;
         }
+        // GPUI places it where it is drawn.
+        #[cfg(target_os = "macos")]
+        if self.view.is_some() {
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
         if let Some(view) = &mut self.view {
+            #[cfg(target_os = "linux")]
+            let visible = visible && (toasts.is_empty() || native::can_clip());
             view.place(window, bounds, visible);
+            #[cfg(target_os = "linux")]
+            view.clip(window.scale_factor(), bounds, &toasts);
             return;
         }
         self.build(bounds, true, window, cx);
+    }
+
+    /// Put behind each page that loads what its color scheme asks for (see
+    /// [`super::loaded_background`]): until then the card's color shows, so
+    /// opening one doesn't flash white. Returns where the native view says
+    /// that a page loaded.
+    #[cfg(not(target_os = "macos"))]
+    fn paint_behind(&mut self, cx: &mut Context<Self>) -> async_channel::Sender<super::Paint> {
+        let (paint, paints) = async_channel::unbounded();
+        let answers = paint.clone();
+        self._painting = Some(cx.spawn(async move |this, cx| {
+            // An answer that a page gave late isn't for the next one.
+            let mut page = 0;
+            while let Ok(step) = paints.recv().await {
+                let answers = answers.clone();
+                if matches!(step, super::Paint::Started) {
+                    page += 1;
+                }
+                let painted = this.update(cx, |surface, _| {
+                    let Some(view) = &surface.view else { return };
+                    match step {
+                        super::Paint::Started => view.set_background(page_background()),
+                        super::Paint::Loaded => {
+                            view.evaluate_with(super::SCHEME_SCRIPT, move |scheme| {
+                                let _ = answers.try_send(super::Paint::Scheme(page, scheme));
+                            });
+                        }
+                        super::Paint::Scheme(of, scheme) if of == page => view
+                            .set_background(super::loaded_background(&scheme, page_background())),
+                        super::Paint::Scheme(..) => {}
+                    }
+                });
+                if painted.is_err() {
+                    break;
+                }
+            }
+        }));
+        paint
     }
 
     /// Build the native view in a task, then place it at `bounds` (shown when
@@ -395,7 +580,7 @@ impl WebSurface {
     fn build(
         &mut self,
         bounds: Bounds<Pixels>,
-        shown: bool,
+        #[cfg_attr(target_os = "macos", allow(unused_variables))] shown: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -414,9 +599,15 @@ impl WebSurface {
         let script = self.script.clone();
         let sandbox = self.sandbox.clone();
         let profile = self.profile.clone();
+        // WebKit on macOS already puts white behind a page. The app's own
+        // pages (a sandbox's) are made for the card's color.
+        #[cfg(not(target_os = "macos"))]
+        let paint = sandbox.is_none().then(|| self.paint_behind(cx));
         let relays = super::Relays {
             popups: self.popups.clone(),
             escapes: self.escapes.clone(),
+            #[cfg(not(target_os = "macos"))]
+            paint,
         };
         let background = page_background();
         let handle = window.window_handle();
@@ -438,6 +629,11 @@ impl WebSurface {
                     if surface.hidden && !surface.live {
                         return;
                     }
+                    #[cfg(target_os = "macos")]
+                    let view = view.and_then(|mut view| {
+                        view.attach(bounds.size, window, cx)?;
+                        Ok(view)
+                    });
                     match view {
                         Ok(mut view) => {
                             #[cfg(target_os = "macos")]
@@ -452,6 +648,7 @@ impl WebSurface {
                             }
                             // A parked page gets its size right away; a shown
                             // one is placed by the next frame.
+                            #[cfg(not(target_os = "macos"))]
                             if !shown {
                                 view.place(window, bounds, false);
                             }
@@ -472,20 +669,72 @@ impl WebSurface {
     }
 }
 
+/// `color` in the corners of a page GPUI draws over, outside their curve. The
+/// opening GPUI leaves for the page is a rectangle and the page itself is
+/// rounded, so what is behind the window's contents shows there until each
+/// layer of the window is painted again. A frame with the page's curve
+/// inside, cut to the page.
+#[cfg(target_os = "macos")]
+fn corners(color: Hsla) -> Div {
+    let radius = px(floating::BODY_RADIUS);
+    div().absolute().inset_0().overflow_hidden().child(
+        div()
+            .absolute()
+            .inset(-radius)
+            .rounded(radius * 2.)
+            .border(radius)
+            .border_color(color),
+    )
+}
+
 impl Render for WebSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self._window_moves.is_none() {
             self._window_moves = Some(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
+            #[cfg(target_os = "macos")]
+            cx.on_release(|surface, cx| surface.release_keyboard(cx))
+                .detach();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.window = Some(window.window_handle());
+            native::remember_app_focus(window, cx);
         }
         let this = cx.entity();
-        let note = self.failed.clone();
+        let note = self.failure_note(cx);
+        // A page of its own also works outside the app; one the app serves
+        // or scripts (an HTML panel, a device's viewer) doesn't.
+        let outside = (self.sandbox.is_none() && self.script.is_none()).then(|| self.url.clone());
         let built = self.view.is_some();
         #[cfg(test)]
         let built = built || self.placements.is_some();
+        #[cfg(target_os = "macos")]
+        let page = self
+            .page()
+            .filter(|_| !self.covered && !self.hidden)
+            .map(|page| {
+                // A theme's scene is painted between the window and the card:
+                // not seen through these few pixels, but nor is the desktop.
+                let ground = match crate::shared::backdrop::shown(cx) {
+                    Some(_) => cx.theme().background.alpha(1.),
+                    None => cx.theme().background,
+                };
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(page.clone())
+                    .child(corners(ground))
+                    .children(self.card.iter().map(|color| corners(*color)))
+            });
+        #[cfg(not(target_os = "macos"))]
+        let page: Option<Div> = None;
         let place = move |bounds, window: &mut Window, cx: &mut App| {
             this.update(cx, |surface, cx| surface.place(bounds, window, cx));
         };
-        let placement = if built {
+        let placement = if built && cfg!(target_os = "macos") && self.covered {
+            // GPUI hides the page of an element it doesn't draw.
+            canvas(|_, _, _| {}, |_, _, _, _| {})
+        } else if built {
             // Paint after the workspace's coverage pass: the last frame of a
             // dismissed tooltip or dialog must itself reveal this live view.
             canvas(
@@ -501,18 +750,38 @@ impl Render for WebSurface {
             .size_full()
             .relative()
             .child(placement.absolute().inset_0())
+            .children(page)
             .when_some(note, |d, note| {
                 d.child(
-                    div()
+                    v_flex()
                         .absolute()
                         .inset_0()
-                        .flex()
                         .items_center()
                         .justify_center()
+                        .gap_3()
                         .p_4()
                         .text_size(rems(12. / 16.))
                         .text_color(ui::muted())
-                        .child(note),
+                        // As wide as the page at most, so it wraps.
+                        .child(
+                            div()
+                                .debug_selector(|| "page-failure".into())
+                                .w_full()
+                                .max_w(rems(36.))
+                                .text_center()
+                                .child(note),
+                        )
+                        .when_some(outside, |d, url| {
+                            d.child(
+                                div().debug_selector(|| "page-failure-open".into()).child(
+                                    ActionButton::new("page-failure-open")
+                                        .small()
+                                        .outline()
+                                        .label(language::text(cx, "browser.open_external"))
+                                        .on_click(move |_, _, cx| external::open(&url, cx)),
+                                ),
+                            )
+                        }),
                 )
             })
     }

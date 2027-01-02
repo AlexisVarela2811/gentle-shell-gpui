@@ -13,16 +13,17 @@ const paths = new Map([
 ]);
 
 // Run the standalone template with a fake host, without opening a desktop.
-function load(tool, platform, exe, result, { failShot, convert, launchError } = {}) {
+function load(tool, platform, exe, result, { failShot, convert, launchError, env, session } = {}) {
   const read = file => readFileSync(new URL("../crates/app/src/" + file, import.meta.url), "utf8");
   const template = read("features/" + tool + "/gentle-" + tool + ".ts");
   const source = template.replace("__GENTLE_APP__", JSON.stringify(exe))
     .replace("// __HOST_PATH__", () => read("shared/host-path.ts"));
   const calls = [];
+  const environments = [];
   let execute;
   const register = vm.runInNewContext(stripTypeScriptTypes(source)
     .replace(/^import .*$/gm, "").replace("export default function", "(function") + ")", {
-    process: { platform },
+    process: { platform, env, pid: 1234 },
     Type: new Proxy({}, { get: () => () => {} }),
     StringEnum: () => {},
     execFile(file, args, options, callback) {
@@ -33,6 +34,7 @@ function load(tool, platform, exe, result, { failShot, convert, launchError } = 
         return callback(null, path + "\n", "");
       }
       calls.push([file, ...args]);
+      environments.push(options.env);
       if (launchError) return callback(launchError, "", "");
       callback(null, JSON.stringify({ ok: result }), "");
     },
@@ -42,10 +44,36 @@ function load(tool, platform, exe, result, { failShot, convert, launchError } = 
     },
   });
   register({ registerTool(tool) { execute = tool.execute; } });
-  return { calls, run: (op, signal) => execute("id", { op }, signal) };
+  const context = session && { sessionManager: { getSessionId: () => session } };
+  return { calls, environments, run: (op, signal) => execute("id", { op }, signal, undefined, context) };
 }
 
 for (const [tool, op] of [["screen", "windows"], ["browser", "tabs"]]) {
+  test(tool + " separates concurrent children from the parent using only opaque ids", async () => {
+    for (const session of ["a","b"]) {
+      const host = load(tool, "darwin", "/opt/app", {done:true}, {env:{GENTLE_PI_AGENTS_CHILD:"1"},session});
+      await host.run("click");
+      assert.equal(host.environments[0].GENTLE_CURSOR_AGENT, "child-" + session);
+    }
+  });
+
+  test(tool + " shares the run_agent identity with the CLI", async () => {
+    const env = { GENTLE_PI_AGENTS_CHILD: "1", GENTLE_CURSOR_AGENT: "child-agent-01234567" };
+    const host = load(tool, "darwin", "/opt/app", {done:true}, {env, session:"other"});
+    await host.run("click");
+    assert.equal(host.environments[0].GENTLE_CURSOR_AGENT, env.GENTLE_CURSOR_AGENT);
+  });
+
+  test(tool + " forwards the session id from WSL without changing the agent environment", async () => {
+    const env = { WSLENV: "KEEP/u", KEEP: "yes" };
+    const host = load(tool, "linux", app, { done: true }, { env, session: "session-a" });
+    await host.run("click");
+    assert.deepEqual({ ...host.environments[0] }, {
+      WSLENV: "KEEP/u:GENTLE_CURSOR_AGENT/w", KEEP: "yes", GENTLE_CURSOR_AGENT: "session-a",
+    });
+    assert.deepEqual(env, { WSLENV: "KEEP/u", KEEP: "yes" });
+  });
+
   for (const [platform, exe, expected] of [
     ["linux", app, paths.get(app)],
     ["win32", app, app],
@@ -111,4 +139,19 @@ test("cancelling during translation stops browser launch", async () => {
   });
   await assert.rejects(host.run("tabs", controller.signal), { name: "AbortError" });
   assert.deepEqual(host.calls, []);
+});
+
+test("a launch answers its window's elements as plain lines", async () => {
+  const elements = '1 button "Seven"\n2 text "0"';
+  const host = load("screen", "darwin", "/opt/app", { pid: 7, window: { window: 42 }, elements });
+  const [{ text }] = (await host.run("launch")).content;
+  const [answer, list] = text.split("\nElements of window 42:\n");
+  assert.deepEqual(JSON.parse(answer), { pid: 7, window: { window: 42 } });
+  assert.equal(list, elements);
+});
+
+test("a launch without elements answers as before", async () => {
+  const ok = { pid: 7, window: { window: 42 } };
+  const host = load("screen", "linux", "/opt/app", ok);
+  assert.deepEqual(JSON.parse((await host.run("launch")).content[0].text), ok);
 });

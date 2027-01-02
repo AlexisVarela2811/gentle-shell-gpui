@@ -2,8 +2,22 @@
 //! usage, memory, profiles, onboarding; and the surge. Floating web and
 //! device cards live in `stages.rs`.
 
+use pi_rpc::desktop_rpc::SessionsScope;
+
 use super::*;
 use crate::shared::language;
+
+/// The machine session `at` runs on, unless it is this computer, by whichever
+/// of its addresses: a tab can follow one of its own server's too.
+fn another_machine<'a>(at: &'a crate::features::remote::SessionRef, cx: &App) -> Option<&'a str> {
+    let machine = at.machine.as_str();
+    let mut machines = crate::features::remote::get(cx)
+        .into_iter()
+        .flat_map(|remote| remote.machines());
+    let here = machine == gentle_core::remote_machines::THIS_MACHINE
+        || machines.any(|m| m.saved.fingerprint == machine && m.is_this_computer());
+    (!here).then_some(machine)
+}
 
 /// The keymap pop-up: a new one replaces the previous one.
 struct KeymapToast;
@@ -21,6 +35,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.recheck_welcome(cx);
+        self.no_folder_chosen(cx);
         match &overlay {
             // Their query took the keyboard as they were built.
             Overlay::Palette(_) | Overlay::Explorer(_) => {}
@@ -60,12 +76,12 @@ impl Workspace {
             .active_session()
             .map(|t| t.read(cx).commands())
             .unwrap_or_default();
-        let workspaces = self.workspace_rows();
+        let workspaces = self.workspace_rows(cx);
         let input = PaletteInput {
             tabs: self.palette_tabs(cx),
             commands,
             workspaces,
-            recent: self.recent_folders_without_workspace(),
+            recent: self.recent_folders_without_workspace(cx),
             root: self.root(),
             category,
             tab_layout: self.tab_layout,
@@ -75,19 +91,27 @@ impl Workspace {
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &PaletteEvent, window, cx| match event {
+            |this, view, event: &PaletteEvent, window, cx| match event {
                 PaletteEvent::Close => this.close_overlay(window, cx),
-                PaletteEvent::Run(PaletteAction::RenameWorkspace { index, name }) => {
-                    // Renaming happens in place; the switcher stays open.
-                    this.rename_workspace(*index, name.clone(), cx);
+                PaletteEvent::RenameClosed => {
+                    let rows = this.workspace_rows(cx);
+                    view.update(cx, |view, cx| view.set_workspaces(rows, window, cx));
+                }
+                PaletteEvent::Run(PaletteAction::RenameWorkspace { id, name }) => {
+                    // Renaming happens in place; the switcher stays open, and
+                    // lists the new name on `RenameClosed`.
+                    this.rename_workspace_by_id(*id, name.clone(), cx);
                 }
                 PaletteEvent::Run(PaletteAction::ForgetFolder(folder)) => {
                     // Removed in place too; the switcher stays open.
                     this.forget_folder(folder, cx);
                 }
                 PaletteEvent::Run(action) => {
+                    let picks = this.takes_pick(cx);
                     this.close_overlay(window, cx);
-                    this.run_palette_action(action.clone(), window, cx);
+                    if !(picks && this.pick(action, window, cx)) {
+                        this.run_palette_action(action.clone(), window, cx);
+                    }
                 }
             },
         );
@@ -96,18 +120,36 @@ impl Workspace {
 
     /// Every workspace as the switcher lists it, in the order the sidebar
     /// draws them, with what its agents do.
-    pub(super) fn workspace_rows(&self) -> Vec<WorkspaceRow> {
+    pub(super) fn workspace_rows(&self, cx: &App) -> Vec<WorkspaceRow> {
         self.workspace_sidebar_order()
             .into_iter()
             .map(|index| (index, &self.spaces[index]))
             .map(|(index, space)| WorkspaceRow {
+                id: space.id,
                 index,
                 name: space.name.clone(),
                 tabs: space.tabs.len(),
                 current: index == self.current,
-                activity: self.space_activity(space),
+                activity: self.space_activity(space, cx),
             })
             .collect()
+    }
+
+    /// Bring every pane's "finished" mark up to date, and what an open
+    /// switcher counts with them.
+    pub(super) fn sync_marks(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for pane in self.panes.values_mut() {
+            changed |= pane.sync_mark(cx);
+        }
+        if !changed {
+            return;
+        }
+        if let Some((Overlay::Palette(view), _)) = &self.overlay {
+            let rows = self.workspace_rows(cx);
+            view.update(cx, |view, cx| view.set_activity(rows, cx));
+        }
+        cx.notify();
     }
 
     /// Lists keymap file problems (one line each) among the notifications and
@@ -163,6 +205,52 @@ impl Workspace {
                 .id::<KeymapToast>(),
             cx,
         );
+        cx.notify();
+    }
+
+    /// Say in the bell, once the first agents had time to start, when agents
+    /// run an older Gentle Shell than the terminal's: nothing else would.
+    pub(super) fn warn_older_shell(cx: &mut Context<Self>) {
+        use gentle_core::backend::Backend;
+        if cfg!(test) || crate::features::backend::saved() != Backend::Local {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            executor.timer(std::time::Duration::from_secs(15)).await;
+            let behind = executor
+                .spawn(async {
+                    let installs = pi_rpc::shell_choice::Installs::here()?;
+                    Some((installs.behind()?, installs.forced))
+                })
+                .await;
+            let Some((versions, forced)) = behind else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.notice_older_shell(&versions, forced, cx)
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn notice_older_shell(
+        &mut self,
+        versions: &(String, String),
+        forced: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let message = crate::features::settings::shell_install::behind_text(versions, forced, cx);
+        self.notices.update(cx, |store, cx| {
+            store.push(
+                gentle_core::transcript::NoticeLevel::Warning,
+                message,
+                "Gentle Shell".into(),
+                None,
+                std::time::Instant::now(),
+            );
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -273,7 +361,9 @@ impl Workspace {
             PaletteAction::ContinueLastSession => self.continue_last_session(window, cx),
             PaletteAction::ToggleSidebar => self.request_sidebar(window, cx),
             PaletteAction::BrowseTabs => self.on_browse_tabs(&BrowseTabs, window, cx),
+            PaletteAction::CommandCenter => self.show_command_center(window, cx),
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),
+            PaletteAction::ToggleTabsSidebar => self.toggle_tabs_sidebar(window, cx),
             PaletteAction::OpenFiles => self.select_right_tool(LayoutTool::Files, window, cx),
             PaletteAction::OpenGit => self.select_right_tool(LayoutTool::Git, window, cx),
             PaletteAction::SetLayoutPreset(preset) => {
@@ -337,8 +427,8 @@ impl Workspace {
             PaletteAction::Screen(screen) => self.open_screen(screen, tab, window, cx),
             PaletteAction::GoToTab(id) => self.go_to_tab(id, window, cx),
             PaletteAction::SwitchWorkspace(index) => self.switch_workspace(index, window, cx),
-            PaletteAction::RenameWorkspace { index, name } => {
-                self.rename_workspace(index, name, cx)
+            PaletteAction::RenameWorkspace { id, name } => {
+                self.rename_workspace_by_id(id, name, cx)
             }
             PaletteAction::DeleteWorkspace(index) => {
                 self.confirm_delete_workspace(index, window, cx)
@@ -349,10 +439,7 @@ impl Workspace {
             }
             PaletteAction::OpenFolder(folder) => self.show_folder(folder, window, cx),
             PaletteAction::ForgetFolder(folder) => self.forget_folder(&folder, cx),
-            PaletteAction::SelectMachine(fingerprint) => {
-                self.selected_machine = Some(fingerprint);
-                cx.notify();
-            }
+            PaletteAction::SelectMachine(fingerprint) => self.select_machine(fingerprint, cx),
             PaletteAction::OpenRemoteSession(at) => {
                 self.on_open_remote_session(&crate::features::remote::OpenSession(at), window, cx)
             }
@@ -401,17 +488,40 @@ impl Workspace {
             return;
         }
         let dir = self.active_cwd(cx);
-        let recent = self.recent_folders();
+        let recent = self.recent_folders(cx);
         let backend = crate::features::backend::saved();
         let view = cx.new(|cx| ExplorerView::new(dir, recent, backend, window, cx));
         let subscription = cx.subscribe_in(
             &view,
             window,
             |this, _, event: &ExplorerEvent, window, cx| {
+                if this.takes_pick(cx) {
+                    this.close_overlay(window, cx);
+                    this.pick_in_explorer(event, window, cx);
+                    return;
+                }
+                // The Command center's message that waited for this folder.
+                let message = match event {
+                    ExplorerEvent::OpenAgent(_) | ExplorerEvent::OpenTerminal(_) => {
+                        this.message_for_the_folder(cx)
+                    }
+                    _ => None,
+                };
+                let choose_model =
+                    matches!(event, ExplorerEvent::OpenAgent(_)) && this.takes_model_choice(cx);
                 this.close_overlay(window, cx);
                 match event {
                     ExplorerEvent::OpenAgent(folder) => {
                         this.show_folder(folder.clone(), window, cx);
+                        if choose_model {
+                            this.choose_model_in_new(window, cx);
+                            return;
+                        }
+                        if let Some(message) = message {
+                            this.show_command_center(window, cx);
+                            this.start_with(&message, this.current, window, cx);
+                            return;
+                        }
                         // "Open Gentle Shell in this folder": a workspace that
                         // has no agent yet gets one; one that has is shown.
                         if !this.agent_tabs().contains(&true) {
@@ -420,6 +530,9 @@ impl Workspace {
                     }
                     ExplorerEvent::OpenTerminal(folder) => {
                         this.show_folder(folder.clone(), window, cx);
+                        if let Some(message) = message {
+                            this.start_with(&message, this.current, window, cx);
+                        }
                         this.open_tab(PaneKind::Terminal, folder.clone(), None, None, window, cx);
                     }
                     ExplorerEvent::OpenFile(path) => this.open_file(path.clone(), window, cx),
@@ -458,10 +571,9 @@ impl Workspace {
 
     /// The folder explorer on the machine whose key is `fingerprint`: its
     /// folders, read through its connection; opening one starts a session
-    /// there, which opens as a tab once it has started. With `for_tab`, a
-    /// tab's id and the folder there it shows: from that folder, and the
-    /// folder picked to show in the tab is shown there instead. Why not,
-    /// when the machine can't.
+    /// there, which opens as a tab once it has started. With `for_tab`, a tab's id and the folder there it
+    /// shows: from that folder, and the folder picked to show in the tab is
+    /// shown there instead. Why not, when the machine can't.
     pub(super) fn open_remote_explorer(
         &mut self,
         fingerprint: String,
@@ -494,11 +606,21 @@ impl Workspace {
                     &view,
                     window,
                     move |this, _, event: &ExplorerEvent, window, cx| {
+                        let picks = this.takes_pick(cx);
+                        // The Command center's message that waited for this folder.
+                        let message = match event {
+                            ExplorerEvent::OpenAgent(_) => this.message_for_the_folder(cx),
+                            _ => None,
+                        };
                         this.close_overlay(window, cx);
                         match event {
                             ExplorerEvent::OpenAgent(folder) => {
                                 let folder = crate::features::explorer::remote_path(folder);
-                                if let Err(why) =
+                                if picks {
+                                    this.pick_folder_there(&fingerprint, &folder, window, cx);
+                                } else if let Some(message) = message {
+                                    this.start_there(&fingerprint, &folder, message, window, cx);
+                                } else if let Err(why) =
                                     crate::features::remote::open_session(&fingerprint, &folder, cx)
                                 {
                                     window.push_notification(Notification::warning(why), cx);
@@ -532,6 +654,20 @@ impl Workspace {
         fingerprint: &str,
         start: crate::features::remote::StartTerminal,
         beside: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_relay_terminal(fingerprint, start, beside, true, window, cx);
+    }
+
+    /// [`Self::open_relay_terminal`]; one attached again to the pane that
+    /// has it shows that pane only with `reveal`.
+    pub(super) fn start_relay_terminal(
+        &mut self,
+        fingerprint: &str,
+        start: crate::features::remote::StartTerminal,
+        beside: Option<PaneId>,
+        reveal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -597,6 +733,14 @@ impl Workspace {
                         remote::refresh_terminals(&machine, cx);
                     }
                     this.show_relay_terminal(machine, title, connection, beside, window, cx);
+                    match reconnecting {
+                        Some(pane) if reveal => this.reveal_pane(pane, window, cx),
+                        // The keyboard was in what it replaced.
+                        Some(pane) if this.home.is_none() && this.focused_pane() == Some(pane) => {
+                            this.focus_active(window, cx)
+                        }
+                        _ => {}
+                    }
                 }
                 Err(why) => window.push_notification(Notification::warning(format!("{why:#}")), cx),
             });
@@ -813,8 +957,9 @@ impl Workspace {
                         // in there, on that machine's credentials.
                         if let Some(machine) = self.active_machine(cx) {
                             let logout = Some(screen == Screen::Logout);
-                            let view = cx
-                                .new(|cx| ProvidersView::for_machine(machine, logout, window, cx));
+                            let view = cx.new(|cx| {
+                                ProvidersView::for_machine(machine, logout, None, window, cx)
+                            });
                             self.attach_providers(view, window, cx);
                         } else if let Some(session) = self.active_session() {
                             let agent = session.read(cx);
@@ -987,47 +1132,45 @@ impl Workspace {
         let remote = session
             .as_ref()
             .and_then(|t| t.read(cx).remote_session().cloned());
-        let (cwd, current) = match (&session, remote) {
+        let (cwd, current) = match (&session, &remote) {
             (Some(_), Some(at)) => (
-                crate::features::remote::session_cwd(&at, cx).unwrap_or_default(),
+                crate::features::remote::session_cwd(at, cx).unwrap_or_default(),
                 None,
             ),
             (Some(t), None) => (t.read(cx).cwd().clone(), t.read(cx).session_file()),
             (None, _) => (self.root(), None),
         };
+        let runs = session.as_ref().and_then(|tab| tab.read(cx).agent());
         let open_tabs = self.open_conversations(cx);
-        let view = cx.new(|cx| SessionsView::new(cwd, current, session, open_tabs, window, cx));
+        let machine = remote.as_ref().and_then(|at| another_machine(at, cx));
+        let shown = self.shown_on(machine, cx).into_iter();
+        let shown = shown.map(|(id, _)| id).collect();
+        let view = cx.new(|cx| {
+            let mut view = SessionsView::new(cwd, current, session, open_tabs, window, cx);
+            view.set_shown(shown);
+            view
+        });
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &SessionsEvent, window, cx| match event {
+            move |this, _, event: &SessionsEvent, window, cx| match event {
                 SessionsEvent::Close => this.close_overlay(window, cx),
+                // With no agent in front (the Command center) it is a new tab.
                 SessionsEvent::NewSession => {
                     this.close_overlay(window, cx);
-                    if let Some(tab) = this.active_session() {
-                        tab.update(cx, |s, cx| s.new_session(window, cx));
+                    match this.active_session() {
+                        Some(tab) => tab.update(cx, |s, cx| s.new_session(window, cx)),
+                        None => this.on_new_tab(&NewTab, window, cx),
                     }
                 }
-                // The agent in the conversation's folder switches to it;
-                // with none there (another project's, or the only agent was
-                // closed) it opens in a new agent tab.
                 SessionsEvent::Open { path, cwd } => {
                     this.close_overlay(window, cx);
-                    let path = path.clone();
-                    match this
-                        .active_session()
-                        .filter(|tab| tab.read(cx).cwd() == cwd)
-                    {
-                        Some(tab) => tab.update(cx, |s, cx| s.open_session(path, cx)),
-                        None => this.open_tab(
-                            PaneKind::Agent,
-                            cwd.clone(),
-                            None,
-                            Some(path),
-                            window,
-                            cx,
-                        ),
-                    }
+                    this.open_conversation(path.clone(), cwd.clone(), window, cx);
+                }
+                SessionsEvent::OpenById { id, scope, cwd } => {
+                    this.close_overlay(window, cx);
+                    let at = remote.clone().map(|at| (at, runs));
+                    this.open_by_id(at, id.clone(), *scope, cwd.clone(), window, cx);
                 }
                 SessionsEvent::Renamed { files, name } => this.show_renamed(files, name, cx),
             },
@@ -1037,40 +1180,265 @@ impl Workspace {
 
     /// Every conversation a tab of this window shows, in every workspace:
     /// built panes with their agent (a canvas keeps its floating agent's
-    /// file), and the saved panes of tabs not built yet.
+    /// file), and the saved panes of tabs not built yet. Not those that follow
+    /// another machine: their files are there, whatever has their path here.
     pub(super) fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
-        let mut open: Vec<OpenTab> = self
+        let open = self.keyed_conversations(None, cx).into_iter();
+        open.map(|(_, tab)| tab).collect()
+    }
+
+    /// Open the conversation saved in `path`, worked on in `cwd`. The tab
+    /// that has it shows, also when it spells the file differently. Else the
+    /// agent in that folder goes to it while it is blank; it never leaves a
+    /// conversation for another, so otherwise, or with no agent there (another
+    /// project's, or the only one was closed), it opens in a new agent tab.
+    /// Of several tabs that have it, the one in front shows, else the first.
+    pub(super) fn open_conversation(
+        &mut self,
+        path: PathBuf,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let front = self.focused_pane();
+        let open = self.keyed_conversations(front, cx);
+        // The one in front may have it under another folder's path: only then
+        // are the files compared, for each one's name is its own.
+        let leads = front.map(SessionKey::Pane);
+        let other = open.first().is_some_and(|(key, tab)| {
+            Some(key) == leads.as_ref()
+                && tab.file != path
+                && tab.file.file_name() == path.file_name()
+        });
+        if let Some((key, _)) = open.iter().find(|(_, tab)| tab.file == path)
+            && !other
+        {
+            self.open_by_key(key, window, cx);
+            return;
+        }
+        let mut files: Vec<PathBuf> = open.into_iter().map(|(_, tab)| tab.file).collect();
+        files.push(path.clone());
+        let folder = cwd.clone();
+        // Chosen now: the user may show another tab meanwhile.
+        let agent = self
+            .active_session()
+            .filter(|tab| *tab.read(cx).cwd() == cwd);
+        cx.spawn_in(window, async move |this, cx| {
+            let file = path.clone();
+            let (resolved, runs) = cx
+                .background_executor()
+                .spawn(async move {
+                    let backend = crate::features::backend::for_tab(&folder);
+                    let resolved = resolved_open_paths(&files, &backend);
+                    (resolved, crate::features::sessions::file_agent(&file))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // The tabs as they are now: one opened meanwhile compares by
+                // the path it gives.
+                let file = |file: &PathBuf| resolved.get(file).unwrap_or(file).clone();
+                let wanted = file(&path);
+                let mut open = this.keyed_conversations(front, cx).into_iter();
+                if let Some((key, _)) = open.find(|(_, tab)| file(&tab.file) == wanted) {
+                    this.open_by_key(&key, window, cx);
+                    return;
+                }
+                // Closed meanwhile, it has no tab to show it in.
+                let mut panes = this.panes.values();
+                // Only the agent that had a conversation goes on with it.
+                let agent = agent.filter(|agent| {
+                    panes.any(|pane| pane.session.as_ref() == Some(agent))
+                        && agent.read(cx).agent() == runs
+                        && agent.read(cx).is_blank()
+                });
+                match agent {
+                    Some(tab) => tab.update(cx, |s, cx| s.resume_when_ready(path, cx)),
+                    None => this.open_conversation_tab(runs, cwd, path, window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Open the conversation `id` that the Shell of an agent tab listed for
+    /// its folder `cwd` and finds in `scope`: the tab that shows it, else a
+    /// new one on the same machine (`at`: the session that tab follows on
+    /// another one, and what runs it), whose agent goes to it by its id.
+    fn open_by_id(
+        &mut self,
+        at: Option<(crate::features::remote::SessionRef, Option<Agent>)>,
+        id: String,
+        scope: Option<SessionsScope>,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote;
+        let runs = at.as_ref().and_then(|(_, runs)| *runs);
+        let machine = at.as_ref().and_then(|(at, _)| another_machine(at, cx));
+        let mut shown = self.shown_on(machine, cx).into_iter();
+        if let Some((_, key)) = shown.find(|(shown, _)| *shown == id) {
+            // With no tab yet, the one on its way will show it.
+            if let Some(key) = key {
+                self.open_by_key(&key, window, cx);
+            }
+            return;
+        }
+        let Some(machine) = machine else {
+            let pane = self.new_agent_pane(cwd, None, None, true, window, cx);
+            self.push_pane_tab(pane, window, cx);
+            self.resume_in(pane, id, scope, cx);
+            return;
+        };
+        let answer = match remote::start_there(machine, &cwd.to_string_lossy(), runs, cx) {
+            Ok(answer) => answer,
+            Err(why) => {
+                window.push_notification(Notification::warning(why), cx);
+                return;
+            }
+        };
+        let machine = machine.to_owned();
+        self.resuming_there.push((machine.clone(), id.clone()));
+        cx.spawn_in(window, async move |this, cx| {
+            let started = answer.recv().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.resuming_there
+                    .retain(|(on, coming)| *on != machine || *coming != id);
+                let started = match started {
+                    Ok(Ok(session)) => all_sessions::session_ref(&machine, &session, cx)
+                        .ok_or_else(|| language::text(cx, "command_center.closed")),
+                    Ok(Err(why)) => Err(why),
+                    // The connection ended first.
+                    Err(_) => Err(command_center::not_connected(&machine, cx)
+                        .unwrap_or_else(|| language::text(cx, "command_center.closed"))),
+                };
+                let at = match started {
+                    Ok(at) => at,
+                    Err(why) => {
+                        window.push_notification(Notification::warning(why), cx);
+                        return;
+                    }
+                };
+                this.open_relay_session(at.clone(), false, window, cx);
+                if let Some(pane) = this.remote_session_pane(&at.machine, &at.session, cx) {
+                    this.resume_in(pane, id, scope, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The agent of `pane` goes to the conversation `id` once it can.
+    fn resume_in(
+        &mut self,
+        pane: PaneId,
+        id: String,
+        scope: Option<SessionsScope>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(agent) = self.panes.get(&pane).and_then(|pane| pane.session.clone()) {
+            agent.update(cx, |agent, cx| agent.resume_by_id(id, scope, cx));
+        }
+    }
+
+    /// The conversations of `machine` (this computer with none) the window
+    /// has open, by id, each with its tab: the ones its agents show or are
+    /// about to, those of the tabs not built yet, and, with no tab so far,
+    /// the ones a session is being started for on that machine. Not those of
+    /// a stopped tab whose session closed there: it can't go on with them.
+    fn shown_on(&self, machine: Option<&str>, cx: &App) -> Vec<(String, Option<SessionKey>)> {
+        let mut agents: Vec<_> = self
             .panes
-            .values()
-            .filter_map(|pane| match &pane.session {
+            .iter()
+            .filter_map(|(pane, it)| Some((*pane, it.session.as_ref()?.read(cx))))
+            .filter(|(_, agent)| {
+                agent
+                    .remote_session()
+                    .and_then(|at| another_machine(at, cx))
+                    == machine
+            })
+            .filter(|(_, agent)| {
+                let dead = |at| agent.stopped() && all_sessions::closed_there(at, cx);
+                !(machine.is_some() && agent.remote_session().is_some_and(dead))
+            })
+            .filter_map(|(pane, agent)| Some((pane, agent.conversation_id()?.to_string())))
+            .collect();
+        agents.sort_unstable();
+        let mut shown: Vec<_> = agents
+            .into_iter()
+            .map(|(pane, id)| (id, Some(SessionKey::Pane(pane))))
+            .collect();
+        match machine {
+            None => {
+                let open = self.keyed_conversations(None, cx).into_iter();
+                let unbuilt = open.filter(|(_, tab)| tab.session.is_none());
+                shown.extend(unbuilt.filter_map(|(key, tab)| {
+                    let id = gentle_core::sessions::file_session_id(&tab.file)?;
+                    Some((id.to_string(), Some(key)))
+                }));
+            }
+            Some(machine) => {
+                let coming = self.resuming_there.iter();
+                let coming = coming.filter(|(on, _)| on == machine);
+                shown.extend(coming.map(|(_, id)| (id.clone(), None)));
+            }
+        }
+        shown
+    }
+
+    /// [`Self::open_conversations`], each with how its tab opens: pane
+    /// `front`'s first, then in the order of the tabs.
+    fn keyed_conversations(&self, front: Option<PaneId>, cx: &App) -> Vec<(SessionKey, OpenTab)> {
+        let mut open: Vec<(SessionKey, OpenTab)> = self
+            .panes
+            .iter()
+            .filter_map(|(id, pane)| match &pane.session {
                 Some(session) => {
-                    let file = {
-                        let agent = session.read(cx);
-                        agent
-                            .session_file()
-                            .or_else(|| agent.launching_session().cloned())
-                    };
-                    file.map(|file| OpenTab {
-                        file,
-                        session: Some(session.clone()),
+                    let agent = session.read(cx);
+                    if agent
+                        .remote_session()
+                        .and_then(|at| another_machine(at, cx))
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    let file = agent.session_file();
+                    let file = file.or_else(|| agent.launching_session().cloned());
+                    file.map(|file| {
+                        let session = Some(session.downgrade());
+                        (SessionKey::Pane(*id), OpenTab { file, session })
                     })
                 }
-                None => pane.session_file.clone().map(|file| OpenTab {
-                    file,
-                    session: None,
+                None => pane.session_file.clone().map(|file| {
+                    let session = None;
+                    (SessionKey::Pane(*id), OpenTab { file, session })
                 }),
             })
             .collect();
-        for tab in self.spaces.iter().flat_map(|space| &space.tabs) {
+        // Where each one's tab is, the ones in none last.
+        let mut place = HashMap::new();
+        let tabs = self.spaces.iter().flat_map(|space| &space.tabs);
+        for (ix, tab) in tabs.enumerate() {
+            for (leaf, id) in tab.leaves().into_iter().enumerate() {
+                place.insert(SessionKey::Pane(id), (ix, leaf));
+            }
             if let Some(saved) = tab.state.unbuilt() {
-                open.extend(saved.layout.leaves().into_iter().filter_map(|pane| {
-                    pane.session.map(|file| OpenTab {
-                        file,
-                        session: None,
-                    })
-                }));
+                for (leaf, pane) in saved.layout.leaves().into_iter().enumerate() {
+                    let Some(file) = pane.session else {
+                        continue;
+                    };
+                    let key = SessionKey::Saved { tab: tab.id, leaf };
+                    place.insert(key.clone(), (ix, leaf));
+                    let session = None;
+                    open.push((key, OpenTab { file, session }));
+                }
             }
         }
+        let front = front.map(SessionKey::Pane);
+        open.sort_by_key(|(key, _)| {
+            let place = place.get(key);
+            (Some(key) != front.as_ref(), place.is_none(), place.copied())
+        });
         open
     }
 
@@ -1127,6 +1495,12 @@ impl Workspace {
         self.open_profile(None, window, cx);
     }
 
+    /// The profiles library for where the Command center's new session goes.
+    pub(super) fn open_profiles_of_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self.new_session_cwd(cx);
+        self.open_profile_in(cwd, None, window, cx);
+    }
+
     /// Open the profiles library, on `profile` when one is given.
     pub(super) fn open_profile(
         &mut self,
@@ -1136,16 +1510,53 @@ impl Workspace {
     ) {
         self.start_active_session(window, cx);
         let cwd = self.active_cwd(cx);
-        let models = self
-            .active_session()
-            .map(|t| session_models(t.read(cx)))
-            .unwrap_or_default();
+        self.open_profile_in(cwd, profile, window, cx);
+    }
+
+    fn open_profile_in(
+        &mut self,
+        cwd: PathBuf,
+        profile: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let session = self.active_session();
+        let models = self.profile_models(session.as_ref(), cx);
+        // Its list comes while the screen is open.
+        if session.is_none() && models.is_empty() {
+            self.follow_one_here(window, cx);
+        }
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
         if let Some(profile) = profile {
             view.update(cx, |view, cx| view.show_profile(profile, cx));
         }
         self.show_profiles(view, window, cx);
+    }
+
+    /// The models Profiles lists on `session`: its agent's. On none, those an
+    /// agent of this computer offers, where its profiles are: any has them all.
+    fn profile_models(&self, session: Option<&Entity<SessionView>>, cx: &App) -> Vec<ModelChoice> {
+        if let Some(session) = session {
+            return session_models(session.read(cx));
+        }
+        let agents = self.panes.keys().filter_map(|id| {
+            let agent = self.pane_agent(*id, cx)?;
+            let agent = agent.read(cx);
+            let models = session_models(agent);
+            (!models.is_empty() && agent.runs_here()).then_some((id, models))
+        });
+        // The same one each time, so that their order stays.
+        let first = agents.min_by_key(|(id, _)| **id);
+        first.map(|(_, models)| models).unwrap_or_default()
+    }
+
+    /// Give the open Profiles the models there are now.
+    pub(super) fn sync_profile_models(&self, cx: &mut Context<Self>) {
+        let Some((Overlay::Profiles(view), _)) = &self.overlay else {
+            return;
+        };
+        let models = self.profile_models(view.read(cx).session(), cx);
+        view.update(cx, |view, cx| view.set_models(models, cx));
     }
 
     /// Show the profiles library `view`, which reads and edits the active
@@ -1157,41 +1568,47 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         view.update(cx, |view, cx| view.keep_keyboard(window, cx));
-        let subscription = cx.subscribe_in(&view, window, |this, _, event: &ProfilesEvent, window, cx| {
-            let tab = this.active_session();
-            match event {
-                ProfilesEvent::Close => this.close_overlay(window, cx),
-                ProfilesEvent::Changed => {}
-                // The tab's machine's Sign in, or this computer's.
-                ProfilesEvent::SignIn => this.open_providers(window, cx),
-                ProfilesEvent::RunCommand(text) => {
-                    if let Some(tab) = tab {
-                        let text = text.clone();
-                        tab.update(cx, |s, cx| s.run_prompt(text, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &ProfilesEvent, window, cx| {
+                let tab = this.active_session();
+                match event {
+                    ProfilesEvent::Close => this.close_overlay(window, cx),
+                    ProfilesEvent::Changed => {}
+                    // The tab's machine's Sign in, or this computer's.
+                    ProfilesEvent::SignIn => this.open_providers(window, cx),
+                    ProfilesEvent::RunCommand(text) => {
+                        if let Some(tab) = tab {
+                            let text = text.clone();
+                            tab.update(cx, |s, cx| s.run_prompt(text, cx));
+                        }
+                    }
+                    // Read from this computer's files by Make default: never for
+                    // another machine's session.
+                    ProfilesEvent::SwitchOrchestrator { model, thinking } => {
+                        if let Some(tab) = tab.filter(|tab| !tab.read(cx).is_remote()) {
+                            let (model, thinking) = (model.clone(), thinking.clone());
+                            tab.update(cx, |s, cx| s.go_on_with(model, thinking, cx));
+                        }
+                    }
+                    ProfilesEvent::UseInSession {
+                        profile,
+                        model,
+                        thinking,
+                    } => {
+                        if let Some(tab) = tab {
+                            let (profile, model, thinking) =
+                                (profile.clone(), model.clone(), thinking.clone());
+                            tab.update(cx, |s, cx| s.use_profile(profile, model, thinking, cx));
+                        }
                     }
                 }
-                // Read from this computer's files by Make default: never for
-                // another machine's session.
-                ProfilesEvent::SwitchOrchestrator { model, thinking } => {
-                    if let Some(tab) = tab.filter(|tab| !tab.read(cx).is_remote()) {
-                        let ((provider, id), thinking) = (model.clone(), thinking.clone());
-                        tab.update(cx, |s, cx| {
-                            s.send_command(serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}), cx);
-                            if let Some(level) = thinking {
-                                s.send_command(serde_json::json!({"type": "set_thinking_level", "level": level}), cx);
-                            }
-                        });
-                    }
-                }
-                ProfilesEvent::UseInSession { profile, model, thinking } => {
-                    if let Some(tab) = tab {
-                        let (profile, model, thinking) = (profile.clone(), model.clone(), thinking.clone());
-                        tab.update(cx, |s, cx| s.use_profile(profile, model, thinking, cx));
-                    }
-                }
-            }
-        });
+            },
+        );
         self.show_overlay(Overlay::Profiles(view), subscription, window, cx);
+        // The composer's switch read them before.
+        self.sync_profile_models(cx);
     }
 
     /// Configuration on its Updates page, for the title-bar update pill.
@@ -1420,33 +1837,41 @@ impl Workspace {
     /// The Sign in screen for the active agent, else this computer's.
     pub(super) fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active_session() {
-            Some(session) => self.open_providers_for(&session, window, cx),
+            Some(session) => self.open_providers_for(&session, None, window, cx),
             None => self.open_providers_here(window, cx),
         }
     }
 
     /// The Sign in screen where `session`'s agent runs: another machine,
-    /// when it follows one of its sessions, else its own backend.
+    /// when it follows one of its sessions, else its own backend. With
+    /// `start`, it goes straight to sign in to that agent, or to install it.
     pub(super) fn open_providers_for(
         &mut self,
         session: &Entity<SessionView>,
+        start: Option<Agent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let view = match Self::machine_of(session, cx) {
-            Some(machine) => cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx)),
+            Some(machine) => {
+                cx.new(|cx| ProvidersView::for_machine(machine, None, start, window, cx))
+            }
             None => {
                 let agent = session.read(cx);
                 let (cwd, backend) = (agent.cwd().clone(), agent.credential_backend());
-                cx.new(|cx| ProvidersView::for_agent(cwd, backend, window, cx))
+                cx.new(|cx| ProvidersView::for_agent(cwd, backend, window, cx).starting(start))
             }
         };
         self.attach_providers(view, window, cx);
     }
 
     /// This computer's Sign in screen.
-    fn open_providers_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self.active_cwd(cx);
+    pub(super) fn open_providers_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = if self.welcomed == super::welcomes::Welcomes::Yes {
+            self.new_session_cwd(cx)
+        } else {
+            self.active_cwd(cx)
+        };
         let view = cx.new(|cx| ProvidersView::new(cwd, window, cx));
         self.attach_providers(view, window, cx);
     }
@@ -1481,7 +1906,7 @@ impl Workspace {
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &ProvidersEvent, window, cx| match event {
+            |this, providers, event: &ProvidersEvent, window, cx| match event {
                 ProvidersEvent::Close => {
                     this.close_overlay(window, cx);
                     // Signed in from the welcome screen: back to its sequence.
@@ -1493,6 +1918,11 @@ impl Workspace {
                 // another machine only the tabs following its sessions,
                 // which ask their agent there (`reload_credentials`).
                 ProvidersEvent::Changed(machine) => {
+                    if machine.is_none()
+                        && let Some(view) = &this.resume_welcome
+                    {
+                        view.update(cx, |view, cx| view.check_again(cx));
+                    }
                     // A canvas' floating agent signs in from its own buttons.
                     let agents: Vec<_> = this
                         .panes
@@ -1503,6 +1933,33 @@ impl Workspace {
                         let on = tab.read(cx).remote_session().map(|at| at.machine.clone());
                         if machine.is_none() || on == *machine {
                             tab.update(cx, |session, cx| session.reload_credentials(window, cx));
+                        }
+                    }
+                }
+                ProvidersEvent::AgentChanged(machine) => {
+                    if machine.is_none()
+                        && let Some(view) = &this.resume_welcome
+                    {
+                        let agy = pi_rpc::remote::relay::Agent::Antigravity;
+                        let signed_in = providers.read(cx).signed_in_here(agy);
+                        view.update(cx, |view, cx| {
+                            if signed_in {
+                                view.antigravity_signed_in(cx);
+                            }
+                            view.check_again(cx)
+                        });
+                    }
+                    let here = gentle_core::remote_machines::THIS_MACHINE;
+                    let changed = machine.as_deref().unwrap_or(here);
+                    let agents: Vec<_> = this
+                        .panes
+                        .keys()
+                        .filter_map(|id| this.pane_agent(*id, cx))
+                        .collect();
+                    for tab in agents {
+                        let on = tab.read(cx).remote_session().map(|at| at.machine.clone());
+                        if on.as_deref().unwrap_or(here) == changed {
+                            tab.update(cx, |session, cx| session.agent_changed(window, cx));
                         }
                     }
                 }
@@ -1562,11 +2019,7 @@ impl Workspace {
             &view,
             window,
             |this, view, event: &WelcomeEvent, window, cx| match event {
-                // First run has no workspace yet: the explorer follows.
-                WelcomeEvent::Close => {
-                    this.close_overlay(window, cx);
-                    this.ask_for_workspace(window, cx);
-                }
+                WelcomeEvent::Close => this.close_overlay(window, cx),
                 // Providers takes the window; closing it returns to the welcome.
                 WelcomeEvent::Setup(OnboardingEvent::SignIn) => {
                     this.resume_welcome = Some(view.clone());
@@ -2148,6 +2601,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            agent: None,
         };
         let space = Space::new("A".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |ws, window, cx| {
@@ -2318,6 +2772,258 @@ mod tests {
             }
         }
 
+        /// S21: a tab's Sign in goes straight to the page of its agent, on
+        /// its machine, once it is known to be there; a page that isn't its
+        /// maker's is never opened, whatever that machine says, and what
+        /// isn't there is installed first.
+        #[gpui_kit::test]
+        fn a_tabs_sign_in_goes_straight_to_its_agent(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            use pi_rpc::LoginRequest;
+            use pi_rpc::remote::relay::Agent;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, _dir, _) = studio(cx, "straight", hello.clone());
+            let tab = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            let page = "https://claude.ai/oauth?x=1";
+            for (install, already, url) in [
+                (false, false, "http://claude.ai/oauth"),
+                (false, false, "https://claude.ai.elsewhere.test/"),
+                (false, false, page),
+                (true, false, page),
+                (true, true, page),
+            ] {
+                let (desktop, relay) = relay_pair();
+                cx.update(|_, cx| {
+                    let queue = &mut cx.global_mut::<TestLoginConnections>().0;
+                    queue.push_back((desktop, hello.clone()));
+                });
+                tab.update(&mut cx, |_, cx| {
+                    cx.emit(SessionEvent::SignIn(Agent::Claude))
+                });
+                assert_eq!(next_record(&mut cx, &relay), wire::login_open("login"));
+                relay.send(&wire::login_opened("login")).unwrap();
+                let asked = |request: &LoginRequest| wire::login_input("login", request);
+                assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::List));
+                let says = |message: Value| {
+                    relay.send(&wire::login_message("login", &message)).unwrap();
+                };
+                let row = |checking: bool| {
+                    let oauth = json!({"label": "Claude", "subscription": true});
+                    json!({"type": "providers", "providers": [{"id": "claude-code",
+                        "name": "Claude", "configured": false, "checking": checking,
+                        "install": install && !checking,
+                        "oauth": if install { Value::Null } else { oauth }}]})
+                };
+                says(row(true));
+                says(row(false));
+                let provider = "claude-code".to_string();
+                let login = LoginRequest::Login {
+                    provider: provider.clone(),
+                    oauth: true,
+                };
+                if install {
+                    let installs = LoginRequest::Install { provider };
+                    assert_eq!(next_record(&mut cx, &relay), asked(&installs));
+                    says(json!({"type": "done", "provider": "claude-code"}));
+                    assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::List));
+                    cx.run_until_parked();
+                    // Whether somebody is signed in from before isn't known.
+                    assert!(cx.debug_bounds("sign-in-installed").is_none());
+                    says(row(true));
+                    let oauth = json!({"label": "Claude", "subscription": true});
+                    says(
+                        json!({"type": "providers", "providers": [{"id": "claude-code",
+                        "name": "Claude", "configured": already, "oauth": oauth}]}),
+                    );
+                    let next = if already {
+                        "installed-signed-in"
+                    } else {
+                        "sign-in-installed"
+                    };
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while cx.debug_bounds(next).is_none() {
+                        assert!(Instant::now() < deadline, "{next} isn't shown");
+                        std::thread::sleep(Duration::from_millis(10));
+                        cx.run_until_parked();
+                    }
+                    if already {
+                        assert!(cx.debug_bounds("sign-in-installed").is_none());
+                        let ends = cx.debug_bounds("flow-back").expect("its Done");
+                        cx.simulate_click(ends.center(), Default::default());
+                        cx.run_until_parked();
+                        workspace.read_with(&cx, |ws, _| assert!(ws.overlay.is_none()));
+                        continue;
+                    }
+                    let next = cx.debug_bounds(next).unwrap();
+                    cx.simulate_click(next.center(), Default::default());
+                }
+                assert_eq!(next_record(&mut cx, &relay), asked(&login));
+                // What the other machine opened there is opened here all the same.
+                says(
+                    json!({"type": "event", "event": {"type": "auth_url", "url": url, "opened": true}}),
+                );
+                if url == page {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while cx.opened_url().as_deref() != Some(page) {
+                        assert!(Instant::now() < deadline, "the page wasn't opened");
+                        std::thread::sleep(Duration::from_millis(10));
+                        cx.run_until_parked();
+                    }
+                    // No browser may have opened: its address can be copied.
+                    let copy = loop {
+                        if let Some(copy) = cx.debug_bounds("copy-url") {
+                            break copy;
+                        }
+                        assert!(Instant::now() < deadline, "its address isn't shown");
+                        std::thread::sleep(Duration::from_millis(10));
+                        cx.run_until_parked();
+                    };
+                    cx.simulate_click(copy.center(), Default::default());
+                    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+                    assert_eq!(copied.as_deref(), Some(page));
+                    // Continue with no code yet asks nothing and keeps the field.
+                    let prompt = json!({"type": "manual_code", "message": "Code"});
+                    says(json!({"type": "prompt", "id": 1, "prompt": prompt}));
+                    let mut submit = None;
+                    while submit.is_none() {
+                        assert!(Instant::now() < deadline, "the code isn't asked for");
+                        std::thread::sleep(Duration::from_millis(10));
+                        cx.run_until_parked();
+                        submit = cx.debug_bounds("auth-submit");
+                    }
+                    cx.simulate_click(submit.unwrap().center(), Default::default());
+                    cx.run_until_parked();
+                    assert!(cx.debug_bounds("auth-submit").is_some());
+                    // Done, one click goes back to the conversation.
+                    says(json!({"type": "done", "provider": "claude-code"}));
+                    assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::List));
+                    cx.run_until_parked();
+                    let ends = cx.debug_bounds("flow-back").expect("its Done");
+                    cx.simulate_click(ends.center(), Default::default());
+                    cx.run_until_parked();
+                    workspace.read_with(&cx, |ws, _| assert!(ws.overlay.is_none()));
+                } else {
+                    assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::Cancel));
+                    assert_eq!(cx.opened_url(), None, "{url}");
+                }
+                cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            }
+        }
+
+        /// A machine that lies opens nothing here and copies nothing: an
+        /// agent's sign-in has only the page of its maker.
+        #[gpui_kit::test]
+        fn a_lying_machine_opens_nothing(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            use pi_rpc::LoginRequest;
+            use pi_rpc::remote::relay::Agent;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, _dir, _) = studio(cx, "lying", hello.clone());
+            let tab = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            for event in [
+                json!({"type": "device_code", "userCode": "AB",
+                    "verificationUri": "http://evil.test/x"}),
+                json!({"type": "auth_url", "url": "https://claude.ai\\@evil.test/x"}),
+            ] {
+                let (desktop, relay) = relay_pair();
+                cx.update(|_, cx| {
+                    let queue = &mut cx.global_mut::<TestLoginConnections>().0;
+                    queue.push_back((desktop, hello.clone()));
+                });
+                tab.update(&mut cx, |_, cx| {
+                    cx.emit(SessionEvent::SignIn(Agent::Claude))
+                });
+                assert_eq!(next_record(&mut cx, &relay), wire::login_open("login"));
+                relay.send(&wire::login_opened("login")).unwrap();
+                let list = wire::login_input("login", &LoginRequest::List);
+                assert_eq!(next_record(&mut cx, &relay), list);
+                let says =
+                    |message: Value| relay.send(&wire::login_message("login", &message)).unwrap();
+                says(
+                    json!({"type": "providers", "providers": [{"id": "claude-code",
+                    "name": "Claude", "configured": false,
+                    "oauth": {"label": "Claude", "subscription": true}}]}),
+                );
+                next_record(&mut cx, &relay);
+                says(json!({"type": "event", "event": event}));
+                // It asks for the list again once this is read.
+                says(json!({"type": "done", "provider": "claude-code"}));
+                while next_record(&mut cx, &relay) != list {}
+                assert_eq!(cx.opened_url(), None, "{event}");
+                let copied = cx.update(|_, cx| cx.read_from_clipboard());
+                assert!(copied.is_none(), "{event}");
+                cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            }
+        }
+
+        /// From the list of providers, one that ended goes back to it.
+        #[gpui_kit::test]
+        fn a_sign_in_from_the_list_goes_back_to_it(cx: &mut TestAppContext) {
+            use pi_rpc::LoginRequest;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, _dir, _) = studio(cx, "from-list", hello.clone());
+            let (desktop, relay) = relay_pair();
+            cx.update(|window, cx| {
+                let queue = &mut cx.global_mut::<TestLoginConnections>().0;
+                queue.push_back((desktop, hello));
+                workspace.update(cx, |ws, cx| ws.open_providers(window, cx));
+            });
+            next_record(&mut cx, &relay);
+            relay.send(&wire::login_opened("login")).unwrap();
+            next_record(&mut cx, &relay);
+            let row = json!({"type": "providers", "providers": [{"id": "claude-code",
+                "name": "Claude", "configured": false, "install": true}]});
+            relay.send(&wire::login_message("login", &row)).unwrap();
+            let view = sign_in(&workspace, &mut cx);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while cx.debug_bounds("install-claude-code").is_none() {
+                assert!(Instant::now() < deadline, "its row isn't shown");
+                std::thread::sleep(Duration::from_millis(10));
+                cx.run_until_parked();
+            }
+            let row = cx.debug_bounds("install-claude-code").unwrap();
+            cx.simulate_click(row.center(), Default::default());
+            next_record(&mut cx, &relay);
+            let done = json!({"type": "done", "provider": "claude-code"});
+            relay.send(&wire::login_message("login", &done)).unwrap();
+            let list = wire::login_input("login", &LoginRequest::List);
+            assert_eq!(next_record(&mut cx, &relay), list);
+            cx.run_until_parked();
+            let back = cx.debug_bounds("flow-back").expect("its Back");
+            cx.simulate_click(back.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(sign_in(&workspace, &mut cx), view);
+            assert!(cx.debug_bounds("install-claude-code").is_some());
+        }
+
+        /// Where it can't sign in to an agent it says so, and nothing of Gentle
+        /// Shell's sign-in, which is no use to it.
+        #[gpui_kit::test]
+        fn an_agent_that_cant_be_signed_in_to_there_says_so(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            use pi_rpc::remote::relay::Agent;
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, _dir, fingerprint) = studio(cx, "no-agent", hello);
+            let tab = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            for expected in [
+                "The server on studio is too old to sign in from here. Update it and try again.",
+                "studio isn't connected. Connect to it and try again.",
+            ] {
+                tab.update(&mut cx, |_, cx| {
+                    cx.emit(SessionEvent::SignIn(Agent::Claude))
+                });
+                cx.run_until_parked();
+                sign_in(&workspace, &mut cx).read_with(&cx, |view, _| {
+                    assert_eq!(view.machine_refusal(), Some(expected));
+                });
+                assert!(cx.debug_bounds("providers-machine-terminal").is_none());
+                cx.update(|window, cx| {
+                    workspace.update(cx, |ws, cx| ws.close_overlay(window, cx));
+                    remote::remove_machine(&fingerprint, cx);
+                });
+            }
+        }
+
         /// A machine whose server is from before signing in there says so,
         /// by its name, and offers a terminal there; nothing is asked of
         /// this computer's helper or the machine.
@@ -2402,6 +3108,46 @@ mod tests {
             })
         }
 
+        /// A canvas pane follows its floating agent to another conversation:
+        /// a notice of the new one opens it and is read with it, and one of
+        /// the last conversation no longer opens (review on issue #586).
+        #[gpui_kit::test]
+        fn a_canvas_agents_notices_follow_its_conversation(cx: &mut TestAppContext) {
+            use crate::features::notices::Reach;
+            use pi_rpc::Incoming;
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, dir, _) = studio(cx, "canvas-notices", hello);
+            let agent = canvas_agent(&workspace, &dir, Default::default(), &mut cx);
+            for session in ["a", "b"] {
+                let shown = json!({"type": pi_rpc::remote::SNAPSHOT,
+                    "messages": [], "state": {"sessionId": session}});
+                let error = json!({"id": session, "method": "notify",
+                    "message": format!("from {session}"), "notifyType": "error"});
+                let batch = [
+                    Incoming::Event(shown),
+                    Incoming::Ui(serde_json::from_value(error).unwrap()),
+                ];
+                cx.update(|window, cx| {
+                    agent.update(cx, |agent, cx| agent.handle_batch(batch, window, cx))
+                });
+                cx.run_until_parked();
+            }
+            let notices = workspace.update(&mut cx, |ws, cx| {
+                ws.read_notices_of(ws.focused_pane().unwrap(), cx);
+                let store = ws.notices.read(cx);
+                store
+                    .iter()
+                    .filter(|notice| notice.message.starts_with("from "))
+                    .map(|notice| {
+                        let reach = ws.notice_reach(&notice.origin.unwrap());
+                        (notice.message.clone(), reach, notice.read)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(notices[0], ("from b".into(), Reach::Open, true));
+            assert_eq!(notices[1].1, Reach::SessionGone);
+        }
+
         /// A Sign in button in a canvas' floating agent signs in where that
         /// agent runs, this computer, while the workspace's active agent
         /// follows another machine; a button in that tab still goes there.
@@ -2471,6 +3217,7 @@ mod tests {
                         session: None,
                         title: None,
                         served: None,
+                        agent: None,
                     };
                     let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
                     // Set as its start would, before showing it starts it.
@@ -2541,6 +3288,7 @@ mod tests {
                         session: None,
                         title: None,
                         served: None,
+                        agent: None,
                     };
                     let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
                     ws.push_pane_tab(pane, window, cx);

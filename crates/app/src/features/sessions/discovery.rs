@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use gentle_core::sessions::{ProjectCwds, SessionSummary, file_session_id, sort_newest_first};
 use serde_json::Value;
 
+use crate::features::remote::agent_of_file;
+
 use super::Scope;
 use super::summary::cached_summary;
 
@@ -44,29 +46,71 @@ fn candidate_files(agent_home: &Path, project: &ProjectCwds, scope: Scope) -> (V
     if let Some(custom) = configured_session_dir(agent_home) {
         return (jsonl_files(&custom), scope == Scope::Project);
     }
-    let root = agent_home.join("sessions");
+    (
+        project_files(&agent_home.join("sessions"), project, scope),
+        false,
+    )
+}
+
+/// The session files for `scope` under `root`, one folder per project.
+fn project_files(root: &Path, project: &ProjectCwds, scope: Scope) -> Vec<PathBuf> {
     match scope {
         Scope::Project => {
-            let files = project
-                .dir_names()
-                .iter()
-                .flat_map(|name| jsonl_files(&root.join(name)))
-                .collect();
-            (files, false)
+            let names = project.dir_names();
+            let folders = names.iter().map(|name| root.join(name));
+            folders.flat_map(|folder| jsonl_files(&folder)).collect()
         }
         Scope::All => {
-            let Ok(entries) = std::fs::read_dir(&root) else {
-                return (Vec::new(), false);
+            let Ok(entries) = std::fs::read_dir(root) else {
+                return Vec::new();
             };
-            let files = entries
+            entries
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.is_dir())
                 .flat_map(|d| jsonl_files(&d))
-                .collect();
-            (files, false)
+                .collect()
         }
     }
+}
+
+/// The folder with the conversations of the agents that aren't Gentle Shell.
+pub(super) fn others_dir() -> Option<PathBuf> {
+    Some(server_dir()?.join(gentle_core::server_state::AGENT_SESSIONS))
+}
+
+/// The state folder of the server this app runs.
+pub(crate) fn server_dir() -> Option<PathBuf> {
+    use gentle_core::server_state::{Platform, state_dir};
+    let var = |name: &str| {
+        let value = std::env::var_os(name)?;
+        (!value.is_empty()).then(|| PathBuf::from(value))
+    };
+    let explicit = crate::features::remote::own_server_dir()
+        .or_else(|| var(crate::features::remote::SERVER_DIR));
+    let platform = if cfg!(target_os = "macos") {
+        Platform::MacOs
+    } else if cfg!(windows) {
+        Platform::Windows(var("LOCALAPPDATA"))
+    } else {
+        Platform::Unix(var("XDG_STATE_HOME"))
+    };
+    state_dir(explicit, platform, dirs::home_dir())
+}
+
+/// The conversations under `dir` ([`others_dir`]) of agents this app can go
+/// on with, newest first. They run on this computer, whatever Gentle Shell's
+/// do, so their folder is its own. Blocking: call off the UI thread.
+pub(super) fn list_others(dir: Option<&Path>, cwd: &Path, scope: Scope) -> Vec<SessionSummary> {
+    let project = ProjectCwds::new(cwd, &gentle_core::backend::Backend::Local);
+    let files = dir.map(|dir| project_files(dir, &project, scope));
+    let mut sessions = read_summaries(&files.unwrap_or_default());
+    sessions.retain(|session| {
+        let agent = session.agent.as_deref();
+        agent.is_some_and(|agent| agent_of_file(agent).is_some())
+    });
+    sort_newest_first(&mut sessions);
+    sessions
 }
 
 /// Sessions for `scope`, newest first, for the folder `cwd` as this computer

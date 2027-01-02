@@ -945,7 +945,12 @@ impl HtmlView {
                     .whitespace_normal()
                     .child(error.clone()),
             ),
-            (None, None, Some(live)) => page.child(live.clone()),
+            (None, None, Some(live)) => {
+                live.update(cx, |live, _| {
+                    live.set_card(vec![ui::panel(), ui::surface()])
+                });
+                page.child(live.clone())
+            }
             (None, None, None) => page,
         };
         div()
@@ -978,7 +983,7 @@ impl HtmlView {
             .justify_center()
             .gap_3()
             .p_4()
-            .child(Icon::new(IconName::ExternalLink).text_color(ui::accent()))
+            .child(Icon::new(IconName::ExternalLink).text_color(ui::accent_icon()))
             .child(
                 div()
                     .text_size(rems(13. / 16.))

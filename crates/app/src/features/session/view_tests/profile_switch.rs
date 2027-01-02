@@ -17,24 +17,28 @@ use super::remote_profiles::{
 use super::{SizedSession, click, drawn};
 use crate::features::profiles::ProfilesView;
 
-type Apply = fn(&Value) -> Result<Value, Value>;
+pub(in crate::features) type Apply = fn(&Value) -> Result<Value, Value>;
 
 /// A Gentle Shell whose session uses `profile`, held as `kind`.
-struct Shell {
-    binding: RefCell<(&'static str, &'static str)>,
+pub(in crate::features) struct Shell {
+    pub(in crate::features) binding: RefCell<(&'static str, &'static str)>,
     /// How it answers `apply_profile`; without it, it doesn't offer it.
     apply: Option<Apply>,
+    /// Whether it reads and writes the profiles, as Gentle Shell does and
+    /// Claude and Antigravity don't.
+    stores: bool,
 }
 
 impl Shell {
-    fn applying(apply: Apply) -> Self {
+    pub(in crate::features) fn applying(apply: Apply) -> Self {
         Self {
             binding: RefCell::new(("inherited", "daily")),
             apply: Some(apply),
+            stores: true,
         }
     }
 
-    fn answer(&self, message: &Value) -> Vec<Value> {
+    pub(in crate::features) fn answer(&self, message: &Value) -> Vec<Value> {
         if message["type"] != "desktop" {
             return studio(message);
         }
@@ -42,10 +46,12 @@ impl Shell {
             let mut methods = vec![
                 "capabilities",
                 "get_snapshot",
-                "get_config",
-                "set_config",
                 "get_profile_binding",
+                "get_permission_mode",
             ];
+            if self.stores {
+                methods.extend(["get_config", "set_config"]);
+            }
             if self.apply.is_some() {
                 methods.push("apply_profile");
             }
@@ -60,6 +66,8 @@ impl Shell {
                 "get_snapshot" => Ok(json!({
                     "schema": pi_rpc::desktop_rpc::SCHEMA, "sequence": 1, "state": {},
                 })),
+                // The session's own, which isn't the default.
+                "get_permission_mode" => Ok(json!({"mode": "yolo", "default_mode": "normal"})),
                 "get_profile_binding" => {
                     let (kind, profile) = *self.binding.borrow();
                     Ok(json!({"kind": kind, "profile": profile, "origin": "global"}))
@@ -85,7 +93,7 @@ impl Shell {
     }
 }
 
-fn applied(params: &Value) -> Result<Value, Value> {
+pub(in crate::features) fn applied(params: &Value) -> Result<Value, Value> {
     Ok(json!({"profile": params["profile"], "mode": params["mode"],
         "status": "applied", "notes": []}))
 }
@@ -126,7 +134,9 @@ fn tab<'a>(
     let view = built.unwrap();
     let mut played = Played::attach(&view, cx);
     let answer = |message: &Value| shell.answer(message);
-    played.play(&view, cx, &answer, connected(&view));
+    if shell.stores {
+        played.play(&view, cx, &answer, connected(&view));
+    }
     let seen = view.clone();
     played.play(&view, cx, &answer, move |_, cx| {
         seen.read_with(cx, |view, _| view.desktop.routed_profile().is_some())
@@ -166,7 +176,7 @@ fn open(
 }
 
 /// How many `method` requests are in `sent`.
-fn asked(sent: &[Value], method: &str) -> usize {
+pub(in crate::features) fn asked(sent: &[Value], method: &str) -> usize {
     sent.iter()
         .filter(|message| message["type"] == "desktop")
         .filter(|message| {
@@ -177,12 +187,32 @@ fn asked(sent: &[Value], method: &str) -> usize {
         .count()
 }
 
-fn applies(played: &Played) -> Vec<Value> {
+pub(in crate::features) fn applies(played: &Played) -> Vec<Value> {
     desktop_requests(played)
         .into_iter()
         .filter(|document| document["method"] == "apply_profile")
         .map(|document| document["params"].clone())
         .collect()
+}
+
+/// What the switch says under its list.
+pub(in crate::features) fn status(cx: &mut VisualTestContext) -> Option<String> {
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json())?;
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    let mut nodes = vec![&tree];
+    while let Some(node) = nodes.pop() {
+        if node["aria"]["role"] == "Status" {
+            return node["aria"]["label"].as_str().map(str::to_owned);
+        }
+        match node {
+            Value::Array(items) => nodes.extend(items),
+            Value::Object(items) => nodes.extend(items.values()),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn is_open(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> bool {
@@ -268,6 +298,11 @@ fn escape_closes_it_and_gives_the_keyboard_back(cx: &mut TestAppContext) {
     assert!(!typing(&view, cx));
     cx.simulate_keystrokes("escape");
     assert!(!is_open(&view, cx));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.escape_marks()),
+        (true, true),
+        "held until it comes up"
+    );
     assert!(typing(&view, cx));
     assert!(!drawn(cx, "profile-switch"));
     assert!(applies(&played).is_empty());
@@ -299,7 +334,8 @@ fn a_refusal_stays_in_the_list_and_says_why(cx: &mut TestAppContext) {
         &view,
         cx,
         &|message: &Value| shell.answer(message),
-        |_, cx| drawn(cx, "profile-switch-status"),
+        // It also says that it applies, before the refusal comes.
+        |_, cx| status(cx).is_some_and(|said| said.contains("was not applied")),
     );
     cx.run_until_parked();
     assert_eq!(applies(&played).len(), 1, "never retried");
@@ -394,6 +430,7 @@ fn an_older_shell_switches_the_sessions_model(cx: &mut TestAppContext) {
     let shell = Shell {
         binding: RefCell::new(("inherited", "daily")),
         apply: None,
+        stores: true,
     };
     let (view, mut played, _, cx) = tab(&shell, cx);
     open(&view, &mut played, &shell, cx);
@@ -484,4 +521,130 @@ fn the_chip_yields_first_as_the_pane_narrows(cx: &mut TestAppContext) {
         show(400., Some(long), cx);
         assert!(!drawn(cx, "profile-chip"), "{style:?}: gone when tiny");
     }
+}
+
+/// S14, L113: the permissions shown are the session's, asked again when
+/// another agent goes on with it; the default is no change to come.
+#[gpui::test]
+fn the_permissions_shown_are_the_sessions(cx: &mut TestAppContext) {
+    use gentle_core::gentle_state::PermissionMode;
+    use pi_rpc::remote::relay;
+    let shell = Shell::applying(applied);
+    let (view, mut played, _, cx) = tab(&shell, cx);
+    let answer = |message: &Value| shell.answer(message);
+    let seen = view.clone();
+    played.play(&view, cx, &answer, move |_, cx| {
+        seen.read_with(cx, |view, _| view.mode == Some(PermissionMode::Yolo))
+    });
+    assert_eq!(
+        view.read_with(cx, |view, _| view.mode_to_be()),
+        Some(PermissionMode::Yolo)
+    );
+    let state = json!({"isStreaming": false});
+    // One too slow for a snapshot comes without it.
+    for comes in [
+        relay::snapshot("7", json!([]), state, Vec::new()),
+        relay::agent_replaced("7"),
+    ] {
+        view.update(cx, |view, _| view.mode = Some(PermissionMode::Normal));
+        played.session.deliver(&comes);
+        let seen = view.clone();
+        played.play(&view, cx, &answer, move |_, cx| {
+            seen.read_with(cx, |view, _| view.mode == Some(PermissionMode::Yolo))
+        });
+    }
+    // A Shell that doesn't say it restarts into its default.
+    view.update(cx, |view, _| {
+        view.permission = Default::default();
+        assert_eq!(view.mode_to_be(), Some(PermissionMode::Normal));
+    });
+}
+
+/// S14: the model the session goes on with is said beside the one it has, and
+/// the rest of the row stays inside at every width and interface size.
+#[gpui::test]
+fn the_model_that_waits_fits_in_every_pane(cx: &mut TestAppContext) {
+    use super::sleep::{KEY, listed};
+    use crate::features::remote;
+    use pi_rpc::remote::relay;
+
+    let name = "A model with a rather long name";
+    let (view, _played, cx) = super::sleep::tab(vec![listed(false)], cx);
+    let mut list = relay::sessions(&[listed(false)]);
+    list["sessions"][0]["nextModel"] = "claude-code/another-model-with-a-long-name".into();
+    cx.update(|_, cx| remote::hear(KEY, &list, cx));
+    view.update(cx, |view, _| {
+        let model = json!({"id": "m", "provider": "zai", "name": name, "reasoning": true});
+        view.models.current = super::super::state::ModelInfo::parse(&model);
+        view.usage.context_test_ready = true;
+        view.usage.context_stats_received = true;
+    });
+    for (scale, width) in [0.8, 1., 1.5]
+        .into_iter()
+        .flat_map(|scale| [360., 500., 560., 900.].map(|width| (scale, width)))
+    {
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(700.)));
+        cx.update(|window, _| window.set_rem_size(gpui_kit::px(16. * scale)));
+        for style in InputStyle::ALL {
+            cx.update(|_, cx| super::super::input_style::set_test_style(style, cx));
+            view.update(cx, |view, cx| {
+                view.pane_width.set(width);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let at = format!("{style:?} {width} px at {scale}");
+            let model = cx.debug_bounds("model-chip").expect(&at);
+            let ring = cx.debug_bounds("context-ring").expect(&at);
+            assert!(f32::from(model.size.width) > 20., "{at}: {model:?}");
+            assert!(
+                model.right() <= ring.left()
+                    || model.bottom() <= ring.top()
+                    || ring.bottom() <= model.top()
+                    || ring.right() <= model.left(),
+                "{at}"
+            );
+            assert!(f32::from(ring.right()) <= width, "{at}: {ring:?}");
+        }
+    }
+}
+
+/// S15: a session that Claude or Antigravity runs takes a profile too, though
+/// it keeps none, and its notes are shown.
+#[gpui::test]
+fn a_session_without_the_stores_takes_a_profile(cx: &mut TestAppContext) {
+    let shell = Shell {
+        stores: false,
+        ..Shell::applying(|params| {
+            let note = "This session goes on with openai/gpt once its work ends.";
+            Ok(json!({"profile": params["profile"], "mode": params["mode"],
+                "status": "applied", "notes": [{"level": "info", "text": note}]}))
+        })
+    };
+    let (view, mut played, _, cx) = tab(&shell, cx);
+    // Its chip says the profile, whatever runs it.
+    view.update(cx, |view, _| {
+        view.run_by(Some(pi_rpc::remote::relay::Agent::Claude));
+        // Signed in to the provider of the profile's orchestrator.
+        let opus = json!({"provider": "anthropic", "id": "claude-opus-5-5"});
+        let opus = super::super::state::ModelInfo::parse(&opus).unwrap();
+        view.models.available.push(opus);
+    });
+    assert!(view.read_with(cx, |view, cx| view.profile_words(cx).is_some()));
+    let screen = cx.update(|window, cx| {
+        let session = view.clone();
+        cx.new(|cx| ProfilesView::on_files(session, window, cx))
+    });
+    screen.update(cx, |screen, cx| screen.press_use_in_session(cx));
+    let seen = screen.clone();
+    let answer = |message: &Value| shell.answer(message);
+    played.play(&view, cx, &answer, move |played, cx| {
+        applies(played).len() == 1
+            && seen.read_with(cx, |screen, _| screen.status_tone() == Some("good"))
+    });
+    assert_eq!(
+        applies(&played),
+        [json!({"profile": "daily", "mode": "session"})]
+    );
+    let said = screen.read_with(cx, |screen, _| screen.status().unwrap().to_string());
+    assert!(said.contains("goes on with openai/gpt"), "{said}");
 }

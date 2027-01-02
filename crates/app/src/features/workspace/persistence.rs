@@ -221,22 +221,30 @@ impl Workspace {
             .unwrap_or_default()
     }
 
+    /// Whether `tab` holds an agent, built or not.
+    pub(super) fn tab_has_agent(&self, tab: &Tab) -> bool {
+        match &tab.state {
+            TabState::Built { tree, .. } => {
+                let mut panes = tree.leaves().into_iter().map(|id| self.panes.get(&id));
+                panes.any(|pane| pane.is_some_and(|pane| pane.session.is_some()))
+            }
+            TabState::Unbuilt(saved) => {
+                let mut panes = saved.layout.leaves().into_iter();
+                panes.any(|pane| pane.kind == PaneKind::Agent)
+            }
+        }
+    }
+
     /// Build the current workspace's first unbuilt tab holding an agent when
     /// no built tab has one, so [`Self::active_session`] finds it.
     pub(super) fn ensure_agent_built(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_session().is_some() {
+        // The Command center acts on no agent, so it needs none built.
+        if self.home.is_some() || self.active_session().is_some() {
             return;
         }
         let unbuilt = self.space().and_then(|space| {
-            space.tabs.iter().position(|tab| {
-                tab.state.unbuilt().is_some_and(|saved| {
-                    saved
-                        .layout
-                        .leaves()
-                        .iter()
-                        .any(|pane| pane.kind == PaneKind::Agent)
-                })
-            })
+            let mut tabs = space.tabs.iter();
+            tabs.position(|tab| !tab.is_built() && self.tab_has_agent(tab))
         });
         if let Some(index) = unbuilt {
             self.ensure_tab_built(self.current, index, window, cx);
@@ -301,11 +309,15 @@ impl Workspace {
                 .session
                 .as_ref()
                 .and_then(|session| session.read(cx).served().map(str::to_string)),
+            agent: pane
+                .session
+                .as_ref()
+                .and_then(|session| session.read(cx).agent()),
         })
     }
 
     pub(super) fn snapshot(&self, cx: &App) -> SavedState {
-        let workspaces = self
+        let workspaces: Vec<_> = self
             .spaces
             .iter()
             .map(|space| {
@@ -333,6 +345,7 @@ impl Workspace {
                 }
             })
             .collect();
+        let command_center = self.unsent(&workspaces, cx);
         SavedState {
             version: workspaces::VERSION,
             current: self.current,
@@ -360,6 +373,7 @@ impl Workspace {
             machine_workspaces: self.machine_spaces.list.clone(),
             machine_pins: self.machine_spaces.pins.clone(),
             folded_machines: self.machine_spaces.folded.iter().cloned().collect(),
+            command_center,
         }
     }
 
@@ -383,6 +397,7 @@ impl Workspace {
             changed |= pane.sync_chrome(cx);
             renamed |= pane.title != before;
         }
+        self.sync_marks(cx);
         if renamed {
             self.schedule_save(cx);
         }
@@ -393,7 +408,14 @@ impl Workspace {
 
     pub(super) fn persist_snapshot(&mut self, cx: &App) -> std::io::Result<()> {
         let state = self.snapshot(cx);
+        let view = self.command_center.as_ref().map(|(view, _)| view.read(cx));
+        if let Some(view) = view {
+            view.keep_images();
+        }
         workspaces::save(&state)?;
+        if let Some(view) = view {
+            view.drop_images(&state.command_center);
+        }
         self.group_logos.saved(&state.project_groups, cx);
         Ok(())
     }
@@ -482,6 +504,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            agent: None,
         }
     }
 

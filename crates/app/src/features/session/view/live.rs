@@ -6,6 +6,8 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gentle_core::attachments::{mixed_attachment_text, parse_skill_block};
+use gentle_core::transcript::Item;
 use gpui_kit::*;
 
 use super::BubbleText;
@@ -23,12 +25,16 @@ pub(in crate::features::session) struct Live {
     /// Spans in `tools` and `thinking` still running (their labels show tenths).
     pub(super) open_spans: usize,
     pub(in crate::features::session) pending: Option<Pending>,
+    /// Since when the agent is in a turn it has not told of yet: it queued a
+    /// message for it. The tab is busy with it as with one it sees.
+    pub(in crate::features::session) unseen: Option<Instant>,
     /// Live skill invocations the app confirmed against the command it sent,
     /// by transcript index. Only these collapse; see [`ConfirmedSkill`].
     pub(in crate::features::session) skills: HashMap<usize, ConfirmedSkill>,
     /// Keyboard highlight of the front dialog, by dialog id.
     pub(super) dialog_cursor: Option<(String, usize)>,
     pub(in crate::features::session) model_picker: bool,
+    pub(in crate::features::session) welcome_picker: bool,
     /// Whether the composer's profile switch is open.
     pub(in crate::features::session) profile_picker: bool,
     pub(in crate::features::session) history_picker: bool,
@@ -84,7 +90,8 @@ pub(in crate::features::session) struct Live {
     /// The run of steps the turn is working on, whose line says what goes on.
     pub(in crate::features::session) relay: Option<Relay>,
     /// When the turn (or prompt in flight) a stop was asked for began: the
-    /// activity line reads "stopping…" while that turn lasts.
+    /// activity line reads "stopping…" while that turn lasts. None once the
+    /// agent answered the stop.
     pub(in crate::features::session) stopping: Option<Instant>,
     /// When Esc last closed something (a panel, a dialog, a surface), so a
     /// quick run of Esc presses closing things doesn't go on to stop the turn.
@@ -185,11 +192,33 @@ pub(in crate::features::session) struct Pending {
     /// Nothing was in flight when it was sent: only then can its echo be
     /// told apart as a skill invocation.
     pub(in crate::features::session) idle: bool,
-    pub(super) since: Instant,
+    pub(in crate::features::session) since: Instant,
     /// Pi answered the `prompt` request.
     pub(super) acked: Option<Instant>,
     /// Pi reported the agent running.
     pub(super) started: bool,
+}
+
+impl Pending {
+    pub(in crate::features::session) fn base(&self) -> usize {
+        self.base
+    }
+
+    /// How many of the user's messages at the end of `items` are this one's
+    /// words, and where the last of them is.
+    pub(in crate::features::session) fn said_last(&self, items: &[Item]) -> (usize, Option<usize>) {
+        let said = items.iter().enumerate().rev();
+        let said = said.filter_map(|(ix, item)| match item {
+            Item::User { text, images } => Some((ix, mixed_attachment_text(text, images.len()))),
+            _ => None,
+        });
+        let same = |(_, text): &(usize, &str)| {
+            text.trim() == self.text || parse_skill_block(text, &self.text).is_some()
+        };
+        let mut same = said.take_while(same).map(|(ix, _)| ix);
+        let last = same.next();
+        (last.map_or(0, |_| 1 + same.count()), last)
+    }
 }
 
 impl Live {
@@ -212,13 +241,29 @@ impl Live {
         });
     }
 
+    /// `prompt` is still in flight in a conversation loaded anew: its message
+    /// is its item `base` when Pi `has` it, and else goes there.
+    pub(in crate::features::session) fn await_again(
+        &mut self,
+        prompt: Pending,
+        base: usize,
+        has: bool,
+    ) {
+        let started = prompt.started || has;
+        self.pending = Some(Pending {
+            base,
+            started,
+            ..prompt
+        });
+    }
+
     /// The confirmation for item `ix`, if it still holds the confirmed echo.
     pub(in crate::features::session) fn confirmed(
         &self,
         ix: usize,
-        item: &gentle_core::transcript::Item,
+        item: &Item,
     ) -> Option<&ConfirmedSkill> {
-        let gentle_core::transcript::Item::User { text, .. } = item else {
+        let Item::User { text, .. } = item else {
             return None;
         };
         self.skills.get(&ix).filter(|skill| skill.echo == *text)
@@ -228,6 +273,17 @@ impl Live {
         if let Some(pending) = &mut self.pending {
             pending.acked.get_or_insert_with(Instant::now);
         }
+    }
+
+    /// The prompt Pi accepted whose message is not among `items` yet.
+    pub(in crate::features::session) fn accepted_unseen(
+        &self,
+        items: &[gentle_core::transcript::Item],
+    ) -> Option<&str> {
+        let pending = self.pending.as_ref().filter(|p| p.acked.is_some())?;
+        let user = |item| matches!(item, &gentle_core::transcript::Item::User { .. });
+        let shown = items.iter().skip(pending.base).any(user);
+        (!shown).then_some(pending.text.as_str())
     }
 
     pub(in crate::features::session) fn reply_failed(&mut self) {

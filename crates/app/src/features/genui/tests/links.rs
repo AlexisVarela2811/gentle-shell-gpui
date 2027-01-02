@@ -10,7 +10,7 @@ use gentle_core::genui::template::Template;
 use gentle_core::transcript::{Item, ToolStatus};
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Render,
+    App, AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Render,
     Styled as _, Subscription, TestAppContext, VisualTestContext, Window, div, px,
 };
 use serde_json::{Value, json};
@@ -282,6 +282,74 @@ fn pins_show_in_the_side_panel_and_come_back_with_the_session(cx: &mut TestAppCo
         reopened.pin("plan", false, Some(&session), cx);
     });
     assert!(store::pins(&root.join("data"), &session).is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A view is drawn in one place at a time: pinned while expanded, it leaves
+/// the conversation's place for the side panel, which would be empty.
+#[gpui::test]
+fn pinning_the_expanded_surface_takes_it_to_the_side_panel(cx: &mut TestAppContext) {
+    let root = temp("pin-expanded");
+    init(cx, &root);
+    let items = vec![
+        tool_item("plan", "checklist", json!({"items": ["One"]})),
+        tool_item(
+            "board",
+            "kanban",
+            json!({"columns": ["To do"], "cards": []}),
+        ),
+    ];
+    cx.update(|cx| {
+        let mut genui = GenUi::default();
+        genui.set_root(&root, cx);
+        genui.sync(&items, 0, true, cx);
+        let expanded = |genui: &GenUi, cx: &App| genui.expanded().map(|surface| surface.id(cx));
+
+        genui.set_expanded(Some("board".into()), cx);
+        genui.pin("plan", true, None, cx);
+        assert_eq!(
+            expanded(&genui, cx).as_deref(),
+            Some("board"),
+            "another surface's pin leaves the expanded one there"
+        );
+        genui.pin("board", true, None, cx);
+        assert_eq!(expanded(&genui, cx), None, "still expanded");
+        assert_eq!(genui.pins(), ["plan", "board"]);
+
+        // Pinned already, it can be expanded, and unpinned there.
+        genui.set_expanded(Some("board".into()), cx);
+        genui.pin("board", false, None, cx);
+        assert_eq!(expanded(&genui, cx).as_deref(), Some("board"));
+        assert_eq!(genui.pins(), ["plan"]);
+    });
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The expanded surface isn't in the side panel, which shows the others and
+/// goes when there is none, so nothing empty takes the conversation's width.
+#[gpui::test]
+fn the_side_panel_leaves_out_the_expanded_surface(cx: &mut TestAppContext) {
+    let root = temp("pin-hides");
+    init(cx, &root);
+    let items = vec![
+        tool_item("plan", "checklist", json!({"items": ["One"]})),
+        tool_item("list", "checklist", json!({"items": ["Two"]})),
+    ];
+    cx.update(|cx| {
+        let mut genui = GenUi::default();
+        genui.set_root(&root, cx);
+        genui.sync(&items, 0, true, cx);
+        genui.pin("plan", true, None, cx);
+        genui.set_expanded(Some("plan".into()), cx);
+        assert!(genui.render_pinned(cx).is_none(), "an empty panel");
+        genui.set_expanded(None, cx);
+        assert!(genui.render_pinned(cx).is_some(), "back with its surface");
+
+        genui.pin("list", true, None, cx);
+        genui.set_expanded(Some("list".into()), cx);
+        assert!(genui.render_pinned(cx).is_some(), "the other one stays");
+        assert_eq!(genui.pins(), ["plan", "list"], "both still pinned");
+    });
     let _ = std::fs::remove_dir_all(root);
 }
 

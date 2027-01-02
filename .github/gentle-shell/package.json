@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "The Gentle Shell the CI tests run in",
+  "dependencies": {
+    "gentle-pi": "5.8.0"
+  }
+}

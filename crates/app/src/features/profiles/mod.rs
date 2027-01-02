@@ -83,7 +83,7 @@ use files::{
 };
 use library::Library;
 use parked::ParkedDraft;
-pub(crate) use switch::ProfileSwitch;
+pub(crate) use switch::{CloseSwitch, ProfileSwitch};
 
 /// How long the screen waits for the tab's Shell to report whether it serves
 /// the config stores before saying so instead of spinning.
@@ -239,8 +239,7 @@ fn job_row(job: Job) -> String {
     format!("__job:{job:?}")
 }
 
-/// The levels a model of `models` takes; an unknown one takes every level
-/// (`None`).
+/// The levels a model of `models` takes; `None` for an unknown one.
 fn supported_levels(models: &[ModelChoice], model: Option<&str>) -> Option<Vec<&'static str>> {
     let model = model?;
     let choice = models.iter().find(|choice| choice.route_id() == model)?;
@@ -270,6 +269,9 @@ pub struct ProfilesView {
     definitions: Option<(ReadTicket, bool)>,
     /// The `clear_profile_binding` in flight.
     clearing: Option<ConfigTicket>,
+    /// The `apply_profile` in flight in a session that keeps no profiles
+    /// (Claude's and Antigravity's), off the RPC path.
+    asked: Option<(ConfigTicket, ProfileApply)>,
     /// A seed for a missing `profiles` store is being written.
     seeding: bool,
     /// The `profiles` store was read while other reads were in flight; the
@@ -341,6 +343,12 @@ impl ProfilesView {
     /// Why the screen shows no profiles, when it says so.
     pub(crate) fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// The models its picker lists.
+    #[cfg(all(test, unix))]
+    pub(crate) fn models_listed(&self) -> Vec<String> {
+        self.models.iter().map(ModelChoice::route_id).collect()
     }
 
     /// Whether the stores are read through the tab's Gentle Shell.
@@ -431,6 +439,17 @@ impl ProfilesView {
 }
 
 impl ProfilesView {
+    /// The folder it is about.
+    #[cfg(all(test, unix))]
+    pub fn folder(&self) -> PathBuf {
+        self.cwd.clone()
+    }
+
+    /// The tab it is opened on, when there is one.
+    pub(crate) fn session(&self) -> Option<&Entity<SessionView>> {
+        self.session.as_ref()
+    }
+
     pub fn new(
         cwd: PathBuf,
         models: Vec<ModelChoice>,
@@ -512,6 +531,7 @@ impl ProfilesView {
             local_loaded: false,
             definitions: None,
             clearing: None,
+            asked: None,
             seeding: false,
             profiles_moved: false,
             io_jobs: 0,
@@ -586,7 +606,7 @@ impl ProfilesView {
     fn sync_busy(&mut self) {
         let remote = match &self.backend {
             Backend::Rpc(remote) => remote.writing() || remote.loading() || remote.applying(),
-            _ => false,
+            _ => self.asked.is_some(),
         };
         self.busy = self.io_jobs > 0 || remote;
     }
@@ -726,7 +746,7 @@ impl ProfilesView {
             cx.notify();
         }
         match self.backend {
-            Backend::Legacy => {}
+            Backend::Legacy => self.take_asked(&session, cx),
             Backend::Unserved { support, up } => {
                 if self.session_state(cx) != (support, up) {
                     self.backend = Backend::Undecided;
@@ -805,6 +825,14 @@ impl ProfilesView {
                 .session
                 .as_ref()
                 .is_some_and(|session| session.read(cx).profile_apply_supported())
+    }
+
+    /// Whether the tab's session takes a profile itself, whatever runs it. On
+    /// another machine only one read there.
+    fn session_applies(&self, cx: &App) -> bool {
+        let session = self.session.as_ref();
+        let session = session.filter(|_| self.is_rpc() || self.machine.is_none());
+        session.is_some_and(|session| session.read(cx).profile_apply_supported())
     }
 
     /// Read every store over RPC, and the agent names and Pi's default
@@ -966,6 +994,31 @@ impl ProfilesView {
         else {
             return;
         };
+        self.landed(landed, cx);
+    }
+
+    /// The answer to [`Self::asked`], once it came.
+    fn take_asked(&mut self, session: &Entity<SessionView>, cx: &mut Context<Self>) {
+        let Some((asked, _)) = &self.asked else {
+            return;
+        };
+        let outcomes = session.update(cx, |session, _| session.take_config_outcomes());
+        let mut outcomes = outcomes.into_iter();
+        let Some((_, outcome)) = outcomes.find(|(ticket, _)| ticket == asked) else {
+            return;
+        };
+        let Some((_, request)) = self.asked.take() else {
+            return;
+        };
+        match outcome {
+            ConfigOutcome::Applied(result) => self.landed(Landed::Applied(request, result), cx),
+            ConfigOutcome::Failed(why) => self.landed(Landed::ApplyFailed(request, why), cx),
+            _ => self.sync_busy(),
+        }
+        cx.notify();
+    }
+
+    fn landed(&mut self, landed: Landed<Then>, cx: &mut Context<Self>) {
         match landed {
             Landed::Ignored => {}
             Landed::Read(store) | Landed::Refreshed(store) => {

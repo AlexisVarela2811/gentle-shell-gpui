@@ -21,12 +21,29 @@ pub struct UsageWindow {
     /// "5h", "week", … Empty for NaN's billing-period allowance.
     pub label: String,
     pub used_percent: f64,
+    /// The window has no ceiling, so it carries no percentage: a usage source
+    /// projects it as `unlimited` and the row shows no figure instead of 0%.
+    pub unlimited: bool,
     pub window_seconds: f64,
     /// Unix milliseconds.
     pub reset_at: Option<i64>,
     /// Raw allowance numbers; only NaN reports them.
     pub used: Option<f64>,
     pub budget: Option<f64>,
+}
+
+impl UsageWindow {
+    /// The share of the window that is used; `None` without a ceiling, where
+    /// there is nothing to measure against.
+    pub fn percent(&self) -> Option<f64> {
+        (!self.unlimited).then_some(self.used_percent)
+    }
+
+    /// How close the window is to its limit, to rank windows: one without a
+    /// ceiling comes after every metered one, even one at 0%.
+    fn pressure(&self) -> f64 {
+        self.percent().unwrap_or(f64::NEG_INFINITY)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -208,7 +225,7 @@ pub fn windows_most_used(limits: &[UsageLimit]) -> Vec<UsageWindow> {
         .iter()
         .flat_map(|limit| limit.windows.iter().cloned())
         .collect();
-    windows.sort_by(|a, b| b.used_percent.total_cmp(&a.used_percent));
+    windows.sort_by(|a, b| b.pressure().total_cmp(&a.pressure()));
     windows
 }
 
@@ -288,11 +305,7 @@ pub fn scope_usage(scope: &[String], usages: &[ProviderUsage]) -> Vec<ScopeUsage
             Some(ScopeUsage { index, most_used })
         })
         .collect();
-    entries.sort_by(|a, b| {
-        b.most_used
-            .used_percent
-            .total_cmp(&a.most_used.used_percent)
-    });
+    entries.sort_by(|a, b| b.most_used.pressure().total_cmp(&a.most_used.pressure()));
     entries
 }
 
@@ -398,6 +411,7 @@ fn parse_codex_window(raw: Option<&Value>, now: i64) -> Option<UsageWindow> {
     Some(UsageWindow {
         label: window_label(seconds.round() as i64),
         used_percent: used,
+        unlimited: false,
         window_seconds: seconds,
         reset_at,
         used: None,
@@ -482,6 +496,7 @@ fn nan_rolling_window(raw: &Map<String, Value>) -> Option<UsageWindow> {
     Some(UsageWindow {
         label: window_label(seconds.round() as i64),
         used_percent: used / budget * 100.0,
+        unlimited: false,
         window_seconds: seconds,
         reset_at: quota_timestamp(raw.get("windowResetsAt")),
         used: None,
@@ -529,6 +544,7 @@ pub fn parse_nan_quota(payload: &Value, now: i64) -> ProviderUsage {
         let mut windows = vec![UsageWindow {
             label: String::new(),
             used_percent: tokens_used / allowance * 100.0,
+            unlimited: false,
             window_seconds: reset_at
                 .map_or(0.0, |at| ((at - now) as f64 / 1000.0).round().max(0.0)),
             reset_at,
@@ -669,6 +685,7 @@ mod tests {
         UsageWindow {
             label: label.into(),
             used_percent: percent,
+            unlimited: false,
             window_seconds: 0.0,
             reset_at: None,
             used: None,
@@ -1177,6 +1194,26 @@ mod tests {
         let entries = scope_usage(&scope[..1], &usages);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].most_used.used_percent, 24.0);
+    }
+
+    #[test]
+    fn an_unlimited_window_never_outranks_a_metered_one() {
+        let unlimited = || UsageWindow {
+            unlimited: true,
+            ..window("month", 0.0)
+        };
+        // Reported first, so only the rank can put the metered 0% ahead.
+        let mixed = usage("opencode-go", vec![unlimited(), window("5h", 0.0)]);
+        assert_eq!(windows_most_used(&mixed.limits)[0].label, "5h");
+
+        let usages = [
+            usage("opencode-go", vec![unlimited()]),
+            usage("anthropic", vec![window("5h", 0.0)]),
+        ];
+        let scope = ["opencode-go".to_string(), "claude-bridge".to_string()];
+        let entries = scope_usage(&scope, &usages);
+        assert_eq!(usages[entries[0].index].provider, "anthropic");
+        assert_eq!(usages[entries[1].index].provider, "opencode-go");
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod data_dir;
 #[cfg(test)]
 mod design_tokens;
 pub mod diagnostics;
+pub mod dictation;
 pub mod floating;
 pub mod gentle_state;
 pub mod http;
@@ -19,6 +20,7 @@ pub mod overlay;
 pub mod pane;
 pub mod panel_borders;
 pub mod qr;
+pub mod rose;
 pub mod surge;
 pub mod themes;
 pub mod ui;

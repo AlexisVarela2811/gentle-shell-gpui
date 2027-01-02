@@ -8,12 +8,40 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::ProviderInfo;
 
-use super::render::badge;
-use super::{Mode, ProvidersView};
+use super::render::{badge, notice};
+use super::{Agent, Mode, ProvidersView};
 use crate::shared::language;
 use crate::shared::ui;
 
 impl ProvidersView {
+    /// Only positive evidence from an explicitly opened local sign-in.
+    /// A failed model listing also produces an unconfigured row.
+    pub(crate) fn local_subscription(&self) -> bool {
+        Agent::ALL
+            .into_iter()
+            .any(|agent| self.signed_in_here(agent))
+    }
+
+    /// [`Self::local_subscription`], to `agent`.
+    pub(crate) fn signed_in_here(&self, agent: Agent) -> bool {
+        self.machine.is_none()
+            && self.remote.is_none()
+            && (self
+                .providers
+                .iter()
+                .any(|row| row.configured && row.id == agent.provider())
+                || self.flow.as_ref().is_some_and(|flow| {
+                    flow.agent == Some(agent)
+                        && !flow.install
+                        && matches!(flow.finished, Some(Ok(())))
+                }))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn list_for_test(&mut self, providers: Vec<ProviderInfo>) {
+        self.providers = providers;
+    }
+
     pub(super) fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.filter.read(cx).value().to_lowercase();
         let matching = self.providers.iter().filter(|p| {
@@ -29,19 +57,30 @@ impl ProvidersView {
             ("providers.group.subscriptions", Vec::new()),
             ("providers.group.api_keys", Vec::new()),
         ];
+        let mut use_notice = None;
         for provider in matching {
+            match Agent::of_provider(&provider.id) {
+                Some(Agent::Claude) => use_notice = Some("providers.agent.claude_use"),
+                Some(Agent::Antigravity) if use_notice.is_none() => {
+                    use_notice = Some("providers.agent.use");
+                }
+                _ => {}
+            }
             let group = if provider.configured {
                 0
-            } else if provider.oauth.is_some() {
+            } else if provider.oauth.is_some() || provider.install || provider.checking {
                 1
             } else {
                 2
             };
             groups[group].1.push(provider);
         }
-        groups[1]
-            .1
-            .sort_by_key(|p| !p.oauth.as_ref().is_some_and(|o| o.subscription));
+        groups[1].1.sort_by_key(|p| {
+            (
+                Agent::of_provider(&p.id).is_none(),
+                p.oauth.as_ref().is_some_and(|o| !o.subscription),
+            )
+        });
         if groups.iter().all(|(_, list)| list.is_empty()) {
             return v_flex()
                 .py_8()
@@ -63,6 +102,23 @@ impl ProvidersView {
                 ));
         }
         let mut column = v_flex().gap_4();
+        if self.mode != Mode::Logout
+            && let Some(key) = use_notice
+        {
+            column = column.child(
+                v_flex()
+                    .items_start()
+                    .child(
+                        notice(IconName::Info, ui::muted(), language::text(cx, key))
+                            .w_full()
+                            .debug_selector(move || key.into()),
+                    )
+                    .child(crate::features::settings::privacy_link(
+                        "providers-privacy",
+                        cx,
+                    )),
+            );
+        }
         for (title, list) in groups {
             if list.is_empty() {
                 continue;
@@ -103,12 +159,21 @@ impl ProvidersView {
         let p = provider.clone();
         let p2 = provider.clone();
         let p3 = provider.clone();
-        let status = provider
-            .configured
-            .then(|| match provider.source.as_deref() {
-                Some("environment") => (language::text(cx, "providers.row.env"), ui::info()),
-                _ => (language::text(cx, "providers.row.signed_in"), ui::success()),
-            });
+        let p4 = provider.clone();
+        let status = match provider.source.as_deref() {
+            _ if provider.install => Some(("providers.row.not_installed", ui::muted())),
+            _ if provider.checking => Some(("providers.row.checking", ui::muted())),
+            _ if !provider.configured => None,
+            Some("environment") => Some(("providers.row.env", ui::info())),
+            _ => Some(("providers.row.signed_in", ui::success())),
+        };
+        let status = status.map(|(key, color)| (language::text(cx, key), color));
+        // A key of the environment is nobody's sign-in.
+        let signed_in = provider.configured && provider.source.as_deref() != Some("environment");
+        let sign_in_label = match signed_in {
+            true => "providers.sign_in_again",
+            false => "providers.sign_in",
+        };
         // What a row says under its name: how it is signed in, then where its
         // requests go — the region when the host places it in one, and the
         // host itself. Both stay on the line when both are known.
@@ -116,7 +181,13 @@ impl ProvidersView {
         let sign_in = provider
             .oauth
             .as_ref()
-            .map(|o| o.label.clone())
+            .map(|o| {
+                if provider.id == "anthropic" {
+                    language::text(cx, "providers.row.anthropic")
+                } else {
+                    o.label.clone()
+                }
+            })
             .or_else(|| {
                 provider
                     .source
@@ -133,6 +204,10 @@ impl ProvidersView {
         let row = h_flex()
             // An id, so the row lights up as the pointer enters it.
             .id(SharedString::from(format!("provider-row-{}", provider.id)))
+            .debug_selector({
+                let id = provider.id.clone();
+                move || format!("provider-row-{id}")
+            })
             .px_2()
             .py_1p5()
             .gap_3()
@@ -163,7 +238,7 @@ impl ProvidersView {
                         d.child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .when(provider.id != "anthropic", |row| row.truncate())
                                 .text_xs()
                                 .text_color(ui::muted())
                                 .child(detail),
@@ -174,12 +249,26 @@ impl ProvidersView {
                 h_flex()
                     .flex_shrink_0()
                     .gap_1()
+                    .when(provider.install, |d| {
+                        let id = SharedString::from(format!("install-{}", provider.id));
+                        let selector = id.to_string();
+                        d.child(
+                            ActionButton::new(id)
+                                .debug_selector(move || selector.clone())
+                                .small()
+                                .icon(Icon::new(IconName::Download))
+                                .label(language::text(cx, "providers.install"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.begin(&p4, true, window, cx)
+                                })),
+                        )
+                    })
                     .when(self.mode != Mode::Logout && provider.oauth.is_some(), |d| {
                         d.child(
                             ActionButton::new(SharedString::from(format!("oauth-{}", provider.id)))
                                 .small()
                                 .icon(Icon::new(IconName::LogIn))
-                                .label(language::text(cx, "providers.sign_in"))
+                                .label(language::text(cx, sign_in_label))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin(&p, true, window, cx)
                                 })),
@@ -231,5 +320,54 @@ impl ProvidersView {
             SharedString::from(format!("provider-{}-{index}", provider.id)),
             row,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use serde_json::json;
+
+    use super::{Agent, Mode, ProviderInfo, ProvidersView};
+
+    fn row(id: &str, configured: bool) -> ProviderInfo {
+        serde_json::from_value(json!({
+            "id": id, "name": id, "configured": configured,
+            "oauth": {"label": id, "subscription": true}
+        }))
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn first_run_only_trusts_positive_subscription_evidence(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| ProvidersView::blank(Mode::Manage, window, cx));
+        view.update(cx, |view, _| {
+            for id in ["claude-code", "antigravity"] {
+                view.providers = vec![row("anthropic", false), row(id, false)];
+                assert!(!view.local_subscription());
+                view.providers = vec![row("anthropic", false), row(id, true)];
+                assert!(view.local_subscription());
+                for agent in Agent::ALL {
+                    assert_eq!(view.signed_in_here(agent), agent.provider() == id);
+                }
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn first_run_subscription_precedes_plain_anthropic(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| ProvidersView::blank(Mode::Manage, window, cx));
+        view.update(cx, |view, cx| {
+            view.providers = vec![row("anthropic", false), row("claude-code", false)];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let claude = cx.debug_bounds("provider-row-claude-code").unwrap();
+        let plain = cx.debug_bounds("provider-row-anthropic").unwrap();
+        assert!(claude.top() < plain.top());
     }
 }

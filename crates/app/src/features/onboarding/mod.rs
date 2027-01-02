@@ -17,7 +17,7 @@ mod install;
 mod sequence;
 mod view;
 
-use checks::{install_plan, required_ok, usable, with_registry};
+use checks::{install_plan, required_ok, usable, with_antigravity, with_registry};
 
 /// Where the checklist is shown.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,7 +118,10 @@ pub struct OnboardingView {
     entrance: std::time::Duration,
     platform: Option<String>,
     first_run: bool,
-    /// `None` until the first look finishes.
+    /// The checks as the last look left them: what it can't tell may change
+    /// without another.
+    looked: Option<Vec<Check>>,
+    /// The same with that put in; `None` until the first look finishes.
     checks: Option<Vec<Check>>,
     checking: bool,
     installing: Option<CheckId>,
@@ -143,10 +146,13 @@ pub struct OnboardingView {
     /// The provider check as the active agent tab's Gentle Shell answered
     /// it (`get_auth_status`), applied over every look at the machine.
     registry_sign_in: Option<Result<String, String>>,
+    /// Whether somebody is signed in to Antigravity on this computer, once
+    /// that is known; applied over every look too.
+    antigravity: Option<bool>,
     _probe: Task<()>,
     _job: Task<()>,
     #[cfg(test)]
-    test_probe: Option<TestProbe>,
+    pub(crate) test_probe: Option<TestProbe>,
     #[cfg(test)]
     test_install: Option<TestInstall>,
 }
@@ -161,6 +167,7 @@ impl OnboardingView {
             entrance: std::time::Duration::ZERO,
             platform: None,
             first_run: false,
+            looked: None,
             checks: None,
             checking: false,
             installing: None,
@@ -174,6 +181,7 @@ impl OnboardingView {
             failure: None,
             announce: false,
             registry_sign_in: None,
+            antigravity: None,
             _probe: Task::ready(()),
             _job: Task::ready(()),
             #[cfg(test)]
@@ -278,10 +286,44 @@ impl OnboardingView {
         let answer = gentle_core::setup::registry_sign_in(configured.iter().copied(), &|key| {
             language::text(cx, key)
         });
-        if let Some(checks) = self.checks.as_mut() {
-            with_registry(checks, &answer);
-        }
         self.registry_sign_in = Some(answer);
+        self.apply_sign_ins(cx);
         cx.notify();
+    }
+
+    /// Whether somebody is signed in to Antigravity on this computer, which a
+    /// look alone can't tell.
+    pub(crate) fn adopt_antigravity(&mut self, signed_in: bool, cx: &mut Context<Self>) {
+        if self.antigravity != Some(signed_in) {
+            self.antigravity = Some(signed_in);
+            self.apply_sign_ins(cx);
+            cx.notify();
+        }
+    }
+
+    /// Put in the provider check what a look can't tell.
+    fn apply_sign_ins(&mut self, cx: &App) {
+        let Some(mut checks) = self.looked.clone() else {
+            return;
+        };
+        let name = |id: &str| language::provider_name(cx, id);
+        // Its sign-in is this computer's, and the look is where agents run.
+        let here = crate::features::backend::saved() == gentle_core::backend::Backend::Local;
+        if let Some(signed_in) = self.antigravity.filter(|_| here) {
+            let none = language::text(cx, "setup.provider.none");
+            with_antigravity(&mut checks, signed_in, &name, &none);
+        }
+        if let Some(answer) = &self.registry_sign_in {
+            with_registry(&mut checks, answer, &name);
+        }
+        self.checks = Some(checks);
+    }
+
+    /// The subscriptions signed in on this computer, by their provider's id,
+    /// when that is what this looks at.
+    pub(crate) fn subscriptions(&self) -> &[String] {
+        let mut checks = self.checks.iter().flatten();
+        let provider = checks.find(|check| check.id == CheckId::Provider);
+        provider.map_or(&[], |check| &check.subscriptions)
     }
 }

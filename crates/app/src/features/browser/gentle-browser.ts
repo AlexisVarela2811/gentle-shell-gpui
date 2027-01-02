@@ -22,10 +22,11 @@ const OPS = [
 type Json = Record<string, unknown>;
 
 /** Runs one operation in the app; its `{ok}` or `{error}` answer. */
-async function run(op: Json, signal?: AbortSignal): Promise<Json> {
+async function run(op: Json, agent: string, signal?: AbortSignal): Promise<Json> {
 	const app = await hostPath(APP, signal);
 	const { promise, resolve, reject } = Promise.withResolvers<Json>();
-	execFile(app, ["--browser", "--json", JSON.stringify(op)], { signal, maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
+	const env = cursorEnv(app, agent);
+	execFile(app, ["--browser", "--json", JSON.stringify(op)], { env, signal, maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
 		const text = stdout.trim();
 		if (text) {
 			try {
@@ -68,7 +69,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			root: Type.Optional(Type.String({ description: "snapshot: only under this target" })),
 			nodes: Type.Optional(Type.Number({ description: "snapshot: most elements to list" })),
 		}),
-		async execute(_id, p, signal) {
+		async execute(_id, p, signal, _onUpdate, ctx) {
 			const op: Json = ACTIONS.includes(p.op)
 				? { op: "act", action: p.op, tab: p.tab, target: p.target, text: p.text, dy: p.dy }
 				: p.op === "open"
@@ -77,7 +78,8 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 						? { op: "snapshot", tab: p.tab, root: p.root, nodes: p.nodes, text: p.textOnly === true }
 						: { ...p, op: p.op };
 			delete op.hidden;
-			const answer = await run(op, signal);
+			const agent = ctx?.sessionManager?.getSessionId?.() || String(process.pid);
+			const answer = await run(op, agent, signal);
 			if (answer.error) throw new Error(JSON.stringify(answer.error));
 			const ok = (answer.ok ?? {}) as Json;
 			if (p.op === "screenshot" && typeof ok.path === "string") {

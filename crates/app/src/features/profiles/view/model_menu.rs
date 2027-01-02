@@ -2,16 +2,20 @@
 //! knows, grouped by provider, in an island like the composer's picker, with
 //! ↑/↓/Enter/Esc.
 
+use std::rc::Rc;
+
 use crate::shared::button::ActionButton;
-use gentle_core::profiles::{Shared, normalize_model_id};
+use gentle_core::profiles::{ModelChoice, Shared, normalize_model_id};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::features::profiles::ProfilesView;
+use crate::features::profiles::draft::can_review;
 use crate::shared::language;
 use crate::shared::ui;
 
@@ -26,49 +30,78 @@ enum Pick {
     Custom,
 }
 
-/// A line of the list: a provider heading or something to pick.
-#[derive(Clone, Copy)]
+/// A line of the list: a provider heading, why its models are off, something
+/// to pick, or `models[i]`, which can't be.
 enum Row {
-    Provider(usize),
+    Provider(String),
+    NoReviews,
     Pick(Pick),
+    Off(usize),
 }
 
 impl ProfilesView {
     /// The list for the current search: the inherit choice (only while not
-    /// searching), the matching models under their provider, then the
-    /// custom id.
-    fn model_rows(&self, cx: &App) -> Vec<Row> {
+    /// searching), the matching models under their provider (in a row of
+    /// reviews, those that can't do them off, under why), then the custom id.
+    fn model_rows(&self, key: &str, cx: &App) -> Vec<Row> {
         let query = self.model_search.read(cx).value().to_string();
         let mut rows = Vec::new();
         if query.trim().is_empty() {
             rows.push(Row::Pick(Pick::Inherit));
         }
         let mut provider: Option<&str> = None;
+        let only_reviews = self.only_reviews(key);
         for (i, model) in self.models.iter().enumerate() {
-            if !model.matches(&query) || normalize_model_id(&model.route_id()).is_none() {
+            let route = model.route_id();
+            let found = model.matches(&query)
+                || (language::provider_name(cx, &model.provider).to_lowercase())
+                    .contains(&query.trim().to_lowercase());
+            if !found || normalize_model_id(&route).is_none() {
                 continue;
             }
+            let off = only_reviews && !can_review(&route);
             if provider != Some(model.provider.as_str()) {
                 provider = Some(&model.provider);
-                rows.push(Row::Provider(i));
+                rows.push(Row::Provider(model.provider.clone()));
+                if off {
+                    rows.push(Row::NoReviews);
+                }
             }
-            rows.push(Row::Pick(Pick::Model(i)));
+            rows.push(if off {
+                Row::Off(i)
+            } else {
+                Row::Pick(Pick::Model(i))
+            });
         }
         rows.push(Row::Pick(Pick::Custom));
         rows
+    }
+
+    /// What the picker of row `key` offers: headings, routes and choices.
+    #[cfg(test)]
+    pub(in crate::features::profiles) fn offered(&self, key: &str, cx: &App) -> Vec<String> {
+        let rows = self.model_rows(key, cx).into_iter();
+        rows.map(|row| match row {
+            Row::Provider(provider) => format!("# {}", language::provider_name(cx, &provider)),
+            Row::NoReviews => "! reviews".into(),
+            Row::Off(i) => format!("- {}", self.models[i].route_id()),
+            Row::Pick(Pick::Model(i)) => self.models[i].route_id(),
+            Row::Pick(pick) => format!("{pick:?}"),
+        })
+        .collect()
     }
 
     fn picks(rows: &[Row]) -> Vec<Pick> {
         rows.iter()
             .filter_map(|row| match row {
                 Row::Pick(pick) => Some(*pick),
-                Row::Provider(_) => None,
+                Row::Provider(_) | Row::NoReviews | Row::Off(_) => None,
             })
             .collect()
     }
 
     /// Open the picker on route `key` (closing any other), or close it.
-    pub(super) fn set_model_menu(
+    pub(in crate::features::profiles) fn set_model_menu(
         &mut self,
         key: Option<String>,
         window: &mut Window,
@@ -85,7 +118,7 @@ impl ProfilesView {
             });
             // Start on the row's own model, so Enter keeps it.
             let current = self.row_model(&key);
-            let rows = self.model_rows(cx);
+            let rows = self.model_rows(&key, cx);
             let picks = Self::picks(&rows);
             self.model_cursor = picks
                 .iter()
@@ -95,6 +128,31 @@ impl ProfilesView {
                     _ => false,
                 })
                 .unwrap_or(0);
+            self.scroll_to_cursor(&rows);
+        }
+        cx.notify();
+    }
+
+    /// The models there are to pick from are `models` now. The open picker keeps
+    /// the highlight on what it was on: Enter picks what is highlighted.
+    pub(crate) fn set_models(&mut self, models: Vec<ModelChoice>, cx: &mut Context<Self>) {
+        if *self.models == models {
+            return;
+        }
+        let highlighted = self.model_menu.clone().and_then(|key| {
+            let picks = Self::picks(&self.model_rows(&key, cx));
+            Some((key, *picks.get(self.model_cursor)?))
+        });
+        let before = std::mem::replace(&mut self.models, Rc::new(models));
+        if let Some((key, was)) = highlighted {
+            let rows = self.model_rows(&key, cx);
+            let same = |now: &Pick| match (*now, was) {
+                (Pick::Model(now), Pick::Model(was)) => {
+                    self.models[now].route_id() == before[was].route_id()
+                }
+                (now, was) => now == was,
+            };
+            self.model_cursor = Self::picks(&rows).iter().position(same).unwrap_or(0);
             self.scroll_to_cursor(&rows);
         }
         cx.notify();
@@ -132,7 +190,7 @@ impl ProfilesView {
         if m.platform || m.control || m.alt {
             return false;
         }
-        let rows = self.model_rows(cx);
+        let rows = self.model_rows(&key, cx);
         let picks = Self::picks(&rows);
         let n = picks.len();
         let cursor = self.model_cursor.min(n.saturating_sub(1));
@@ -193,7 +251,7 @@ impl ProfilesView {
         };
         // Only the open picker builds its rows.
         let rows = if open {
-            self.model_rows(cx)
+            self.model_rows(key, cx)
         } else {
             Vec::new()
         };
@@ -225,11 +283,12 @@ impl ProfilesView {
                     .px(rems(6. / 16.))
                     .pb(rems(6. / 16.));
                 let mut index = 0;
-                let matched = rows.iter().any(|r| matches!(r, Row::Pick(Pick::Model(_))));
+                let matched = rows
+                    .iter()
+                    .any(|r| matches!(r, Row::Pick(Pick::Model(_)) | Row::Off(_)));
                 for row in &rows {
-                    let pick = match row {
-                        Row::Provider(i) => {
-                            let provider = models[*i].provider.clone();
+                    let (pick, off) = match row {
+                        Row::Provider(provider) => {
                             list = list.child(
                                 h_flex()
                                     .gap_1p5()
@@ -240,16 +299,34 @@ impl ProfilesView {
                                         div()
                                             .size(rems(6. / 16.))
                                             .rounded_full()
-                                            .bg(ui::provider_color(&provider)),
+                                            .bg(ui::provider_color(provider)),
                                     )
-                                    .child(ui::section_label(provider)),
+                                    .child(ui::section_label(language::provider_name(
+                                        cx, provider,
+                                    ))),
                             );
                             continue;
                         }
-                        Row::Pick(pick) => *pick,
+                        Row::NoReviews => {
+                            let why: SharedString =
+                                language::text(cx, "profiles.say.reviews_refused").into();
+                            list = list.child(
+                                div()
+                                    .id("model-menu-no-reviews")
+                                    .debug_selector(|| "model-menu-no-reviews".into())
+                                    .role(Role::Note)
+                                    .aria_label(why.clone())
+                                    .px_2()
+                                    .pb_1()
+                                    .text_size(rems(12. / 16.))
+                                    .text_color(ui::muted())
+                                    .child(why),
+                            );
+                            continue;
+                        }
+                        Row::Pick(pick) => (*pick, false),
+                        Row::Off(i) => (Pick::Model(*i), true),
                     };
-                    let highlighted = index == cursor;
-                    index += 1;
                     let (title, detail, icon, chosen): (SharedString, Option<SharedString>, _, _) =
                         match pick {
                             Pick::Inherit => {
@@ -277,37 +354,65 @@ impl ProfilesView {
                                 false,
                             ),
                         };
+                    let name = title.clone();
+                    let content = v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(rems(13. / 16.))
+                                .text_color(match pick {
+                                    _ if off => ui::faint(),
+                                    _ if chosen => ui::accent(),
+                                    Pick::Model(_) => ui::fg(),
+                                    _ => ui::muted(),
+                                })
+                                .child(title),
+                        )
+                        .children(detail.map(|id| {
+                            div()
+                                .truncate()
+                                .font_family(ui::mono())
+                                .text_size(ui::code_rems(11.))
+                                .text_color(ui::faint())
+                                .child(id)
+                        }));
+                    if let Row::Off(i) = row {
+                        // A `picker_row` that neither lights up nor presses.
+                        list = list.child(
+                            h_flex()
+                                .id(("model-menu-off", *i))
+                                .debug_selector(|| "model-menu-off".into())
+                                .role(Role::ListBoxOption)
+                                .aria_label(name)
+                                .aria_selected(chosen)
+                                .w_full()
+                                .gap_2()
+                                .px_3()
+                                .py_1p5()
+                                .child(content)
+                                .when(chosen, |d| {
+                                    d.child(
+                                        Icon::new(IconName::Check).xsmall().text_color(ui::faint()),
+                                    )
+                                })
+                                .test_support()
+                                .a11y_disabled(true),
+                        );
+                        continue;
+                    }
+                    let highlighted = index == cursor;
+                    index += 1;
                     let weak = weak.clone();
                     let key = key.clone();
-                    let name = title.clone();
                     list = list.child(
                         ui::picker_row(
                             ("model-menu-row", index),
                             highlighted,
                             chosen,
                             icon,
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(rems(13. / 16.))
-                                        .text_color(match pick {
-                                            _ if chosen => ui::accent(),
-                                            Pick::Model(_) => ui::fg(),
-                                            _ => ui::muted(),
-                                        })
-                                        .child(title),
-                                )
-                                .children(detail.map(|id| {
-                                    div()
-                                        .truncate()
-                                        .font_family(ui::mono())
-                                        .text_size(ui::code_rems(11.))
-                                        .text_color(ui::faint())
-                                        .child(id)
-                                })),
+                            content,
                         )
                         .role(Role::ListBoxOption)
                         .aria_label(name)

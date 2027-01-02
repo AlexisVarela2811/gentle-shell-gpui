@@ -1,7 +1,7 @@
-//! Runs gentle-stream's `ctl --json` CLI to control the background player.
-//! Blocking; callers run it off the main thread. Every request is one short
-//! process (no socket, no key), started with `pi_rpc::command` and the app's
-//! combined PATH.
+//! Runs gentle-stream's `ctl --json` CLI for what the player's socket can't do
+//! (`super::socket`): starting it, moods, and a player in a backend. Blocking;
+//! callers run it off the main thread. Every request is one short process,
+//! started with `pi_rpc::command` and the app's combined PATH.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use gentle_core::music::{self, MusicState};
+use gentle_core::music::{self, CtlError, MusicState, library};
 
 /// Why a request didn't get an answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,13 +17,23 @@ pub enum Error {
     /// The player answered `nothing_playing`: this action needs one.
     NoPlayer,
     Failed(String),
+    /// No machine envelope came back from [`call`]: an engine without that
+    /// action, with what it printed.
+    Unknown(String),
 }
+
+/// Reads one action's answer.
+pub type Parse<T> = fn(&str) -> Result<T, CtlError>;
 
 /// The ctl arguments for one action: `--gentle-shell <shell> ctl <action>
 /// [value] --json`. The launcher precedes `ctl` (only `mood` passes one), and
 /// `value` is one argument (`volume`'s percent, or `mood`'s text, spaces
 /// included).
 pub fn args(action: &str, value: Option<&str>, shell: Option<&Path>) -> Vec<OsString> {
+    if let ("play-piece" | "play-playlist", Some(value)) = (action, value) {
+        let args = library::args(action, &[], &[value]);
+        return args.into_iter().map(OsString::from).collect();
+    }
     let mut out: Vec<OsString> = Vec::new();
     if let Some(shell) = shell {
         out.push("--gentle-shell".into());
@@ -47,6 +57,22 @@ pub fn run(
     timeout: Duration,
 ) -> Result<Option<MusicState>, Error> {
     run_with(program, action, value, shell, timeout, spawn)
+}
+
+/// One action whose answer isn't the player's state, with its whole `ctl`
+/// arguments (`library::args`).
+pub fn call<T>(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+    parse: Parse<T>,
+) -> Result<T, Error> {
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let output = spawn(program, &args, timeout).map_err(Error::Failed)?;
+    match parse(&String::from_utf8_lossy(&output.stdout)) {
+        Err(CtlError::Malformed) => Err(Error::Unknown(last_stderr(&output))),
+        answer => answer.map_err(|error| failure(error, &output)),
+    }
 }
 
 /// What the process runner reports back.
@@ -110,12 +136,17 @@ fn run_with(
 }
 
 fn interpret(output: &Output) -> Result<Option<MusicState>, Error> {
-    match music::parse_ctl(&String::from_utf8_lossy(&output.stdout)) {
-        Ok(state) => Ok(state),
-        Err(music::CtlError::NothingPlaying) => Err(Error::NoPlayer),
-        Err(music::CtlError::InvalidRequest(message)) => Err(Error::Failed(message)),
-        Err(music::CtlError::Unavailable(message)) => Err(Error::Failed(message)),
-        Err(music::CtlError::Malformed) => Err(Error::Failed(last_stderr(output))),
+    music::parse_ctl(&String::from_utf8_lossy(&output.stdout))
+        .map_err(|error| failure(error, output))
+}
+
+fn failure(error: CtlError, output: &Output) -> Error {
+    match error {
+        CtlError::NothingPlaying => Error::NoPlayer,
+        CtlError::InvalidRequest(message) | CtlError::Unavailable(message) => {
+            Error::Failed(message)
+        }
+        CtlError::Malformed => Error::Failed(last_stderr(output)),
     }
 }
 
@@ -208,6 +239,11 @@ mod tests {
         assert_eq!(
             args("volume", Some("60"), None),
             os(&["ctl", "volume", "60", "--json"])
+        );
+        // A playlist's name may start with a dash.
+        assert_eq!(
+            args("play-playlist", Some("-night"), None),
+            os(&["ctl", "play-playlist", "--json", "--", "-night"])
         );
         // The launcher precedes `ctl`, and the mood text is one argument.
         assert_eq!(

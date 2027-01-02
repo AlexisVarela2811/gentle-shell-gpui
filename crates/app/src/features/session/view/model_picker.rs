@@ -10,10 +10,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::features::session::SessionView;
-use crate::features::session::state::{BackendStatus, ModelInfo};
+use crate::features::session::state::{BackendStatus, MissingModels, ModelInfo};
 use crate::shared::language;
 use crate::shared::ui;
+use gentle_core::agent_help::{Need, need};
 use gentle_core::transcript::format_tokens;
+use pi_rpc::remote::relay::Agent;
 
 impl SessionView {
     fn filtered_models(&self, cx: &App) -> Vec<ModelInfo> {
@@ -28,8 +30,148 @@ impl SessionView {
                     || m.name.to_lowercase().contains(&query)
                     || m.id.to_lowercase().contains(&query)
                     || m.provider.to_lowercase().contains(&query)
+                    || (language::provider_name(cx, &m.provider).to_lowercase()).contains(&query)
             })
             .collect()
+    }
+
+    /// Why the models of `missing` aren't in the list, and what to do.
+    pub(in crate::features::session) fn missing_says(
+        &self,
+        missing: &MissingModels,
+        cx: &App,
+    ) -> String {
+        let agent = Agent::of_provider(&missing.provider);
+        if agent.and_then(|agent| need(agent.program(), &missing.why)) == Some(Need::NormalUser) {
+            let name = language::provider_name(cx, &missing.provider);
+            return language::text(cx, "session.agent.as_root").replace("{agent}", &name);
+        }
+        if !missing.sign_in {
+            return language::text(cx, "session.picker.not_listed").replace("{why}", &missing.why);
+        }
+        let here = gentle_core::remote_machines::THIS_MACHINE;
+        match self.remote.as_ref().filter(|at| at.machine != here) {
+            Some(at) => language::text(cx, "session.picker.sign_in_on")
+                .replace("{machine}", &at.machine_name),
+            None => language::text(cx, "session.picker.sign_in_here"),
+        }
+    }
+
+    /// The providers whose models are missing that the search finds, by the
+    /// name people read or by its id. None while the list is on its way.
+    fn filtered_missing(&self, cx: &App) -> Vec<MissingModels> {
+        let query = self.model_search.read(cx).value().trim().to_lowercase();
+        let missing = self.models.missing.iter().filter(|missing| {
+            let name = language::provider_name(cx, &missing.provider);
+            name.to_lowercase().contains(&query) || missing.provider.contains(&query)
+        });
+        missing.filter(|_| self.models.loaded).cloned().collect()
+    }
+
+    /// A provider under the models, with why it has none.
+    fn render_missing(&self, missing: &MissingModels, cx: &mut Context<Self>) -> Div {
+        let provider = missing.provider.clone();
+        let agent = Agent::of_provider(&provider).filter(|_| missing.sign_in);
+        let sign_in = agent.map(|agent| {
+            let selector = format!("model-sign-in-{provider}");
+            let privacy = if agent == Agent::Claude {
+                "model-privacy-claude"
+            } else {
+                "model-privacy-antigravity"
+            };
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .child(
+                    div().debug_selector(move || selector.clone()).child(
+                        Button::new(SharedString::from(format!("sign-in-{provider}")))
+                            .small()
+                            .icon(Icon::new(IconName::LogIn))
+                            .label(language::text(cx, "providers.sign_in"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_model_picker(false, window, cx);
+                                cx.emit(crate::features::session::SessionEvent::SignIn(agent));
+                            })),
+                    ),
+                )
+                .child(crate::features::settings::privacy_link(privacy, cx))
+        });
+        let selector = format!("model-missing-{provider}");
+        v_flex()
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .child(provider_heading(&provider, cx))
+            .child(
+                v_flex()
+                    .px_3()
+                    .pb_2()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(rems(12. / 16.))
+                            .text_color(ui::muted())
+                            .whitespace_normal()
+                            .child(self.missing_says(missing, cx)),
+                    )
+                    .when(sign_in.is_some(), |column| {
+                        let selector = format!("model-use-{provider}");
+                        column.child(
+                            div()
+                                .debug_selector(move || selector.clone())
+                                .text_xs()
+                                .text_color(ui::muted())
+                                .whitespace_normal()
+                                .child(language::text(
+                                    cx,
+                                    if agent == Some(Agent::Claude) {
+                                        "providers.agent.claude_use"
+                                    } else {
+                                        "providers.agent.use"
+                                    },
+                                )),
+                        )
+                    })
+                    .children(sign_in),
+            )
+    }
+
+    pub(crate) fn choose_first_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_model_picker(true, window, cx);
+        self.live.welcome_picker = true;
+    }
+
+    /// The row `model` is on.
+    fn model_row(&self, model: &ModelInfo, cx: &App) -> Option<usize> {
+        self.filtered_models(cx).iter().position(|m| m.same(model))
+    }
+
+    /// The row an opened list highlights: the session's model, else the first.
+    fn first_row(&self, cx: &App) -> usize {
+        let current = self.models.current.as_ref();
+        current
+            .and_then(|current| self.model_row(current, cx))
+            .unwrap_or(0)
+    }
+
+    /// Offer `available`. A list replaced while the picker shows it keeps
+    /// the highlight on its model, which may be on another row now: Enter
+    /// picks what is highlighted.
+    pub(in crate::features::session) fn offer_models(
+        &mut self,
+        available: Vec<ModelInfo>,
+        cx: &App,
+    ) {
+        let highlighted = self
+            .live
+            .model_picker
+            .then(|| self.filtered_models(cx))
+            .and_then(|models| models.into_iter().nth(self.live.model_cursor));
+        self.models.available = available;
+        if self.live.model_picker {
+            self.live.model_cursor = highlighted
+                .and_then(|model| self.model_row(&model, cx))
+                .unwrap_or_else(|| self.first_row(cx));
+        }
     }
 
     pub(crate) fn set_model_picker(
@@ -42,7 +184,12 @@ impl SessionView {
             return;
         }
         self.live.model_picker = open;
+        self.live.welcome_picker = false;
         if open {
+            // Who signed in since has them now.
+            if !self.models.missing.is_empty() {
+                self.refresh_models(cx);
+            }
             self.live.effort_picker = false;
             self.usage.context_details_open = false;
             self.usage.session_details_expanded = false;
@@ -51,12 +198,8 @@ impl SessionView {
                 state.set_value("", window, cx);
                 state.focus(window, cx);
             });
-            self.live.model_cursor = self
-                .models
-                .current
-                .as_ref()
-                .and_then(|current| self.filtered_models(cx).iter().position(|m| m == current))
-                .unwrap_or(0);
+            self.live.model_cursor = self.first_row(cx);
+            self.want_models_reload(cx);
         } else {
             self.focus_composer(window, cx);
         }
@@ -125,9 +268,12 @@ impl SessionView {
     }
 
     fn pick_model(&mut self, model: ModelInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let offer = self.live.welcome_picker;
         self.set_model_picker(false, window, cx);
         if self.models.current.as_ref() != Some(&model) {
-            self.set_model(model, cx);
+            self.set_model(model, offer, cx);
+        } else if offer && self.next_model(cx).is_none() {
+            self.offer_profiles(cx);
         }
     }
 
@@ -147,25 +293,49 @@ impl SessionView {
             .map_or_else(|| default.model.clone(), |m| m.name.clone())
     }
 
+    /// The agent home's default, which stands in for "No model" while the
+    /// backend starts, until `get_state` names the real one.
+    fn provisional_model(&self) -> Option<&gentle_core::agent_settings::DefaultModel> {
+        match self.backend.status {
+            BackendStatus::Starting | BackendStatus::Ready(_) if self.models.current.is_none() => {
+                self.models.provisional.shown()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whose subscription runs the tab's model, by the name people read; none
+    /// for Gentle Shell's. Not every model's own name says it.
+    pub(in crate::features::session) fn model_runs_on(&self, cx: &App) -> Option<String> {
+        let agent = Agent::of_provider(&self.models.current.as_ref()?.provider)?;
+        Some(language::provider_name(cx, agent.provider()))
+    }
+
+    /// The model the tab is on, and the one it goes on with once its work
+    /// ends.
+    pub(in crate::features::session) fn model_label(&self, cx: &App) -> String {
+        let now = match (&self.models.current, self.provisional_model()) {
+            (Some(model), _) => model.name.clone(),
+            (None, Some(default)) => self.provisional_label(default),
+            (None, None) => language::text(cx, "session.picker.no_model"),
+        };
+        match self.next_model(cx) {
+            Some(next) => format!("{now} → {next}"),
+            None => now,
+        }
+    }
+
     pub(super) fn render_model_picker(
         &self,
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let weak = cx.entity().downgrade();
-        // While the backend starts, the agent home's default stands in for
-        // "No model", muted and turning, until `get_state` names the real one.
-        let provisional = match self.backend.status {
-            BackendStatus::Starting | BackendStatus::Ready(_) if self.models.current.is_none() => {
-                self.models.provisional.shown()
-            }
-            _ => None,
-        };
-        let label = match (&self.models.current, provisional) {
-            (Some(model), _) => model.name.clone(),
-            (None, Some(default)) => self.provisional_label(default),
-            (None, None) => language::text(cx, "session.picker.no_model"),
-        };
+        // Muted and turning.
+        let provisional = self.provisional_model();
+        let next = self.next_model(cx);
+        let label = self.model_label(cx);
+        let runs_on = self.model_runs_on(cx).filter(|_| next.is_none());
         let dot = self
             .models
             .current
@@ -179,10 +349,16 @@ impl SessionView {
             } else {
                 ui::info()
             })
-            .tooltip(if provisional.is_some() {
+            .tooltip(if let Some(next) = &next {
+                language::text(cx, "session.picker.goes_on").replace("{model}", next)
+            } else if provisional.is_some() {
                 language::text(cx, "session.picker.default_model_waiting")
             } else {
-                language::text(cx, "session.picker.choose_model")
+                let choose = language::text(cx, "session.picker.choose_model");
+                match &runs_on {
+                    Some(name) => format!("{choose} · {name}"),
+                    None => choose,
+                }
             })
             .map(|button| match provisional {
                 Some(_) => button.child(ui::spinner(Size::XSmall, ui::muted())),
@@ -195,20 +371,33 @@ impl SessionView {
                     .truncate()
                     .child(label),
             )
+            // Gives its room up before the model's name does.
+            .when_some(runs_on.filter(|_| !narrow), |button, name| {
+                button.child(
+                    div()
+                        .debug_selector(|| "model-runs-on".into())
+                        .min_w_0()
+                        .flex_shrink(1000.)
+                        .truncate()
+                        .text_color(ui::muted())
+                        .child(format!("· {name}")),
+                )
+            })
             .dropdown_caret(true);
 
         // Sorted and searched only while the list shows: the closed picker
         // drew on every frame the conversation did.
-        let models = if self.live.model_picker {
-            self.filtered_models(cx)
+        let (models, missing) = if self.live.model_picker {
+            (self.filtered_models(cx), self.filtered_missing(cx))
         } else {
-            Vec::new()
+            Default::default()
         };
         let cursor = self.live.model_cursor.min(models.len().saturating_sub(1));
         let current = self.models.current.clone();
         let search = self.model_search.clone();
         let has_any = !self.models.available.is_empty();
-        let loading = models_loading(self.models.loaded, &self.backend.status);
+        let more = self.models.loading_more;
+        let loading = models_loading(self.models.loaded && !more, &self.backend.status);
         let (empty_key, show_sign_in) = model_picker_empty_state(loading, has_any);
         // A tab in a backend signs in there: say where.
         let empty_message = match &self.runs_on {
@@ -239,6 +428,13 @@ impl SessionView {
             .appearance(false)
             .content(move |_, _, cx| {
                 let weak = content_weak.clone();
+                let missing = weak.update(cx, |this, cx| {
+                    let missing = missing
+                        .iter()
+                        .map(|missing| this.render_missing(missing, cx));
+                    missing.collect::<Vec<_>>()
+                });
+                let missing = missing.unwrap_or_default();
                 let sign_in_label = language::text(
                     cx,
                     if has_any {
@@ -257,22 +453,9 @@ impl SessionView {
                 for (i, model) in models.iter().enumerate() {
                     if model.provider != provider {
                         provider = &model.provider;
-                        list = list.child(
-                            h_flex()
-                                .gap_1p5()
-                                .px_2()
-                                .pt_2()
-                                .pb_1()
-                                .child(
-                                    div()
-                                        .size(rems(6. / 16.))
-                                        .rounded_full()
-                                        .bg(ui::provider_color(provider)),
-                                )
-                                .child(ui::section_label(provider.to_string())),
-                        );
+                        list = list.child(provider_heading(provider, cx));
                     }
-                    let is_current = current.as_ref() == Some(model);
+                    let is_current = current.as_ref().is_some_and(|m| m.same(model));
                     let pick = model.clone();
                     let weak = weak.clone();
                     list = list.child(
@@ -337,7 +520,9 @@ impl SessionView {
                             })
                             .when(is_current, |this| {
                                 this.child(
-                                    Icon::new(IconName::Check).xsmall().text_color(ui::accent()),
+                                    Icon::new(IconName::Check)
+                                        .xsmall()
+                                        .text_color(ui::accent_icon()),
                                 )
                             })
                             .on_click(move |_, window, cx| {
@@ -348,7 +533,7 @@ impl SessionView {
                             .test_support(),
                     );
                 }
-                if models.is_empty() {
+                if models.is_empty() && missing.is_empty() {
                     list = list.child(
                         div()
                             .px_3()
@@ -356,6 +541,19 @@ impl SessionView {
                             .text_size(rems(12. / 16.))
                             .text_color(ui::faint())
                             .child(empty_message.clone()),
+                    );
+                }
+                list = list.children(missing);
+                // With no model at all, the empty list says it.
+                if loading && more && has_any {
+                    list = list.child(
+                        div()
+                            .debug_selector(|| "models-loading-more".into())
+                            .px_3()
+                            .py_2()
+                            .text_size(rems(12. / 16.))
+                            .text_color(ui::muted())
+                            .child(language::text(cx, "session.picker.loading_more")),
                     );
                 }
                 let sign_in = weak.clone();
@@ -373,7 +571,12 @@ impl SessionView {
                                 .rounded(rems(ui::ISLAND_ROW / 16.))
                                 .bg(ui::well())
                                 .child(Icon::new(IconName::Search).xsmall().text_color(ui::faint()))
-                                .child(div().flex_1().child(Input::new(&search).appearance(false))),
+                                .child(
+                                    div()
+                                        .debug_selector(|| "session-model-search".into())
+                                        .flex_1()
+                                        .child(Input::new(&search).appearance(false)),
+                                ),
                         ),
                     )
                     .child(div().relative().child(list).vertical_scrollbar(&scroll))
@@ -404,6 +607,22 @@ impl SessionView {
                     .into_any_element()
             })
     }
+}
+
+/// The name over the models of a provider.
+fn provider_heading(provider: &str, cx: &App) -> Div {
+    h_flex()
+        .gap_1p5()
+        .px_2()
+        .pt_2()
+        .pb_1()
+        .child(
+            div()
+                .size(rems(6. / 16.))
+                .rounded_full()
+                .bg(ui::provider_color(provider)),
+        )
+        .child(ui::section_label(language::provider_name(cx, provider)))
 }
 
 /// The list is still on its way only while the backend can answer; once it

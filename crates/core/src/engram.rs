@@ -163,7 +163,8 @@ fn separate_topic_labels(body: String) -> String {
     if !(body.contains("**") || body.contains("__")) || !body.contains(':') {
         return body;
     }
-    let Ok(Node::Root(root)) = markdown::to_mdast(&body, &markdown::ParseOptions::gfm()) else {
+    let Some(Node::Root(root)) = crate::markdown::to_mdast(&body, &markdown::ParseOptions::gfm())
+    else {
         return body;
     };
     let mut formatted = String::new();
@@ -320,6 +321,18 @@ mod tests {
         );
         assert!(parse_projects(serde_json::json!({"error": "x"})).is_empty());
         assert!(parse_projects(serde_json::json!([{"name": "shop"}])).is_empty());
+    }
+
+    /// `markdown` 1.0.0 panics on this body (wooorm/markdown-rs#275).
+    #[test]
+    fn a_parser_panic_keeps_the_section_as_stored() {
+        assert_eq!(
+            parse_sections("**What:** a\n=\n=\nb **c:** d\n="),
+            Some(vec![ContentSection {
+                kind: SectionKind::What,
+                body: "a\n=\n=\nb **c:** d\n=".into(),
+            }])
+        );
     }
 
     #[test]

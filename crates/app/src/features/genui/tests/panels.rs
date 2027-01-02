@@ -702,6 +702,69 @@ fn kanban_drag_between_columns_and_keyboard_move(cx: &mut TestAppContext) {
     );
 }
 
+/// Dragging a card moves it and nothing else: its details open with a click.
+#[gpui::test]
+fn kanban_dropping_a_card_leaves_its_details_closed(cx: &mut TestAppContext) {
+    let (_host, cx) = open(
+        cx,
+        "kanban",
+        json!({
+            "columns": [{"id": "todo", "label": "To do"}, {"id": "doing", "label": "Doing"}, {"id": "done", "label": "Done"}],
+            "cards": [
+                {"id": "a", "title": "Login", "column": "todo"},
+                {"id": "b", "title": "Signup", "column": "todo"}
+            ]
+        }),
+    );
+    let details = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.debug_bounds("genui-card-details").is_some()
+    };
+    let into = |cx: &mut VisualTestContext, column| {
+        let column = bounds(cx, column);
+        point(column.center().x, column.origin.y + px(50.))
+    };
+    let (card, doing) = (
+        bounds(cx, "genui-card-a").center(),
+        into(cx, "genui-column-doing"),
+    );
+    drag(cx, card, doing);
+    assert!(!details(cx), "the drop opened them");
+
+    // It stays selected: Alt-← takes it back.
+    cx.simulate_keystrokes("alt-left");
+    assert!(!details(cx));
+    assert!(bounds(cx, "genui-column-todo").contains(&bounds(cx, "genui-card-a").center()));
+
+    // A click opens them, and they follow the card with the keyboard.
+    click(cx, "genui-card-a");
+    assert!(details(cx), "a click opens them");
+    cx.simulate_keystrokes("alt-right");
+    assert!(details(cx));
+    // Dragged with its details open, they go.
+    let (card, done) = (
+        bounds(cx, "genui-card-a").center(),
+        into(cx, "genui-column-done"),
+    );
+    drag(cx, card, done);
+    assert!(!details(cx), "the drop kept them open");
+    double_click(cx, "genui-card-b");
+    assert!(cx.debug_bounds("genui-card-save").is_some(), "the editor");
+
+    // An edit under way stays in sight when its card is dragged.
+    cx.simulate_input("Sign up");
+    let (card, doing) = (
+        bounds(cx, "genui-card-b").center(),
+        into(cx, "genui-column-doing"),
+    );
+    drag(cx, card, doing);
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("genui-card-save").is_some(),
+        "the edit is hidden, and Enter would save it"
+    );
+}
+
 #[gpui::test]
 fn kanban_card_keeps_long_content_inside_the_card(cx: &mut TestAppContext) {
     let (_host, cx) = open(
@@ -1221,9 +1284,9 @@ struct Conversation {
 
 impl Render for Conversation {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .child(self.genui.render_tool(0, &self.items[0], cx))
+        div().size_full().children(
+            (self.items.iter().enumerate()).map(|(ix, item)| self.genui.render_tool(ix, item, cx)),
+        )
     }
 }
 
@@ -1265,4 +1328,47 @@ fn a_waiting_review_shows_while_its_call_runs(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("genui-hunk-bar-sig").is_some());
+}
+
+/// A surface shown again and again leaves one row where it first was, however
+/// many versions it had since.
+#[gpui::test]
+fn older_versions_leave_one_row(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, ToolStatus};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let items = |versions: u64| -> Vec<Item> {
+        let shown = |version: u64| Item::Tool {
+            call_id: format!("c{version}"),
+            name: "gentle_ui".into(),
+            args: json!({"action": "show", "kind": "review"}),
+            status: ToolStatus::Done,
+            output: String::new(),
+            images: Vec::new(),
+            details: json!({"id": "rv", "version": version, "kind": "review", "title": "Rename",
+                "spec": review_spec()}),
+            duration_ms: None,
+        };
+        (1..=versions).map(shown).collect()
+    };
+    let (view, cx) = cx.add_window_view(|_, _| Conversation {
+        genui: Default::default(),
+        items: Vec::new(),
+    });
+    let mut live_card_at = |versions: u64| {
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.items = items(versions);
+                this.genui.sync(&this.items, 0, true, cx);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        bounds(cx, "genui-hunk-bar-sig").origin.y
+    };
+    let (one, two, four) = (live_card_at(1), live_card_at(2), live_card_at(4));
+    assert!(two > one, "the first says it is updated below");
+    assert_eq!(four, two);
 }

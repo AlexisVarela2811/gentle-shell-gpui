@@ -3,8 +3,8 @@
 
 use crate::shared::button::ActionButton;
 use gentle_core::profiles::{
-    RouteEntry, Shared, THINKING_LEVELS, clamp_level, is_review_role, job_route, parse_model_ref,
-    shared_model, shared_thinking, takes_effort,
+    RouteEntry, Shared, clamp_level, is_review_role, job_route, offered_levels, parse_model_ref,
+    shared_model, shared_thinking,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::popover::Popover;
@@ -59,26 +59,10 @@ impl ProfilesView {
         })
     }
 
-    /// The efforts to choose from: the ones some agent of the row can take.
+    /// The efforts to choose from ([`offered_levels`]).
     pub(in crate::features::profiles) fn row_levels(&self, key: &str) -> Vec<&'static str> {
-        let supported: Vec<_> = self
-            .target_keys(key)
-            .iter()
-            .filter(|key| takes_effort(&self.draft, key))
-            .map(|key| {
-                let model = self.draft.get(key).and_then(|e| e.model.as_deref());
-                supported_levels(&self.models, model)
-            })
-            .collect();
-        THINKING_LEVELS
-            .iter()
-            .copied()
-            .filter(|level| {
-                supported
-                    .iter()
-                    .any(|levels| levels.as_ref().is_none_or(|l| l.contains(level)))
-            })
-            .collect()
+        let levels = |model: Option<&str>| supported_levels(&self.models, model);
+        offered_levels(&self.draft, &self.stored, &self.target_keys(key), &levels)
     }
 
     /// A cell's trigger, as every select in the app: the value, and a
@@ -240,7 +224,11 @@ impl ProfilesView {
                                 .child(label),
                         )
                         .when(chosen, |d| {
-                            d.child(Icon::new(IconName::Check).xsmall().text_color(ui::accent()))
+                            d.child(
+                                Icon::new(IconName::Check)
+                                    .xsmall()
+                                    .text_color(ui::accent_icon()),
+                            )
                         })
                         .on_click(move |_, _, cx| {
                             let _ = weak.update(cx, |this, cx| {

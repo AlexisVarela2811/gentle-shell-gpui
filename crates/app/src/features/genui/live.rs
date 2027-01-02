@@ -258,7 +258,9 @@ fn run_command(cmd: &str, dir: &Path) -> Result<String, String> {
         let shell = std::env::var("SHELL")
             .ok()
             .filter(|s| !s.is_empty() && Path::new(s).exists())
-            .unwrap_or_else(|| "/bin/sh".to_string());
+            .map(PathBuf::from)
+            .or_else(pi_rpc::account_shell)
+            .unwrap_or_else(|| "/bin/sh".into());
         let mut command = pi_rpc::command(shell);
         command.arg("-c").arg(cmd);
         // Its own process group, so a timeout stops what it started too.

@@ -26,12 +26,32 @@ pub enum TabKind {
 pub enum Command {
     List,
     Current,
-    OpenTab { kind: TabKind, root: PathBuf },
-    Create { name: String, root: PathBuf },
-    Switch { name: String },
-    Rename { name: String, new_name: String },
-    SetRoot { name: String, root: PathBuf },
-    Remove { name: String, force: bool },
+    OpenTab {
+        kind: TabKind,
+        root: PathBuf,
+        /// An agent runs the command, not the user.
+        #[serde(default)]
+        by_agent: bool,
+    },
+    Create {
+        name: String,
+        root: PathBuf,
+    },
+    Switch {
+        name: String,
+    },
+    Rename {
+        name: String,
+        new_name: String,
+    },
+    SetRoot {
+        name: String,
+        root: PathBuf,
+    },
+    Remove {
+        name: String,
+        force: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +148,7 @@ pub fn parse_tab(args: &[String]) -> Result<Parsed, String> {
         command: Command::OpenTab {
             kind,
             root: ".".into(),
+            by_agent: false,
         },
         json: false,
     })
@@ -187,7 +208,8 @@ mod tests {
                 Ok(Parsed::Run {
                     command: Command::OpenTab {
                         kind,
-                        root: ".".into()
+                        root: ".".into(),
+                        by_agent: false,
                     },
                     json: false
                 })

@@ -5,6 +5,7 @@
 //! sessions no tab holds whose folder is in it, detached; those in no
 //! workspace's folder list after the workspaces.
 
+use super::super::command_center::Entry;
 use super::machines::Detached;
 use super::parts::INDENT;
 use gentle_core::remote_machines::Placement;
@@ -32,6 +33,7 @@ impl Workspace {
             .child(self.workspace_section(cx));
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let detached = self.detached_sessions(cx);
+        let shells = self.detached_shells(cx);
         let mut matches = 0;
         let mut spaces = self.sidebar_spaces(cx);
         for space in &mut spaces {
@@ -53,8 +55,15 @@ impl Workspace {
                             !searching || named || d.at.title.to_lowercase().contains(&query)
                         })
                         .collect();
-                    (!searching || !tabs.is_empty() || !sessions.is_empty() || named)
-                        .then_some((space, tabs, sessions))
+                    let shells: Vec<_> = shells
+                        .iter()
+                        .filter(|(_, _, placement)| *placement == Placement::Workspace(index))
+                        .filter(|(_, info, _)| {
+                            !searching || named || info.cwd.to_lowercase().contains(&query)
+                        })
+                        .collect();
+                    let empty = tabs.is_empty() && sessions.is_empty() && shells.is_empty();
+                    (!searching || !empty || named).then_some((space, tabs, sessions, shells))
                 })
                 .collect::<Vec<_>>();
             let grouped = if let ProjectSection::Group { name, members: all } = section {
@@ -73,7 +82,7 @@ impl Workspace {
                 false
             };
             let mut rows_container = v_flex().gap_px().when(grouped, |d| d.pl(rems(10. / 16.)));
-            for (space, tabs, sessions) in rows {
+            for (space, tabs, sessions, shells) in rows {
                 matches += 1;
                 let open = searching || self.sidebar_space_listed(space.index);
                 rows_container =
@@ -87,7 +96,7 @@ impl Workspace {
                 let bounded = !searching && self.spaces.len() > 1;
                 let mut guide = v_flex()
                     .id(("accordion-tabs", space.index))
-                    .track_scroll(&self.tab_list.group_scroll(space.index))
+                    .track_scroll(&self.tab_list.group_scroll(self.spaces[space.index].id))
                     .when(bounded, |guide| {
                         guide
                             .max_h(rems(GROUP_MAX_HEIGHT / 16.))
@@ -99,7 +108,7 @@ impl Workspace {
                     .border_l_1()
                     .border_color(ui::border().opacity(0.6))
                     .gap_px();
-                if tabs.is_empty() && sessions.is_empty() {
+                if tabs.is_empty() && sessions.is_empty() && shells.is_empty() {
                     guide = guide.child(Self::quiet_row(
                         language::text(cx, "workspace.sidebar.no_sessions"),
                         INDENT - 14.,
@@ -114,11 +123,14 @@ impl Workspace {
                 for session in sessions {
                     guide = guide.child(self.detached_row(session, cx));
                 }
+                for (machine, info, _) in shells {
+                    guide = guide.child(self.detached_terminal_row(machine, info.clone(), cx));
+                }
                 rows_container = rows_container.child(guide);
             }
             list = list.child(rows_container);
         }
-        let elsewhere = self.other_folders_group(&detached, cx);
+        let elsewhere = self.other_folders_group(&detached, &shells, cx);
         let machines = self.machines_section(cx);
         let bots = self.bots_sidebar(gentle_core::remote_machines::THIS_MACHINE, &query, cx);
         if searching && matches == 0 && elsewhere.is_none() && machines.is_none() && bots.is_none()
@@ -133,6 +145,7 @@ impl Workspace {
             .size_full()
             .pt_2()
             .child(self.sidebar_search(cx))
+            .child(self.command_center_entry(Entry::Row, cx))
             .child(
                 div()
                     .relative()

@@ -304,7 +304,9 @@ fn opens(meta: &std::fs::Metadata, path: &Path) -> bool {
 }
 
 /// S7 (PR #1310, round 3): whether a path is on another machine: a UNC
-/// root (`\\host\share\x`, `//host/share/x`), as written. A scan asks the
+/// root (`\\host\share\x`, `//host/share/x`), as written, or on Windows
+/// the NT prefix (`\??\UNC\host\share\x`), which reaches shares with a
+/// single leading separator. A scan asks the
 /// disk of no such path: reaching a network host, which may ask for an
 /// authentication, takes a click.
 ///
@@ -315,8 +317,9 @@ fn opens(meta: &std::fs::Metadata, path: &Path) -> bool {
 /// since each is resolved under it and so written under the root too.
 fn on_network(path: &Path) -> bool {
     let bytes = path.as_os_str().as_encoded_bytes();
-    bytes.first().is_some_and(|b| matches!(b, b'\\' | b'/'))
-        && bytes.get(1).is_some_and(|b| matches!(b, b'\\' | b'/'))
+    let root = bytes.first().is_some_and(|b| matches!(b, b'\\' | b'/'))
+        && bytes.get(1).is_some_and(|b| matches!(b, b'\\' | b'/'));
+    root || (cfg!(windows) && bytes.starts_with(br"\??\"))
 }
 
 /// S7 (PR #1310, round 2): whether `path` is a regular file or a folder
@@ -2218,12 +2221,13 @@ mod tests {
 
     /// PR #1310, round 3: a path on another machine is never asked of the
     /// disk by a scan, be it a raw UNC root (`\\host\share\a.rs`,
-    /// `//host/share/a.rs`) or one a decoded `file:` URI names: a link's
+    /// `//host/share/a.rs`), its NT form on Windows (`\??\UNC\host\share`)
+    /// or one a decoded `file:` URI names: a link's
     /// automatic lookup is no consent to reach a network host, which may
     /// answer with an authentication request. Only a click may read it.
     #[test]
     fn a_network_path_is_not_asked_of_the_disk() {
-        let home = folder("network", &["a.rs"]);
+        let home = folder("network", &["a.rs", "a b.rs"]);
         let slashes = home.to_string_lossy().replace('\\', "/");
         // A UNC root that names a file the disk has: without the rule the
         // scan would read it and make it a link.
@@ -2237,16 +2241,44 @@ mod tests {
                 })
                 .collect::<String>()
         };
-        let mut texts = vec![
+        let texts = [
             r"\\host\share\a.rs".to_string(),
             doubles.clone(),
             format!("file:{}", encoded(&doubles)),
         ];
-        if cfg!(windows) {
-            texts.push(format!(r"\\{}\a.rs", slashes.trim_start_matches('/')));
-        }
         for text in &texts {
             assert!(linked(text, &home).is_empty(), "{text:?} is no link");
+        }
+        // On Windows, the same file through this computer's own share. The
+        // scan splits a path at `C$`, so the rule is asked directly.
+        if let Some((drive, rest)) = slashes.split_once(":/") {
+            let share = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}\a.rs"));
+            assert!(on_disk(share, None).is_none(), "the share is not read");
+        }
+        // The NT prefix opens the whole namespace, shares included, with a
+        // single leading separator. Its drive form names a file the disk
+        // has, and only quotes make a reading that keeps the `??`. The
+        // drive-rooted tails the same text also reads as are local paths.
+        if cfg!(windows) {
+            let nt = format!(r"\??\{}\a b.rs", slashes.replace('/', "\\"));
+            let links = linked(&format!("\"{nt}\""), &home);
+            assert!(!links.contains(&PathBuf::from(&nt)), "{nt:?} is no link");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_path_is_still_a_link() {
+        let home = folder("drive", &["a.rs", "a b.rs"]);
+        let back = home.to_string_lossy().replace('/', "\\");
+        let forward = back.replace('\\', "/");
+        for (text, file) in [
+            (format!(r"{back}\a.rs"), "a.rs"),
+            (format!("{forward}/a.rs"), "a.rs"),
+            (format!(r#""{back}\a b.rs""#), "a b.rs"),
+        ] {
+            assert_eq!(linked(&text, &home), [home.join(file)], "{text:?}");
         }
         std::fs::remove_dir_all(&home).unwrap();
     }

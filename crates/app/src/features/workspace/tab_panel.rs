@@ -12,8 +12,10 @@ fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
 
 impl Workspace {
     /// The main navigator stays on the left; this button only switches
-    /// between the expanded panel and the narrow icon rail. Tabs stay visible.
+    /// between the expanded panel and the narrow icon rail. Tabs stay visible,
+    /// and hidden ones come back.
     pub(super) fn toggle_sidebar_compact(&mut self, cx: &mut Context<Self>) {
+        self.need_tabs_sidebar(cx);
         self.set_sidebar_compact(!self.sidebar_compact, cx);
     }
 
@@ -77,6 +79,7 @@ impl Workspace {
         let profile = self.layout_profiles.current_mut();
         profile.tabs_visible = true;
         profile.tabs_sidebar_hidden = false;
+        profile.tabs_sidebar = workspaces::TabsSidebar::Automatic;
         profile.tab_layout = layout;
         profile.workspace_visible = layout == TabLayout::Vertical && !self.sidebar_compact;
         self.sidebar_compact = profile.navigation_compact();
@@ -181,8 +184,24 @@ impl Workspace {
         self.with_reordered_tabs(space, |tabs| toggle_pin(tabs, id), cx);
     }
 
-    fn move_tab_by(&mut self, space: usize, id: usize, direction: isize, cx: &mut Context<Self>) {
-        self.with_reordered_tabs(space, |tabs| move_by(tabs, id, direction), cx);
+    /// Move up / Move down: tab `id` swaps with the tab drawn next to it.
+    pub(super) fn move_tab_by(
+        &mut self,
+        space: usize,
+        id: usize,
+        direction: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .spaces
+            .get(space)
+            .and_then(|s| s.tabs.iter().position(|tab| tab.id == id))
+        else {
+            return;
+        };
+        if let Some(to) = self.drawn_tab_neighbour(space, index, direction, cx) {
+            self.move_tab_drawn(space, id, to, cx);
+        }
     }
 
     /// One of the sidebar footer's two new-tab tiles: a `surface` button the
@@ -554,7 +573,7 @@ impl Workspace {
     }
 
     /// Close a set of tabs by id, built or unbuilt, in one batch.
-    fn close_tab_ids_now(
+    pub(super) fn close_tab_ids_now(
         &mut self,
         space: usize,
         ids: &[usize],
@@ -613,6 +632,7 @@ impl Workspace {
             // Kept, the shown workspace gets a fresh agent tab.
             self.after_last_tab(space, window, cx, |this, space, window, cx| {
                 if space == this.current
+                    && this.home.is_none()
                     && let Some(root) = this
                         .space()
                         .filter(|s| s.tabs.is_empty())
@@ -624,7 +644,7 @@ impl Workspace {
             });
             self.schedule_save(cx);
             cx.notify();
-        } else if space == self.current {
+        } else if space == self.current && self.home.is_none() {
             self.activate(self.spaces[space].active, window, cx);
         } else {
             self.schedule_save(cx);
@@ -737,20 +757,6 @@ fn toggle_pin(tabs: &mut Vec<Tab>, id: usize) {
     tab.pinned = !tab.pinned;
     let boundary = tabs.iter().take_while(|t| t.pinned).count();
     tabs.insert(boundary, tab);
-}
-
-/// Swap tab `id` with its neighbour in `direction`, never across the pinned
-/// boundary.
-fn move_by(tabs: &mut [Tab], id: usize, direction: isize) {
-    let Some(index) = tabs.iter().position(|tab| tab.id == id) else {
-        return;
-    };
-    let Some(target) = index.checked_add_signed(direction) else {
-        return;
-    };
-    if target < tabs.len() && tabs[index].pinned == tabs[target].pinned {
-        tabs.swap(index, target);
-    }
 }
 
 /// Pin or unpin `ids` together: if any is unpinned they all get pinned,
@@ -949,15 +955,17 @@ pub(super) fn after_removal(space: &mut Space, index: usize) {
 
 /// A menu entry with the keys bound to `action` on its right, read when the
 /// menu opens (`ui::action_keys`).
-pub(super) fn keyed_menu_item(label: String, action: &'static dyn Action) -> PopupMenuItem {
+pub(crate) fn keyed_menu_item(label: String, action: &'static dyn Action) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
         h_flex()
+            .debug_selector(|| format!("menu-{}", action.name()))
             .w_full()
             .gap_3()
             .justify_between()
             .child(label.clone())
             .when_some(ui::action_keys(action, None, cx), |d, keys| {
-                d.child(div().text_xs().text_color(ui::muted()).child(keys))
+                let keys = div().text_xs().text_color(ui::muted()).child(keys);
+                d.child(keys.debug_selector(|| format!("menu-{}-keys", action.name())))
             })
     })
 }
@@ -967,7 +975,7 @@ pub(super) mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Space, Tab, TabState, after_removal, move_by, pin_tabs, pruned_selection, record_previous,
+        Space, Tab, TabState, after_removal, pin_tabs, pruned_selection, record_previous,
         remap_selection_space, reorder_keeping_active, toggle_pin,
     };
     use crate::features::workspaces::{SavedPane, SavedTab};
@@ -986,6 +994,7 @@ pub(super) mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    agent: None,
                 }),
                 pinned,
                 focused: 0,
@@ -1055,27 +1064,13 @@ pub(super) mod tests {
         assert_eq!(ids(&tabs), [3, 1, 2]);
     }
 
-    /// Moving swaps neighbours of the same group only, and stops at the ends.
-    #[test]
-    fn move_swaps_within_a_group_and_stops_at_edges() {
-        let mut tabs = vec![unbuilt(1, true), unbuilt(2, false), unbuilt(3, false)];
-        move_by(&mut tabs, 2, -1);
-        assert_eq!(ids(&tabs), [1, 2, 3], "no crossing the pinned boundary");
-        move_by(&mut tabs, 2, 1);
-        assert_eq!(ids(&tabs), [1, 3, 2]);
-        move_by(&mut tabs, 2, 1);
-        assert_eq!(ids(&tabs), [1, 3, 2], "no move past the end");
-        move_by(&mut tabs, 1, -1);
-        assert_eq!(ids(&tabs), [1, 3, 2], "no move before the start");
-    }
-
     /// Reordering a workspace's tabs never changes which tab is the active one.
     #[test]
     fn reordering_keeps_the_active_tab() {
         let mut space = Space::new("w".into(), PathBuf::from("/w"));
         space.tabs = vec![unbuilt(1, false), unbuilt(2, false), unbuilt(3, false)];
         space.active = 2;
-        reorder_keeping_active(&mut space, |tabs| move_by(tabs, 3, -1));
+        reorder_keeping_active(&mut space, |tabs| tabs.swap(1, 2));
         assert_eq!(ids(&space.tabs), [1, 3, 2]);
         assert_eq!(space.tabs[space.active].id, 3);
         reorder_keeping_active(&mut space, |tabs| toggle_pin(tabs, 2));
@@ -1427,6 +1422,12 @@ pub(super) mod tests {
                         next_id: 100,
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
+                        home: None,
+                        welcomed: Default::default(),
+                        default_model_read: None,
+                        checking_setup: false,
+                        rails_motion: Default::default(),
+                        command_center: None,
                         overlay: None,
                         floating_terminal: None,
                         web_shown: Default::default(),
@@ -1482,6 +1483,7 @@ pub(super) mod tests {
                         selected_machine: None,
                         tab_remote_roots: HashMap::new(),
                         remote_closed: Default::default(),
+                        resuming_there: Vec::new(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         closed: Vec::new(),
@@ -1638,6 +1640,9 @@ pub(super) mod tests {
                     title: "notes.md".into(),
                     running: false,
                     needs_you: false,
+                    asked: false,
+                    done_unseen: false,
+                    seen_run: 0,
                     todo: None,
                     _subscriptions: Vec::new(),
                 },
@@ -1663,6 +1668,7 @@ pub(super) mod tests {
                     session: None,
                     served: None,
                     title: None,
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,

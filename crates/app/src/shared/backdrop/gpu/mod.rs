@@ -291,6 +291,16 @@ fn pipeline(device: &wgpu::Device, draws: Draws) -> wgpu::RenderPipeline {
     })
 }
 
+/// How the GPU is opened. Left to choose its shader compiler, wgpu loads on
+/// Windows the first `dxcompiler.dll` in the PATH, whoever's it is: one that
+/// another app ships for itself can end this one. Windows has the other.
+fn instance_options() -> wgpu::InstanceDescriptor {
+    let mut options = wgpu::InstanceDescriptor::new_without_display_handle();
+    options.flags = wgpu::InstanceFlags::empty();
+    options.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    options
+}
+
 impl Gpu {
     /// The device in use, or a new one. It goes with its last stage.
     fn shared() -> Result<Arc<Self>, String> {
@@ -304,10 +314,7 @@ impl Gpu {
     }
 
     async fn open() -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            flags: wgpu::InstanceFlags::empty(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        let instance = wgpu::Instance::new(instance_options());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::LowPower,
@@ -1808,6 +1815,13 @@ mod tests {
     use serde_json::{Value, json};
 
     const SIZE: (f32, f32) = (160., 100.);
+
+    /// `dxcompiler.dll` isn't ours, nor part of Windows.
+    #[test]
+    fn no_shader_compiler_is_looked_for_in_the_path() {
+        let compiler = instance_options().backend_options.dx12.shader_compiler;
+        assert!(matches!(compiler, wgpu::Dx12Compiler::Fxc), "{compiler:?}");
+    }
 
     /// A setup for `background`, or `None` on a machine without a GPU (a CI
     /// runner), where nothing can be drawn.

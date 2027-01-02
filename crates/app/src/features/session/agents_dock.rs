@@ -26,7 +26,7 @@ impl SessionView {
     }
 
     fn render_dock_list(&self, now: u64, cx: &mut Context<Self>) -> AnyElement {
-        let helpers = self.helpers();
+        let helpers = self.newest_helpers();
         if helpers.is_empty() {
             return empty_state(
                 IconName::Bot,
@@ -50,9 +50,9 @@ impl SessionView {
                     .role(Role::Button)
                     .aria_label(match helper.label() {
                         Some(label) if !label.is_empty() => {
-                            format!("{} {label}", helper.agent())
+                            format!("{} {label}", helper.shown_agent())
                         }
-                        _ => helper.agent().to_string(),
+                        _ => helper.shown_agent(),
                     })
                     .px_2()
                     .py_1p5()
@@ -75,7 +75,7 @@ impl SessionView {
                                     .font_family(ui::mono())
                                     .text_size(ui::code_rems(13.))
                                     .text_color(ui::fg())
-                                    .child(helper.agent().to_string()),
+                                    .child(helper.shown_agent()),
                             )
                             .when_some(helper.label().map(str::to_string), |d, label| {
                                 d.child(
@@ -127,7 +127,7 @@ impl SessionView {
                             .font_family(ui::mono())
                             .text_size(ui::code_rems(13.))
                             .text_color(ui::fg())
-                            .child(helper.agent().to_string()),
+                            .child(helper.shown_agent()),
                     )
                     .child(ui::chip(status.clone(), status_color(&status)).flex_none()),
             )

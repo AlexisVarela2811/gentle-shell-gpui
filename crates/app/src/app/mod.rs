@@ -127,7 +127,12 @@ pub fn run(
     url: Option<String>,
     requests: async_channel::Receiver<instance::Incoming>,
 ) {
-    let app = gpui_kit::application().with_assets(assets::AppAssets);
+    // A page's copy pastes from GTK, which can't answer GPUI's own read.
+    #[cfg(target_os = "linux")]
+    let app = crate::platform::page_clipboard::application();
+    #[cfg(not(target_os = "linux"))]
+    let app = gpui_kit::application();
+    let app = app.with_assets(assets::AppAssets);
     // Under a Wayland session the window runs on XWayland, where the in-app
     // browser can embed (`platform::display`).
     #[cfg(target_os = "linux")]
@@ -138,7 +143,9 @@ pub fn run(
     app.run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        crate::features::setup::choose_first_theme();
         themes::init(cx);
+        crate::features::cursors::init(cx);
         crate::features::browser::init(cx);
         #[cfg(target_os = "macos")]
         crate::platform::icons::set_dock_icon();
@@ -224,11 +231,12 @@ pub fn run(
                 // It holds still while that tab's agent works.
                 let shown = workspace.clone();
                 let working = workspace.clone();
-                cx.new(|_| {
+                cx.new(|cx| {
                     crate::shared::backdrop::Shell::new(
                         workspace,
                         move |cx| shown.read(cx).scene_app(cx),
                         move |cx| working.read(cx).scene_working(cx),
+                        cx,
                     )
                 })
             }
@@ -304,11 +312,15 @@ pub fn run(
                         let _ = reply.send(result);
                         continue;
                     }
+                    instance::Incoming::Cursor(event) => {
+                        cx.update(|cx| crate::features::cursors::show(event, cx));
+                        continue;
+                    }
                     // An agent driving a page doesn't pull the window forward.
-                    instance::Incoming::Browser { op, reply } => {
+                    instance::Incoming::Browser { op, agent, reply } => {
                         let answered = handle.update(cx, |_, window, cx| {
                             workspace.update(cx, |w, cx| {
-                                w.browser_request(op, reply.clone(), window, cx)
+                                w.browser_request_from(op, agent, reply.clone(), window, cx)
                             })
                         });
                         if !matches!(answered, Ok(Ok(()))) {
@@ -711,6 +723,7 @@ crate::app::shortcuts::define_shortcuts! {
     ("Workspaces & tabs", "Go to last workspace", command("ctrl-cmd-9", "alt-9"), GoToWorkspace9, None),
     // Focus chords. Off macOS never bind plain ctrl-letter globally:
     // ctrl-l is the terminal's clear screen.
+    ("Navigation", "Command center", command("cmd-shift-h", "ctrl-shift-h"), workspace::ShowCommandCenter, None),
     ("Navigation", "Focus composer", command("cmd-l", "ctrl-shift-l"), FocusComposer, None),
     ("Navigation", "Focus Files", command("cmd-shift-b", "ctrl-shift-b"), FocusFiles, None),
     ("Navigation", "Focus Changes", command("cmd-shift-g", "ctrl-shift-g"), FocusChanges, None),
@@ -725,7 +738,7 @@ crate::app::shortcuts::define_shortcuts! {
     // The composer's mic toggle, while the composer has the keyboard (the
     // handler keeps the keys for any other focus). Clear of the ctrl-space
     // leader: shift makes it another chord.
-    ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some(session::CONTEXT)),
+    ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some("GentleSession || GentleCommandCenter")),
     ("Agents", "Toggle Agents panel", command("cmd-shift-a", "ctrl-shift-a"), session::ToggleAgents, Some(session::CONTEXT)),
     // ⌘N in an agent: a new session in a new agent tab, as ⌘T, never in
     // place of the conversation it shows.
@@ -1967,31 +1980,29 @@ mod tests {
         use gpui::{KeyContext, Keystroke};
         use gpui_kit::Action as _;
 
-        use crate::features::session;
+        use crate::features::{command_center, session};
 
         cx.update(gpui_kit::init);
         cx.update(|cx| bind_keys_from(keymap::Keymap::default(), cx));
-        let in_agent = [
-            KeyContext::parse("GentleWorkspace").unwrap(),
-            KeyContext::parse(session::CONTEXT).unwrap(),
-        ];
-        let resolve = |cx: &mut gpui_kit::TestAppContext, keys: &'static str| {
+        let resolve = |cx: &mut gpui_kit::TestAppContext, keys: &'static str, context| {
             let input = [Keystroke::parse(keys).unwrap()];
+            let at = ["GentleWorkspace", context].map(|it| KeyContext::parse(it).unwrap());
             cx.update(|cx| {
                 cx.key_bindings()
                     .borrow()
-                    .bindings_for_input(&input, &in_agent)
+                    .bindings_for_input(&input, &at)
                     .0
                     .iter()
                     .map(|b| b.action().name().to_string())
                     .collect::<Vec<_>>()
             })
         };
-        assert_eq!(
-            resolve(cx, "ctrl-shift-space"),
-            [session::ToggleVoice.name()]
-        );
-        // The leader is plain ctrl-space: the toggle never starts it.
-        assert!(!resolve(cx, "ctrl-space").contains(&session::ToggleVoice.name().to_string()));
+        let toggle = session::ToggleVoice.name().to_string();
+        for context in [session::CONTEXT, command_center::CONTEXT] {
+            let bound = resolve(cx, "ctrl-shift-space", context);
+            assert_eq!(bound, [toggle.as_str()], "{context}");
+            // The leader is plain ctrl-space: the toggle never starts it.
+            assert!(!resolve(cx, "ctrl-space", context).contains(&toggle));
+        }
     }
 }

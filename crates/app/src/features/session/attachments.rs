@@ -18,12 +18,13 @@ use base64::engine::general_purpose::STANDARD;
 use gpui_kit::{App, Image, ImageFormat};
 use serde_json::{Value, json};
 
+use crate::shared::language;
 use gentle_core::transcript::{UserImage, image_key};
 
 pub use gentle_core::attachments::{
     AttachedFile, Kind, PastedText, Rejection, chip_text, expand, file_name, find_tokens,
     human_size, is_long_paste, missing_files, needs_lead, present, rejection_warning, remove_token,
-    renumber, split_files, summary, token, unprintable, with_files,
+    renumber, save_file_command, shift, split_files, summary, token, unprintable, with_files,
 };
 
 /// Largest image accepted, before base64.
@@ -113,6 +114,7 @@ pub fn load_path(
             path: path.to_path_buf(),
             canonical: canonical(path),
             bytes: metadata.len(),
+            remote: None,
         }));
     }
     if metadata.len() > MAX_IMAGE_BYTES {
@@ -197,7 +199,128 @@ pub fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
     }
 }
 
-/// RPC `prompt`, steering the running agent when `steer`.
+// ── Remote uploads ───────────────────────────────────────────────────────
+
+/// What a path dropped on a remote tab becomes before it goes to the host.
+pub enum RemotePrepared {
+    /// An image or an already refused path, handled as on a local tab.
+    Loaded(Loaded),
+    /// A regular file to upload: its name, byte size and the request that
+    /// carries it.
+    Upload {
+        name: String,
+        bytes: u64,
+        command: Value,
+    },
+    /// A regular file over the host's 15 MB limit: never read or uploaded.
+    TooLarge { name: String },
+}
+
+/// Read `path` for a remote tab: images and refusals keep their local rules,
+/// folders stay rejected, and a regular file up to the host's limit carries
+/// its bytes for `save_file`, in base64. Disk work: run off the UI thread.
+pub fn prepare_remote(
+    path: &Path,
+    cwd: &Path,
+    backend: Option<&gentle_core::backend::Backend>,
+) -> Result<RemotePrepared, Rejection> {
+    match load_path(path, cwd, backend)? {
+        Loaded::Image(image) => Ok(RemotePrepared::Loaded(Loaded::Image(image))),
+        Loaded::File(file) => {
+            if file.bytes > gentle_core::attachments::MAX_HOST_FILE_BYTES {
+                return Ok(RemotePrepared::TooLarge { name: file.name });
+            }
+            let data = std::fs::read(&file.path).map_err(|error| Rejection::Unreadable {
+                name: file.name.clone(),
+                error: error.to_string(),
+            })?;
+            Ok(RemotePrepared::Upload {
+                command: save_file_command(&file.name, &STANDARD.encode(&data)),
+                name: file.name,
+                bytes: file.bytes,
+            })
+        }
+    }
+}
+
+/// Why a file dropped on a remote tab could not be attached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteError {
+    TooLarge { name: String },
+    Failed { name: String, error: String },
+    MissingPath { name: String },
+    NotConnected { name: String },
+    MovedOn { name: String },
+}
+
+impl RemoteError {
+    /// The localized warning for this failure, naming `machine`.
+    pub fn warning(&self, cx: &App, machine: &str) -> String {
+        let (text, name, error) = match self {
+            Self::TooLarge { name } => {
+                let text = language::text(cx, "session.attachments.remote_too_large");
+                (text, name, "")
+            }
+            Self::Failed { name, error } => {
+                let text = language::text(cx, "session.attachments.remote_failed");
+                (text, name, error.as_str())
+            }
+            Self::MissingPath { name } => {
+                let text = language::text(cx, "session.attachments.remote_no_path");
+                (text, name, "")
+            }
+            Self::NotConnected { name } => {
+                let text = language::text(cx, "session.attachments.remote_not_connected");
+                (text, name, "")
+            }
+            Self::MovedOn { name } => {
+                let text = language::text(cx, "session.attachments.remote_moved_on");
+                (text, name, "")
+            }
+        };
+        fill(
+            &text,
+            &[("{name}", name), ("{machine}", machine), ("{error}", error)],
+        )
+    }
+}
+
+/// `text` with each placeholder of `values` as its value, in one pass: a value
+/// that reads like a placeholder (a file may be called `{size}`) stays as it is.
+fn fill(text: &str, values: &[(&str, &str)]) -> String {
+    let mut filled = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('{') {
+        let (before, from) = rest.split_at(at);
+        let found = values
+            .iter()
+            .find_map(|(key, value)| Some((*value, from.strip_prefix(key)?)));
+        let (value, after) = found.unwrap_or_else(|| from.split_at(1));
+        filled.push_str(before);
+        filled.push_str(value);
+        rest = after;
+    }
+    filled + rest
+}
+
+/// A file tile's tooltip: its path and size, marked with the machine when
+/// the file lives on a remote host. Local tiles keep the exact text they had.
+pub fn attachment_tip(file: &AttachedFile, cx: &App) -> String {
+    match &file.remote {
+        Some(machine) => fill(
+            &language::text(cx, "session.composer.remote_file_tip"),
+            &[
+                ("{path}", &file.path.display().to_string()),
+                ("{size}", &human_size(file.bytes)),
+                ("{machine}", machine),
+            ],
+        ),
+        None => format!("{} ({})", file.path.display(), human_size(file.bytes)),
+    }
+}
+
+/// RPC `prompt`. With `steer` it steers the turn the agent is in, if any: Pi
+/// ignores it in none, and without it refuses a prompt in the middle of one.
 pub fn prompt_command(text: &str, images: &[Attachment], steer: bool) -> Value {
     let mut command = json!({"type": "prompt", "message": text});
     if !images.is_empty() {

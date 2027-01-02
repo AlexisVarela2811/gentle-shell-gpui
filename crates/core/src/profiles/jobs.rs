@@ -3,7 +3,7 @@
 //! them at once. The orchestrator is one of the agents here; a route it
 //! leaves untouched has no effort of its own, since it follows the model.
 
-use super::{ORCHESTRATOR, RouteEntry, Routing, clamp_level};
+use super::{ORCHESTRATOR, RouteEntry, Routing, THINKING_LEVELS, clamp_level, is_of_run_agent};
 
 /// What a person picks models for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +203,46 @@ pub fn set_thinking(draft: &mut Routing, keys: &[String], level: Option<&str>, l
         });
         put(draft, key, entry);
     }
+}
+
+/// The efforts to choose from for `keys`: the ones that all their models take.
+/// A model with no efforts (it only takes `off`) limits nothing while another
+/// has some. One of [`super::RUN_AGENT_PROVIDERS`] that isn't known has only
+/// the effort chosen for it, or the one `stored` has with that model.
+pub fn offered_levels(
+    draft: &Routing,
+    stored: &Routing,
+    keys: &[String],
+    levels: Levels,
+) -> Vec<&'static str> {
+    let has_none = |levels: &Option<Vec<&str>>| levels.as_deref() == Some(&["off"]);
+    let mut taken: Vec<_> = keys
+        .iter()
+        .filter(|key| takes_effort(draft, key))
+        .map(|key| (key, levels(entry(draft, key).model.as_deref())))
+        .collect();
+    if !taken.iter().all(|(_, levels)| has_none(levels)) {
+        taken.retain(|(_, levels)| !has_none(levels));
+    }
+    let takes = |key: &str, level: &str| {
+        let now = entry(draft, key);
+        if !now.model.as_deref().is_some_and(is_of_run_agent) {
+            return true;
+        }
+        let saved = entry(stored, key);
+        now.thinking.as_deref() == Some(level)
+            || saved.model == now.model && saved.thinking.as_deref() == Some(level)
+    };
+    THINKING_LEVELS
+        .into_iter()
+        .filter(|level| {
+            !taken.is_empty()
+                && taken.iter().all(|(key, levels)| match levels {
+                    Some(levels) => levels.contains(level),
+                    None => takes(key, level),
+                })
+        })
+        .collect()
 }
 
 /// Turn Fast on or off on every one of `keys` whose model `offers` it, and
@@ -521,5 +561,65 @@ mod tests {
         ]);
         assert_eq!(changed_jobs(&now, &next, &jobs), [Job::Build]);
         assert!(changed_jobs(&now, &now, &jobs).is_empty());
+    }
+
+    const SONNET: &str = "claude-code/claude-sonnet-5-5";
+    const GEMINI: &str = "antigravity/gemini-4-carbon";
+    /// Models of theirs that no list here has.
+    const NEW_CLAUDE: &str = "claude-code/claude-next";
+    const NEW_GEMINI: &str = "antigravity/gemini-next";
+
+    /// The efforts offered for `routes`, saved so, whose agents are `a`, `b`…
+    fn offered(routes: &[RouteEntry]) -> Vec<&'static str> {
+        let names = ["a", "b", "c"].into_iter().zip(routes.iter().cloned());
+        let saved = routing(&names.collect::<Vec<_>>());
+        let agents = keys(&["a", "b", "c"][..routes.len()]);
+        offered_levels(&saved, &saved, &agents, &|model| match model? {
+            SONNET => Some(vec!["low", "medium", "high", "max"]),
+            GEMINI => Some(vec!["low", "medium", "high"]),
+            ASTRA => Some(vec!["xhigh"]),
+            LOCAL => Some(vec!["off"]),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn several_agents_are_offered_only_the_efforts_all_their_models_take() {
+        let on = |model| route(model, "", "");
+        assert_eq!(offered(&[on(SONNET)]), ["low", "medium", "high", "max"]);
+        assert_eq!(
+            offered(&[on(SONNET), on(GEMINI)]),
+            ["low", "medium", "high"]
+        );
+        assert!(offered(&[on(SONNET), on(ASTRA)]).is_empty());
+        // One that takes any, or that inherits its model, limits nothing.
+        assert_eq!(
+            offered(&[on(GEMINI), on(OPUS), on("")]),
+            ["low", "medium", "high"]
+        );
+        // Nor does one that has no efforts, unless none has.
+        assert_eq!(offered(&[on(GEMINI), on(LOCAL)]), ["low", "medium", "high"]);
+        assert_eq!(offered(&[on(LOCAL), on(LOCAL)]), ["off"]);
+    }
+
+    #[test]
+    fn a_model_of_claude_or_antigravity_not_known_here_has_only_the_effort_saved() {
+        for model in [NEW_CLAUDE, NEW_GEMINI] {
+            assert!(offered(&[route(model, "", "")]).is_empty(), "{model}");
+            assert_eq!(offered(&[route(model, "high", "")]), ["high"]);
+            // Off is an effort here: whether it has others isn't known.
+            let with_known = [route(model, "off", ""), route(SONNET, "", "")];
+            assert!(offered(&with_known).is_empty(), "{model}");
+        }
+        // Any other keeps them all.
+        assert_eq!(offered(&[route(OPUS, "high", "")]), THINKING_LEVELS);
+        // Set to inherit and not saved yet, the one it had is there to go back
+        // to; with another model it isn't its own.
+        let agents = keys(&["a"]);
+        let saved = routing(&[("a", route(NEW_CLAUDE, "high", ""))]);
+        for (model, left) in [(NEW_CLAUDE, vec!["high"]), (NEW_GEMINI, vec![])] {
+            let draft = routing(&[("a", route(model, "", ""))]);
+            assert_eq!(offered_levels(&draft, &saved, &agents, &levels), left);
+        }
     }
 }

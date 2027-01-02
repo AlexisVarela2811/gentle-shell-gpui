@@ -14,6 +14,8 @@ mod integrations;
 mod remote_access;
 mod updates;
 
+pub(crate) use about::privacy_link;
+
 use super::{SettingsView, models, navigation::SettingsPage, snapshot::Snapshot};
 use crate::shared::{language, ui};
 use gpui_kit::component::spinner::Spinner;
@@ -65,11 +67,12 @@ impl SettingsView {
             }
             SettingsPage::ModelsProviders => snapshot.map(|s| {
                 page_
-                    .child(models::providers_section(s, cx))
+                    .child(models::providers_section(s, self.sign_ins_text(s, cx), cx))
                     .children(self.bridge_section(s, cx))
             }),
             SettingsPage::DevicesDevices => Some(devices::devices(self, cx)),
             SettingsPage::DevicesBrowser => Some(page_.child(self.browser_section(cx))),
+            SettingsPage::DevicesDictation => Some(self.dictation_page(cx)),
             SettingsPage::IntegrationsMcp => {
                 snapshot.map(|s| page_.child(integrations::mcp(s, cx)))
             }
@@ -85,7 +88,11 @@ impl SettingsView {
             SettingsPage::UpdatesTools => {
                 snapshot.map(|s| page_.child(updates::backend_updates_section(self, s, cx)))
             }
-            SettingsPage::AboutApp => Some(page_.child(about::about_section(cx))),
+            SettingsPage::AboutApp => Some(
+                page_
+                    .child(about::about_section(cx))
+                    .child(about::provider_use_section(cx)),
+            ),
             SettingsPage::AboutCredits => Some(page_.child(about::credits_section(cx))),
             SettingsPage::AboutThirdParty => Some(page_.child(about::third_party_section(cx))),
         };
@@ -104,7 +111,7 @@ fn reading_configuration(cx: &App) -> AnyElement {
         .justify_center()
         .text_sm()
         .text_color(ui::muted())
-        .child(Spinner::new().small().color(ui::accent()))
+        .child(Spinner::new().small().color(ui::accent_icon()))
         .child(language::text(cx, "settings.reading"))
         .into_any_element()
 }

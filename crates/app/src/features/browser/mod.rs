@@ -13,9 +13,9 @@
 //! ([`CardLayout`]). The canvas reloads itself as artboards change, so the
 //! card shows the design in real time.
 //!
-//! The web view is a native view above everything GPUI draws, so it hides
-//! while a screen covers the window. It stays up while the card is dragged:
-//! AppKit keeps sending the drag to the view the mouse went down in.
+//! The web view is a native view: above everything GPUI draws on Windows and
+//! Linux, under it on macOS. It hides while a screen covers the window, and
+//! stays up while the card is dragged.
 
 use crate::shared::button::ActionButton;
 use std::cell::Cell;
@@ -41,6 +41,8 @@ pub mod cli;
 pub mod external;
 mod surface;
 pub use surface::WebSurface;
+#[cfg(any(test, not(target_os = "macos")))]
+mod toasts;
 
 /// The `browser` tool every agent loads (`gentle-browser.ts`), written into
 /// the app's extensions folder with this executable's path in it.
@@ -125,6 +127,18 @@ type Escapes = async_channel::Sender<()>;
 struct Relays {
     popups: Option<Popups>,
     escapes: Option<Escapes>,
+    /// Where a page's loads go; see [`Paint`].
+    #[cfg(not(target_os = "macos"))]
+    paint: Option<async_channel::Sender<Paint>>,
+}
+
+/// What a page tells its surface, to paint behind it.
+#[cfg(not(target_os = "macos"))]
+enum Paint {
+    Started,
+    Loaded,
+    /// What [`SCHEME_SCRIPT`] gave, as JSON, in the page of that count.
+    Scheme(u64, String),
 }
 
 /// Host input only. Never exposed to `relay`, `isolate` or page automation.
@@ -206,6 +220,19 @@ const ESCAPE_MESSAGE: &str = "gentle:escape";
 /// denies them), and Esc the page didn't use. Any page could post that
 /// message itself; all it can do is restore its own card.
 fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBuilder<'a> {
+    #[cfg(not(target_os = "macos"))]
+    let builder = match relays.paint {
+        Some(paint) => builder.with_on_page_load_handler(move |event, url| {
+            let _ = match event {
+                wry::PageLoadEvent::Started => paint.try_send(Paint::Started),
+                wry::PageLoadEvent::Finished if url != "about:blank" => {
+                    paint.try_send(Paint::Loaded)
+                }
+                wry::PageLoadEvent::Finished => return,
+            };
+        }),
+        None => builder,
+    };
     let builder = match relays.popups {
         Some(popups) => builder.with_new_window_req_handler(move |url, _| {
             if url.starts_with("http://") || url.starts_with("https://") {
@@ -263,15 +290,15 @@ fn isolate<'a>(builder: wry::WebViewBuilder<'a>, sandbox: &Sandbox) -> wry::WebV
         .with_devtools(cfg!(debug_assertions))
 }
 
-/// A mouse-down reached GPUI rather than a page: give GPUI the keyboard
-/// back if a page had taken it (see `macos::give_keyboard_to`).
-pub fn reclaim_keyboard(window: &Window) {
-    native::reclaim_keyboard(window);
+/// A mouse-down reached GPUI rather than a page: give the app the keyboard
+/// back if a page had taken it.
+pub fn reclaim_keyboard(window: &mut Window, cx: &mut App) {
+    native::reclaim_keyboard(window, cx);
 }
 
 /// The window's own popovers and menus that are open (the bell, the music
-/// player, the instance tray, title-bar menus), by id. Native web views draw
-/// above everything GPUI draws, so they step aside while any is open.
+/// player, the instance tray, title-bar menus), by id. Native web views step
+/// aside while any is open.
 #[derive(Default)]
 struct OpenPopovers(std::collections::HashSet<&'static str>);
 
@@ -299,7 +326,8 @@ pub fn popovers_open(cx: &App) -> bool {
 // The native web view, one module per system with the same interface:
 // `host` (the window to build in, taken during a frame), `NativeView::{new,
 // place, load_url, reload}`, plus `pump` for a toolkit loop GPUI doesn't run
-// (`NEEDS_PUMP`) and `page_focused` for how often it runs.
+// (`NEEDS_PUMP`) and `page_focused` for how often it runs. On macOS GPUI
+// places the view: it has `attach` and `page` instead of `place`.
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod native;
@@ -327,28 +355,43 @@ fn pump_interval(app_active: bool, page_focused: bool) -> Duration {
     }
 }
 
-/// `bounds` (window coordinates) as `wry` takes them.
-#[cfg(target_os = "macos")]
-fn logical_rect(bounds: Bounds<Pixels>) -> wry::Rect {
-    wry::Rect {
-        position: wry::dpi::LogicalPosition::new(
-            bounds.origin.x.as_f32() as f64,
-            bounds.origin.y.as_f32() as f64,
-        )
-        .into(),
-        size: wry::dpi::LogicalSize::new(
-            bounds.size.width.as_f32().max(1.) as f64,
-            bounds.size.height.as_f32().max(1.) as f64,
-        )
-        .into(),
-    }
-}
-
 /// The page's background before it paints: the card body's color.
 fn page_background() -> (u8, u8, u8, u8) {
     let well = Rgba::from(ui::well());
     let byte = |c: f32| (c.clamp(0., 1.) * 255.) as u8;
     (byte(well.r), byte(well.g), byte(well.b), 255)
+}
+
+/// The color schemes a loaded page declares, in CSS or in its `<meta>`, and
+/// whether the system prefers dark.
+#[cfg(not(target_os = "macos"))]
+const SCHEME_SCRIPT: &str = r#"(function(){var m=document.querySelector('meta[name="color-scheme" i]');return[getComputedStyle(document.documentElement).colorScheme||"",m?m.content:"",matchMedia("(prefers-color-scheme: dark)").matches]})()"#;
+
+/// What goes behind a loaded page, from what [`SCHEME_SCRIPT`] gave. A page
+/// that sets no background counts on the browser's white, as its text is
+/// black; one that is dark by its `color-scheme` keeps the card's color when
+/// that is dark, or else gets a browser's own dark one, as its text is white.
+#[cfg(any(not(target_os = "macos"), test))]
+fn loaded_background(scheme: &str, card: (u8, u8, u8, u8)) -> (u8, u8, u8, u8) {
+    let (css, meta, prefers_dark): (String, String, bool) =
+        serde_json::from_str(scheme).unwrap_or_default();
+    // The root's own property wins over the `<meta>`.
+    let declared = if matches!(css.trim(), "" | "normal") {
+        meta
+    } else {
+        css
+    };
+    let has = |name: &str| {
+        declared
+            .split_whitespace()
+            .any(|scheme| scheme.eq_ignore_ascii_case(name))
+    };
+    if has("dark") && (prefers_dark || !has("light")) {
+        let light = u16::from(card.0) + u16::from(card.1) + u16::from(card.2) > 3 * 127;
+        if light { (18, 18, 18, 255) } else { card }
+    } else {
+        (255, 255, 255, 255)
+    }
 }
 
 /// Called once with a page's picture as PNG bytes (on the main thread).
@@ -554,6 +597,8 @@ impl Global for NamedProfiles {}
 /// the app open.
 pub fn init(cx: &mut App) {
     external::init(cx);
+    #[cfg(any(test, not(target_os = "macos")))]
+    toasts::init(cx);
     let layout = crate::shared::themes::store_path()
         .and_then(|path| crate::shared::themes::read_key(&path, LAYOUT_KEY))
         .map(|value| CardLayout::from_json(&value))
@@ -907,7 +952,7 @@ impl BrowserPanel {
     }
 
     /// Dock the card or float it; later cards open the same way.
-    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+    pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
         self.responsive_floating = false;
         self.responsive_suspended = false;
@@ -982,11 +1027,9 @@ impl BrowserPanel {
             state.set_value(url, window, cx);
             state
         });
-        // After the click that asked for it, which focuses the card; the
-        // page's native view holds the keyboard until it is taken back.
+        // After the click that asked for it, which focuses the card.
         let field = input.clone();
         window.defer(cx, move |window, cx| {
-            reclaim_keyboard(window);
             field.update(cx, |state, cx| {
                 state.focus(window, cx);
                 state.select_all(window, cx);
@@ -1346,7 +1389,7 @@ impl BrowserPanel {
                             .child(
                                 Icon::new(IconName::GripVertical)
                                     .small()
-                                    .text_color(ui::petal()),
+                                    .text_color(ui::accent_icon()),
                             )
                             .map(|grip| {
                                 self.tipped(grip, language::text(cx, "browser.dock_grip_tip"))
@@ -1354,7 +1397,7 @@ impl BrowserPanel {
                     )
             })
             .when(!docked || zoomed, |header| {
-                header.child(Icon::new(icon).small().text_color(ui::petal()))
+                header.child(Icon::new(icon).small().text_color(ui::accent_icon()))
             })
             .child(
                 // In a narrow card the title gives way before the buttons.
@@ -1434,7 +1477,7 @@ impl BrowserPanel {
                             ActionButton::new("browser-take-over")
                                 .secondary()
                                 .xsmall()
-                                .icon(Icon::new(IconName::Bot).text_color(ui::accent()))
+                                .icon(Icon::new(IconName::Bot).text_color(ui::accent_icon()))
                                 .label(language::text(cx, "browser.take_over"))
                                 .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx)))
                                 .map(|button| {
@@ -1634,6 +1677,14 @@ impl BrowserPanel {
     }
 
     fn body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let docked = self.pane.is_some() || (self.mode() == Mode::Docked && !self.card.maximized());
+        let card = if docked {
+            ui::panel()
+        } else {
+            ui::popover_bg()
+        };
+        self.surface
+            .update(cx, |surface, _| surface.set_card(vec![card]));
         div()
             .flex_1()
             .min_h_0()
@@ -1891,6 +1942,33 @@ mod tests {
         assert_eq!(pump_interval(false, false), PUMP_IDLE);
     }
 
+    /// Only a page that is dark by its own `color-scheme` keeps the card's
+    /// color behind it.
+    #[test]
+    fn a_loaded_page_goes_on_white_unless_its_color_scheme_is_dark() {
+        let card = (20, 21, 22, 255);
+        let white = (255, 255, 255, 255);
+        for (scheme, expected) in [
+            (r#"["normal","",true]"#, white),
+            (r#"["light","",true]"#, white),
+            (r#"["light dark","",false]"#, white),
+            (r#"["light dark","",true]"#, card),
+            (r#"["dark","",false]"#, card),
+            (r#"["only dark","",false]"#, card),
+            (r#"["normal","dark light",true]"#, card),
+            (r#"["normal","Dark",false]"#, card),
+            (r#"["light","dark",true]"#, white),
+            ("null", white),
+            ("", white),
+        ] {
+            assert_eq!(super::loaded_background(scheme, card), expected, "{scheme}");
+        }
+        // A light theme's card would hide a dark page's white text.
+        let light = (246, 248, 250, 255);
+        let dark = super::loaded_background(r#"["dark","",false]"#, light);
+        assert_eq!(dark, (18, 18, 18, 255));
+    }
+
     /// The native page monitor's rule: the configured prefix, with or
     /// without modifiers, goes to the workspace; any other key, a repeat, a
     /// key while an input method composes, and every key with the leader
@@ -2043,6 +2121,55 @@ mod tests {
             .advance_clock(std::time::Duration::from_secs(2));
         cx.run_until_parked();
         assert!(geometry.tooltip.get().is_none(), "dismissal frees the page");
+    }
+
+    /// Issue #632: why a page can't show wraps inside its room instead of
+    /// running past both edges, with a way to open the page elsewhere. A page
+    /// the app scripts (a device's viewer) works nowhere else: only the text.
+    #[gpui::test]
+    fn why_a_page_cant_show_wraps_and_offers_the_browser(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, px, size};
+        cx.update(gpui_kit::init);
+        cx.update(super::external::set_test_window_on_wayland);
+        let url = "http://127.0.0.1:4000/tower";
+        for script in [None, Some("viewer()".to_string())] {
+            let scripted = script.is_some();
+            let (_, cx) = cx.add_window_view(|_, _| super::WebSurface::new(url.into(), script));
+            cx.simulate_resize(size(px(320.), px(400.)));
+            cx.run_until_parked();
+            let text = cx.debug_bounds("page-failure").expect("the text");
+            assert!(text.left() >= px(0.) && text.right() <= px(320.));
+            assert!(text.size.height > px(40.), "several lines: {text:?}");
+            assert!(text.top() >= px(0.) && text.bottom() <= px(400.));
+            let open = cx.debug_bounds("page-failure-open");
+            assert_eq!(open.is_none(), scripted);
+            if let Some(open) = open {
+                cx.simulate_click(open.center(), Modifiers::none());
+                assert_eq!(cx.opened_url().as_deref(), Some(url));
+            }
+        }
+    }
+
+    /// The reason a page can't show follows the interface language, though
+    /// the page failed before it changed.
+    #[gpui::test]
+    fn why_a_page_cant_show_follows_the_language(cx: &mut TestAppContext) {
+        use crate::shared::language;
+        cx.update(gpui_kit::init);
+        cx.update(super::external::set_test_window_on_wayland);
+        let (surface, cx) =
+            cx.add_window_view(|_, _| super::WebSurface::new("http://localhost/".into(), None));
+        cx.run_until_parked();
+        let note = |cx: &mut gpui_kit::VisualTestContext| {
+            surface
+                .read_with(cx, |surface, cx| surface.failure_note(cx))
+                .expect("the page failed")
+        };
+        let english = note(cx);
+        cx.update(|_, cx| language::use_for_test("es", cx));
+        let spanish = cx.update(|_, cx| language::text(cx, "browser.needs_x11"));
+        assert_ne!(english, spanish);
+        assert_eq!(note(cx), spanish);
     }
 
     /// A link the page opens in a new window loads in the card, and the

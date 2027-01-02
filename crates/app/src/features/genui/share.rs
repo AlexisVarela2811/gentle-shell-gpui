@@ -303,7 +303,11 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
                 .debug_selector(|| "genui-pin".into())
                 .ghost()
                 .xsmall()
-                .text_color(if pinned { ui::accent() } else { ui::muted() })
+                .text_color(if pinned {
+                    ui::accent_icon()
+                } else {
+                    ui::muted()
+                })
                 .icon(Icon::new(if pinned {
                     IconName::PinOff
                 } else {
@@ -398,6 +402,12 @@ mod tests {
     type Notices = Rc<RefCell<Vec<Result<String, String>>>>;
 
     fn probe(cx: &mut TestAppContext) -> (Entity<Probe>, Notices) {
+        // The theme's colors are the whole process's: loaded first, a test
+        // that loads them meanwhile changes nothing. An installed theme
+        // applies later still, so the PNG tests read the colors right
+        // before `run` does.
+        cx.update(gpui_kit::init);
+        cx.update(crate::shared::themes::init);
         let probe = cx.new(|_| Probe);
         let notices = Notices::default();
         let seen = notices.clone();
@@ -436,9 +446,9 @@ mod tests {
     fn copying_a_png_returns_before_drawing_it(cx: &mut TestAppContext) {
         let (probe, notices) = probe(cx);
         let source = chart(small_chart(), None);
-        let expected = bytes(&source, Format::Png, &palette()).unwrap();
-
-        probe.update(cx, |_, cx| run(Action::Copy(Format::Png), source, cx));
+        let (drawn, colors) = (source.clone(), palette());
+        probe.update(cx, |_, cx| run(Action::Copy(Format::Png), drawn, cx));
+        let expected = bytes(&source, Format::Png, &colors).unwrap();
         assert_eq!(*notices.borrow(), [], "the notice waits for the picture");
         assert!(cx.read_from_clipboard().is_none());
 
@@ -482,8 +492,9 @@ mod tests {
         assert!(!cx.did_prompt_for_new_path());
 
         let source = chart(small_chart(), Some(root.clone()));
-        let expected = bytes(&source, Format::Png, &palette()).unwrap();
-        probe.update(cx, |_, cx| run(Action::Save(Format::Png), source, cx));
+        let (drawn, colors) = (source.clone(), palette());
+        probe.update(cx, |_, cx| run(Action::Save(Format::Png), drawn, cx));
+        let expected = bytes(&source, Format::Png, &colors).unwrap();
         cx.run_until_parked();
         assert!(cx.did_prompt_for_new_path());
         let target = root.join("docs/fails.png");

@@ -1,7 +1,7 @@
 //! Agents using desktop apps, as they use pages with `gentle-browser`: the
 //! operations a `gentle-screen` command (or the `screen` tool) asks for —
-//! launch an app, list windows, capture one, click, type and press keys in
-//! it — how its command line reads, how a key chord is named, and which
+//! launch an app, list windows, capture one, read its elements ([`elements`]),
+//! click, type and press keys in it — how its command line reads, how a key chord is named, and which
 //! path input takes on macOS (in the background or through the front). The
 //! app runs them through the OS (`features/screen`); this module only reads,
 //! decides and words them.
@@ -9,8 +9,12 @@
 //! Input only reaches apps `gentle-screen launch` started (and their child
 //! processes), never an app the user is using: see [`may_drive`].
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+pub mod elements;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -45,14 +49,22 @@ pub enum Op {
         #[serde(default)]
         pid: Option<u32>,
     },
-    /// Click at `x`, `y` in the window (its screenshot's pixels).
+    /// The window's Accessibility elements as numbered text ([`elements`]).
+    Elements { window: u64 },
+    /// Click at `x`, `y` in the window (its screenshot's pixels), or on
+    /// `element` (on every input op: a number from the window's last
+    /// `elements`; `type` and `key` focus it first).
     /// `foreground` (on every input op) skips the background path.
     /// `screenshot` (on every input op) answers the window's picture after
     /// the input too, saving the agent a second call.
     Click {
         window: u64,
-        x: f64,
-        y: f64,
+        #[serde(default)]
+        x: Option<f64>,
+        #[serde(default)]
+        y: Option<f64>,
+        #[serde(default)]
+        element: Option<u32>,
         #[serde(default)]
         button: Button,
         #[serde(default = "one")]
@@ -68,6 +80,8 @@ pub enum Op {
         window: u64,
         text: String,
         #[serde(default)]
+        element: Option<u32>,
+        #[serde(default)]
         per_key: bool,
         #[serde(default)]
         foreground: bool,
@@ -79,23 +93,31 @@ pub enum Op {
         window: u64,
         keys: String,
         #[serde(default)]
+        element: Option<u32>,
+        #[serde(default)]
         foreground: bool,
         #[serde(default)]
         screenshot: bool,
     },
-    /// Scroll by `dy` (positive is down) at `x`, `y`, or the window's middle.
+    /// Scroll by `dy` (positive is down) at `x`, `y`, on `element`, or in the
+    /// window's middle.
     Scroll {
         window: u64,
         #[serde(default)]
         x: Option<f64>,
         #[serde(default)]
         y: Option<f64>,
+        #[serde(default)]
+        element: Option<u32>,
         dy: f64,
         #[serde(default)]
         foreground: bool,
         #[serde(default)]
         screenshot: bool,
     },
+    /// Do `steps` in order without going back to the agent between them,
+    /// stopping at the first that fails: see [`run_steps`].
+    Plan { window: u64, steps: Vec<Value> },
     /// Stop an app `launch` started.
     Quit { pid: u32 },
 }
@@ -128,12 +150,74 @@ impl Op {
     /// The window-relative point an input op lands on in a `width`×`height`
     /// window (a scroll without one, its middle), so input waits until no
     /// other app's window covers it. Typing and keys go to the focused
-    /// window wherever it is: `None`.
+    /// window wherever it is, and an element's place is only known once it
+    /// is found ([`Op::at`]): `None`.
     pub fn point(&self, width: f64, height: f64) -> Option<(f64, f64)> {
         match *self {
-            Op::Click { x, y, .. } => Some((x, y)),
+            Op::Click { x, y, .. } => x.zip(y),
+            Op::Scroll {
+                x: None,
+                element: Some(_),
+                ..
+            } => None,
             Op::Scroll { x, y, .. } => Some((x.unwrap_or(width / 2.), y.unwrap_or(height / 2.))),
             _ => None,
+        }
+    }
+
+    /// A click or scroll at `point`; any other op as it is.
+    pub fn at(mut self, point: (f64, f64)) -> Self {
+        if let Op::Click { x, y, .. } | Op::Scroll { x, y, .. } = &mut self {
+            (*x, *y) = (Some(point.0), Some(point.1));
+        }
+        self
+    }
+
+    /// The element an input op names.
+    pub fn element(&self) -> Option<u32> {
+        match self {
+            Op::Click { element, .. }
+            | Op::Type { element, .. }
+            | Op::Key { element, .. }
+            | Op::Scroll { element, .. } => *element,
+            _ => None,
+        }
+    }
+
+    /// Whether it can't be done where windows have no elements to read
+    /// (Windows and Linux), a plan by any of its steps.
+    pub fn needs_elements(&self) -> bool {
+        match self {
+            Op::Elements { .. } => true,
+            Op::Plan { steps, .. } => steps
+                .iter()
+                .any(|step| !step["element"].is_null() || step["until"] == "text"),
+            op => op.element().is_some(),
+        }
+    }
+
+    /// A click takes a point or an element; a scroll, at most one of them.
+    fn one_place(self) -> Result<Self, String> {
+        match self {
+            Op::Click {
+                x,
+                y,
+                element: None,
+                ..
+            } => match (x, y) {
+                (Some(_), Some(_)) => Ok(self),
+                (Some(_), None) => Err("missing field `y`".into()),
+                (None, Some(_)) => Err("missing field `x`".into()),
+                (None, None) => Err("click takes `element`, or `x` and `y`".into()),
+            },
+            Op::Click { x, y, .. }
+            | Op::Scroll {
+                x,
+                y,
+                element: Some(_),
+                ..
+            } if x.or(y).is_some() => Err("give `element` or `x` and `y`, not both".into()),
+            op => Ok(op),
         }
     }
 
@@ -157,6 +241,155 @@ impl Op {
             | Op::Key { screenshot, .. }
             | Op::Scroll { screenshot, .. } => *screenshot,
             _ => false,
+        }
+    }
+}
+
+// ── Plans ───────────────────────────────────────────────────────────────────
+
+/// One step of a plan: an input op, or a wait. Its `window` may be left out
+/// (the plan's, or the one the last `opened` wait found).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    Input(Op),
+    Wait(Wait),
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Wait {
+    pub window: u64,
+    pub until: Until,
+    /// `opened`: part of the new window's title (case-insensitive).
+    #[serde(default)]
+    pub title: Option<String>,
+    /// `text`: what an element's label or value has to contain
+    /// (case-insensitive).
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Seconds before the step fails (5 by default, 60 at most).
+    #[serde(default)]
+    timeout: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Until {
+    /// The window's picture stopped changing.
+    Stable,
+    /// A launched app showed a window that wasn't there when the plan began.
+    Opened,
+    /// The window is no longer on screen.
+    Closed,
+    /// An element of the window shows a text.
+    Text,
+}
+
+impl Wait {
+    pub fn limit(&self) -> Duration {
+        Duration::from_secs_f64(self.timeout.unwrap_or(5.).clamp(0., 60.))
+    }
+}
+
+/// How a plan went.
+#[derive(Debug, PartialEq)]
+pub struct Ran {
+    /// The answer of each step done.
+    pub done: Vec<Value>,
+    /// The window the next step would have used.
+    pub window: u64,
+    /// The step that stopped it: `{step (from 1), kind, message}`.
+    pub failed: Option<Value>,
+}
+
+/// Run a plan on `window`: `act` does each step, answering its result and
+/// the window it found when it waited for one to open; the steps after it
+/// use that window, until a wait sees it closed. The first error (`{"error":
+/// …}`) stops the plan. Every step is read before the first one runs, so a
+/// malformed plan (`Err`) has sent nothing.
+pub fn run_steps(
+    window: u64,
+    steps: &[Value],
+    mut act: impl FnMut(Step) -> Result<(Value, Option<u64>), Value>,
+) -> Result<Ran, String> {
+    if steps.is_empty() {
+        return Err("a plan needs steps".into());
+    }
+    let read = |n: usize, window| {
+        parse_step(&steps[n], window).map_err(|e| format!("step {}: {e}", n + 1))
+    };
+    for n in 0..steps.len() {
+        read(n, window)?;
+    }
+    let mut ran = Ran {
+        done: Vec::new(),
+        window,
+        failed: None,
+    };
+    for n in 0..steps.len() {
+        let step = read(n, ran.window)?;
+        let closes =
+            matches!(&step, Step::Wait(w) if w.until == Until::Closed && w.window == ran.window);
+        match act(step) {
+            Ok((answer, opened)) => {
+                ran.done.push(answer);
+                if closes {
+                    ran.window = window;
+                }
+                ran.window = opened.unwrap_or(ran.window);
+            }
+            Err(answer) => {
+                let mut failed = answer["error"].clone();
+                failed["step"] = json!(n + 1);
+                ran.failed = Some(failed);
+                break;
+            }
+        }
+    }
+    Ok(ran)
+}
+
+fn parse_step(step: &Value, window: u64) -> Result<Step, String> {
+    let mut step = step.as_object().ok_or("a step is an object")?.clone();
+    step.entry("window").or_insert(window.into());
+    if step.get("op").is_some_and(|op| op == "wait") {
+        let wait: Wait = serde_json::from_value(step.into()).map_err(|e| e.to_string())?;
+        if wait.until == Until::Text && wait.text.as_ref().is_none_or(|t| t.trim().is_empty()) {
+            return Err("a wait for text needs `text`".into());
+        }
+        return Ok(Step::Wait(wait));
+    }
+    let op: Op = serde_json::from_value(step.into()).map_err(|e| e.to_string())?;
+    let op = op.one_place()?;
+    if op.input_window().is_none() {
+        return Err("a step is click, type, key, scroll or wait".into());
+    }
+    if let Op::Key { keys, .. } = &op {
+        parse_keys(keys)?;
+    }
+    Ok(Step::Input(op))
+}
+
+/// Whether what it sees has stayed the same for [`Still::FOR`].
+pub struct Still<T>(Option<(T, Instant)>);
+
+impl<T> Default for Still<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: PartialEq> Still<T> {
+    /// Longer than the gaps between the frames of an animation, shorter
+    /// than a caret's blink (about 500 ms), which never stops.
+    const FOR: Duration = Duration::from_millis(200);
+
+    pub fn see(&mut self, picture: T, now: Instant) -> bool {
+        match &self.0 {
+            Some((last, since)) if *last == picture => now.duration_since(*since) >= Self::FOR,
+            _ => {
+                self.0 = Some((picture, now));
+                false
+            }
         }
     }
 }
@@ -235,6 +468,38 @@ pub fn may_drive(pid: u32, launched: &[u32], parent: impl Fn(u32) -> Option<u32>
     false
 }
 
+/// Whether new window `w` is from the app (`app` names it) that a launch's
+/// command handed off to (`open -a`). Not when its process was already
+/// `running` before: that copy, and its unsaved work, is the user's.
+pub fn handed_off(w: &Window, app: Option<&str>, running: &[u32]) -> bool {
+    app.is_some() && matches(w, app, None) && !running.contains(&w.pid)
+}
+
+/// The one of `waiting` (what the launches running at the same time started)
+/// that a new window of `pid` comes from, unless it comes from `started`,
+/// this launch's own. That other launch is to answer it, not this one.
+pub fn other_launch(
+    pid: u32,
+    started: u32,
+    waiting: &[u32],
+    parent: impl Fn(u32) -> Option<u32>,
+) -> Option<u32> {
+    let from = |launch| may_drive(pid, &[launch], &parent);
+    let other = waiting.iter().copied().find(|launch| from(*launch))?;
+    (!from(started)).then_some(other)
+}
+
+/// The process to quit an app by, when starting `started` showed a window of
+/// `window`: the one started, or the window's when the command only handed
+/// off to it (`open -a`) and ends by itself.
+pub fn app_pid(started: u32, window: u32, parent: impl Fn(u32) -> Option<u32>) -> u32 {
+    if may_drive(window, &[started], parent) {
+        started
+    } else {
+        window
+    }
+}
+
 /// Window `id` from `windows` (frontmost first) once input at `point`
 /// (window-relative) would reach it: no window of another process listed
 /// before it covers that point. An app the OS already calls active still
@@ -250,6 +515,21 @@ pub fn in_front(windows: &[Window], id: u64, point: (f64, f64)) -> Option<&Windo
         .iter()
         .all(|w| w.pid == target.pid || !covers(w))
         .then_some(target)
+}
+
+/// Whether window `id` is its app's first of `windows` (frontmost first) at
+/// `point` (relative to it), so a click there doesn't reach another window
+/// of the app. Other apps' windows are [`in_front`]'s to tell.
+pub fn on_top(windows: &[Window], id: u64, point: (f64, f64)) -> bool {
+    let Some(target) = windows.iter().find(|w| w.id == id) else {
+        return false;
+    };
+    let (x, y) = (target.x + point.0, target.y + point.1);
+    windows
+        .iter()
+        .filter(|w| w.pid == target.pid)
+        .find(|w| (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y))
+        .is_some_and(|w| w.id == id)
 }
 
 /// The window `windows` names by app (case-insensitive substring of the
@@ -513,12 +793,27 @@ gentle-screen: launch desktop apps, look at their windows and use them
   gentle-screen launch [--app NAME] [--wait S] [--cwd DIR] -- <command…>
   gentle-screen windows [--app NAME] [--pid N]
   gentle-screen screenshot [--window ID | --app NAME | --pid N]   (the whole screen without one)
+  gentle-screen elements <window>   what the window has, as numbered text (macOS)
   gentle-screen click <window> <x> <y> [--right] [--double] [--foreground] [--screenshot]
   gentle-screen type <window> <text> [--per-key] [--foreground] [--screenshot]
   gentle-screen key <window> <keys> [--foreground] [--screenshot]   enter, cmd+s, ctrl+shift+tab (several, spaced)
   gentle-screen scroll <window> <dy> [--at X,Y] [--foreground] [--screenshot]
   gentle-screen quit <pid>
   gentle-screen --json '<op>'
+  gentle-screen --json '{\"op\":\"plan\",\"window\":ID,\"steps\":[…]}'
+
+A plan does its steps in order (click, type, key, scroll, as the ops above,
+or {\"op\":\"wait\",\"until\":\"stable\"|\"opened\"|\"closed\"|\"text\",\"title\",\"text\",
+\"timeout\"}; text waits until an element shows it, macOS only),
+stops at the first that fails (\"done\": false, exit 1) and answers one
+picture at the end.
+
+click, type, key and scroll take --element N (\"element\": N in a step), a
+number from the window's last `elements`, instead of a place; type and key
+focus it first. A number whose element is gone, or can't be told from
+another, answers \"stale\" and sends nothing. After `elements`, an input with
+--screenshot and a plan also answer what changed: \"changes\", lines with +
+(new), - (gone) and ~ (changed).
 
 x and y are pixels of that window's screenshot. Input only reaches apps
 `launch` started. On macOS input reaches the app in the background when it
@@ -539,7 +834,14 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
     let mut words: Vec<&str> = Vec::new();
     let mut flags: Vec<(&str, Option<&str>)> = Vec::new();
     let valued = [
-        "--app", "--pid", "--window", "--wait", "--cwd", "--at", "--json",
+        "--app",
+        "--pid",
+        "--window",
+        "--wait",
+        "--cwd",
+        "--at",
+        "--json",
+        "--element",
     ];
     let mut i = 0;
     while i < args.len() {
@@ -558,7 +860,10 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
     let flag = |name: &str| flags.iter().find(|(f, _)| *f == name).and_then(|(_, v)| *v);
     let has = |name: &str| flags.iter().any(|(f, _)| *f == name);
     if let Some(json) = flag("--json") {
-        return serde_json::from_str(json).map_err(|e| format!("--json: {e}"));
+        return serde_json::from_str(json)
+            .map_err(|e| e.to_string())
+            .and_then(Op::one_place)
+            .map_err(|e| format!("--json: {e}"));
     }
     let usage = || USAGE.to_string();
     let word = |n: usize| words.get(n).copied().ok_or_else(usage);
@@ -578,7 +883,16 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
         })
         .transpose()
     };
+    let element = has("--element")
+        .then(|| {
+            // Without its number too: it must not act on whatever has the focus.
+            let n = flag("--element").unwrap_or_default();
+            n.parse()
+                .map_err(|_| "--element takes a number from `gentle-screen elements`".to_string())
+        })
+        .transpose()?;
     match word(0)? {
+        "elements" => Ok(Op::Elements { window: window()? }),
         "windows" => Ok(Op::Windows {
             app: flag("--app").map(str::to_string),
             pid: pid(flag("--pid"))?,
@@ -604,10 +918,11 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             app: flag("--app").map(str::to_string),
             pid: pid(flag("--pid"))?,
         }),
-        "click" => Ok(Op::Click {
+        "click" => Op::Click {
             window: window()?,
-            x: number(word(2)?, "x")?,
-            y: number(word(3)?, "y")?,
+            x: words.get(2).map(|x| number(x, "x")).transpose()?,
+            y: words.get(3).map(|y| number(y, "y")).transpose()?,
+            element,
             button: if has("--right") {
                 Button::Right
             } else if has("--middle") {
@@ -618,7 +933,8 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             count: if has("--double") { 2 } else { 1 },
             foreground: has("--foreground"),
             screenshot: has("--screenshot"),
-        }),
+        }
+        .one_place(),
         "type" => Ok(Op::Type {
             window: window()?,
             text: words
@@ -626,6 +942,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 .filter(|w| !w.is_empty())
                 .ok_or_else(usage)?
                 .join(" "),
+            element,
             foreground: has("--foreground"),
             per_key: has("--per-key"),
             screenshot: has("--screenshot"),
@@ -640,6 +957,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             Ok(Op::Key {
                 window: window()?,
                 keys,
+                element,
                 foreground: has("--foreground"),
                 screenshot: has("--screenshot"),
             })
@@ -651,14 +969,16 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                     Ok::<_, String>((number(x.trim(), "x")?, number(y.trim(), "y")?))
                 })
                 .transpose()?;
-            Ok(Op::Scroll {
+            Op::Scroll {
                 window: window()?,
+                element,
                 dy: number(word(2)?, "dy")?,
                 x: at.map(|a| a.0),
                 y: at.map(|a| a.1),
                 foreground: has("--foreground"),
                 screenshot: has("--screenshot"),
-            })
+            }
+            .one_place()
         }
         "quit" => Ok(Op::Quit {
             pid: word(1)?
@@ -743,8 +1063,9 @@ mod tests {
             parse_args(&args("click 42 10 20.5 --double")).unwrap(),
             Op::Click {
                 window: 42,
-                x: 10.,
-                y: 20.5,
+                x: Some(10.),
+                y: Some(20.5),
+                element: None,
                 button: Button::Left,
                 count: 2,
                 foreground: false,
@@ -756,6 +1077,7 @@ mod tests {
             Op::Type {
                 window: 42,
                 text: "hello world".into(),
+                element: None,
                 foreground: false,
                 per_key: false,
                 screenshot: false,
@@ -768,6 +1090,7 @@ mod tests {
                 window: 42,
                 x: Some(5.),
                 y: Some(6.),
+                element: None,
                 dy: 300.,
                 foreground: false,
                 screenshot: false,
@@ -787,8 +1110,9 @@ mod tests {
             serde_json::from_str::<Op>(json).unwrap(),
             Op::Click {
                 window: 7,
-                x: 1.,
-                y: 2.,
+                x: Some(1.),
+                y: Some(2.),
+                element: None,
                 button: Button::Left,
                 count: 1,
                 foreground: false,
@@ -803,8 +1127,9 @@ mod tests {
             parse_args(&args("click 42 10 20 --foreground")).unwrap(),
             Op::Click {
                 window: 42,
-                x: 10.,
-                y: 20.,
+                x: Some(10.),
+                y: Some(20.),
+                element: None,
                 button: Button::Left,
                 count: 1,
                 foreground: true,
@@ -824,6 +1149,7 @@ mod tests {
             Op::Type {
                 window: 42,
                 text: "hi".into(),
+                element: None,
                 per_key: false,
                 foreground: true,
                 screenshot: false,
@@ -1032,6 +1358,7 @@ mod tests {
             Op::Type {
                 window: 42,
                 text: "hi there".into(),
+                element: None,
                 per_key: true,
                 foreground: true,
                 screenshot: true,
@@ -1045,6 +1372,7 @@ mod tests {
             Op::Type {
                 window: 7,
                 text: "x".into(),
+                element: None,
                 per_key: false,
                 foreground: false,
                 screenshot: false,
@@ -1173,6 +1501,98 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_never_takes_an_app_that_was_already_running() {
+        let w = Window {
+            id: 1,
+            pid: 300,
+            app: "TextEdit".into(),
+            title: "Untitled".into(),
+            x: 0.,
+            y: 0.,
+            width: 100.,
+            height: 100.,
+        };
+        assert!(handed_off(&w, Some("textedit"), &[100, 200]));
+        assert!(!handed_off(&w, Some("textedit"), &[100, 300]));
+        assert!(!handed_off(&w, Some("Calculator"), &[]));
+        assert!(!handed_off(&w, None, &[]));
+    }
+
+    #[test]
+    fn launches_at_once_each_answer_their_own_window() {
+        // 100 and 200 were started at once; 110 and 210 are their children.
+        let parent = |pid| match pid {
+            110 => Some(100),
+            210 => Some(200),
+            _ => Some(1),
+        };
+        // A launch may note itself among the ones waiting.
+        let waiting = [100, 200];
+        for (started, own, other) in [(100, 110, 210), (200, 210, 110)] {
+            for pid in [started, own] {
+                assert_eq!(other_launch(pid, started, &waiting, parent), None);
+            }
+            assert_eq!(
+                other_launch(other, started, &waiting, parent),
+                parent(other)
+            );
+        }
+    }
+
+    #[test]
+    fn a_launch_answers_apps_launched_before_and_the_ones_it_hands_off_to() {
+        let parent = |_| Some(1);
+        // 100 already answered its window; 200 only told it to open another.
+        for waiting in [[].as_slice(), &[200], &[200, 300]] {
+            assert_eq!(other_launch(100, 200, waiting, parent), None);
+        }
+        // 200 handed off to 400, which isn't its child, while 300 waits.
+        assert_eq!(other_launch(400, 200, &[200, 300], parent), None);
+    }
+
+    #[test]
+    fn a_launch_answers_the_process_that_quits_the_app() {
+        // 200 is a child of 100, which was started: quitting 100 ends both.
+        let parent = |pid| (pid == 200).then_some(100);
+        assert_eq!(app_pid(100, 100, parent), 100);
+        assert_eq!(app_pid(100, 200, parent), 100);
+        // `open -a` handed off to an app that isn't its child.
+        assert_eq!(app_pid(100, 300, parent), 300);
+    }
+
+    #[test]
+    fn an_element_flag_without_its_number_is_refused() {
+        for line in [
+            "type 42 hello --element",
+            "key 42 enter --element",
+            "scroll 42 3 --element",
+        ] {
+            assert!(parse_args(&args(line)).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_window_of_the_same_app_over_the_point_is_on_top_of_it() {
+        let w = |id, pid, x| Window {
+            id,
+            pid,
+            app: String::new(),
+            title: String::new(),
+            x,
+            y: 0.,
+            width: 100.,
+            height: 100.,
+        };
+        let list = [w(2, 10, 50.), w(1, 10, 0.)];
+        assert!(!on_top(&list, 1, (60., 10.)));
+        assert!(on_top(&list, 1, (40., 10.)));
+        assert!(on_top(&list, 2, (10., 10.)));
+        assert!(!on_top(&list, 9, (10., 10.)));
+        // A window manager's border around it, which clicks go through.
+        assert!(on_top(&[w(3, 20, 0.), w(1, 10, 0.)], 1, (40., 10.)));
+    }
+
+    #[test]
     fn only_input_at_a_point_waits_for_the_window_to_be_uncovered() {
         let op = |line: &str| parse_args(&args(line)).unwrap();
         assert_eq!(op("click 42 10 20").point(200., 100.), Some((10., 20.)));
@@ -1206,5 +1626,247 @@ mod tests {
         assert_eq!(pick(&list, Some("calc"), None).map(|w| w.id), Some(2));
         assert_eq!(pick(&list, None, Some(10)).map(|w| w.id), Some(1));
         assert_eq!(pick(&list, Some("finder"), Some(20)), None);
+    }
+
+    fn steps(json: &str) -> Vec<Value> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_plan_reads_from_json() {
+        let json = r#"{"op":"plan","window":7,"steps":[{"op":"key","keys":"enter"}]}"#;
+        let op = parse_args(&["--json".into(), json.into()]).unwrap();
+        assert_eq!(
+            op,
+            Op::Plan {
+                window: 7,
+                steps: steps(r#"[{"op":"key","keys":"enter"}]"#),
+            }
+        );
+        assert!(USAGE.contains(r#""op":"plan""#));
+    }
+
+    #[test]
+    fn a_plan_runs_in_order_and_stops_at_the_first_failure() {
+        let plan = steps(
+            r#"[{"op":"click","x":1,"y":2},{"op":"wait","until":"stable"},{"op":"type","text":"never"}]"#,
+        );
+        let mut acted = Vec::new();
+        let ran = run_steps(7, &plan, |step| {
+            acted.push(step.clone());
+            match step {
+                Step::Input(_) => Ok((json!({ "mode": "background" }), None)),
+                Step::Wait(_) => Err(json!({ "error": { "kind": "timeout", "message": "busy" } })),
+            }
+        })
+        .unwrap();
+        assert_eq!(acted.len(), 2, "nothing runs after the failure");
+        assert_eq!(
+            acted[0],
+            Step::Input(parse_args(&args("click 7 1 2")).unwrap())
+        );
+        assert_eq!(ran.done, [json!({ "mode": "background" })]);
+        assert_eq!(
+            ran.failed,
+            Some(json!({ "step": 2, "kind": "timeout", "message": "busy" }))
+        );
+    }
+
+    #[test]
+    fn a_bad_step_anywhere_refuses_the_plan_before_any_input() {
+        for (bad, why) in [
+            (r#"{"op":"click","x":1}"#, "step 2: missing field `y`"),
+            (
+                r#"{"op":"key","keys":"hyper+a"}"#,
+                "step 2: not a key: hyper+a",
+            ),
+            (
+                r#"{"op":"wait","until":"later"}"#,
+                "step 2: unknown variant `later`",
+            ),
+            (
+                r#"{"op":"quit","pid":3}"#,
+                "step 2: a step is click, type, key, scroll or wait",
+            ),
+            (
+                r#"{"op":"plan","window":7,"steps":[]}"#,
+                "step 2: a step is click, type, key, scroll or wait",
+            ),
+            (r#""enter""#, "step 2: a step is an object"),
+        ] {
+            let plan = steps(&format!(r#"[{{"op":"key","keys":"enter"}},{bad}]"#));
+            let error = run_steps(7, &plan, |_| panic!("a step ran")).unwrap_err();
+            assert!(error.starts_with(why), "{error}");
+        }
+        assert!(run_steps(7, &[], |_| panic!("a step ran")).is_err());
+    }
+
+    #[test]
+    fn steps_follow_the_window_that_opened_until_it_closes() {
+        let plan = steps(
+            r#"[{"op":"key","keys":"a"},{"op":"wait","until":"opened","title":"Save"},{"op":"key","keys":"b"},
+                {"op":"key","keys":"c","window":7},{"op":"wait","until":"closed"},{"op":"key","keys":"d"}]"#,
+        );
+        let mut windows = Vec::new();
+        let ran = run_steps(7, &plan, |step| {
+            windows.push(match &step {
+                Step::Input(op) => op.input_window().unwrap(),
+                Step::Wait(wait) => wait.window,
+            });
+            let opened = matches!(&step, Step::Wait(w) if w.until == Until::Opened).then_some(9);
+            Ok((json!({}), opened))
+        })
+        .unwrap();
+        assert_eq!(windows, [7, 7, 9, 7, 9, 7]);
+        assert_eq!((ran.window, ran.failed), (7, None));
+    }
+
+    #[test]
+    fn a_wait_is_bounded() {
+        let wait = |json: &str| serde_json::from_str::<Wait>(json).unwrap().limit();
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(wait(r#"{"window":1,"until":"stable"}"#), secs(5));
+        assert_eq!(
+            wait(r#"{"window":1,"until":"closed","timeout":12}"#),
+            secs(12)
+        );
+        assert_eq!(
+            wait(r#"{"window":1,"until":"closed","timeout":1e300}"#),
+            secs(60)
+        );
+        assert_eq!(
+            wait(r#"{"window":1,"until":"closed","timeout":-3}"#),
+            secs(0)
+        );
+    }
+
+    #[test]
+    fn a_picture_is_still_once_unchanged_for_long_enough() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut still = Still::default();
+        assert!(!still.see("a", at(0)));
+        assert!(!still.see("a", at(150)));
+        // A change starts the count again.
+        assert!(!still.see("b", at(190)));
+        assert!(!still.see("b", at(380)));
+        assert!(still.see("b", at(390)));
+    }
+
+    #[test]
+    fn elements_reads_from_the_command_line_and_json() {
+        let op = Op::Elements { window: 42 };
+        assert_eq!(parse_args(&args("elements 42")).unwrap(), op);
+        let json = r#"{"op":"elements","window":42}"#;
+        assert_eq!(parse_args(&["--json".into(), json.into()]).unwrap(), op);
+        assert!(parse_args(&args("elements")).is_err());
+        assert!(USAGE.contains("gentle-screen elements <window>"));
+    }
+
+    #[test]
+    fn input_takes_an_element_instead_of_a_point() {
+        for line in [
+            "click 42 --element 5 --double",
+            "type 42 --element 5 hi there",
+            "key 42 enter --element 5",
+            "scroll 42 300 --element 5",
+        ] {
+            let op = parse_args(&args(line)).unwrap();
+            assert_eq!((op.input_window(), op.element()), (Some(42), Some(5)));
+        }
+        let Op::Type { text, .. } = parse_args(&args("type 42 --element 5 hi there")).unwrap()
+        else {
+            panic!("not a type");
+        };
+        assert_eq!(text, "hi there");
+        assert!(parse_args(&args("click 42 --element five")).is_err());
+        assert_eq!(parse_args(&args("click 42 1 2")).unwrap().element(), None);
+        assert!(USAGE.contains("--element"));
+    }
+
+    #[test]
+    fn a_click_or_scroll_takes_one_place_only() {
+        let json = |op: &str| parse_args(&["--json".into(), op.into()]);
+        for bad in [
+            r#"{"op":"click","window":1}"#,
+            r#"{"op":"click","window":1,"x":1}"#,
+            r#"{"op":"click","window":1,"x":1,"y":2,"element":3}"#,
+            r#"{"op":"click","window":1,"y":2,"element":3}"#,
+            r#"{"op":"scroll","window":1,"dy":9,"x":1,"y":2,"element":3}"#,
+        ] {
+            assert!(json(bad).is_err(), "{bad}");
+        }
+        assert!(parse_args(&args("click 42 1 2 --element 5")).is_err());
+        assert!(parse_args(&args("click 42")).is_err());
+        assert!(parse_args(&args("scroll 42 300 --at 1,2 --element 5")).is_err());
+        assert!(json(r#"{"op":"click","window":1,"element":3}"#).is_ok());
+        // The window's middle, as before.
+        let middle = json(r#"{"op":"scroll","window":1,"dy":9}"#).unwrap();
+        assert_eq!(middle.point(200., 100.), Some((100., 50.)));
+        // A plan is refused whole.
+        let plan = steps(r#"[{"op":"key","keys":"a"},{"op":"click","element":3,"x":1,"y":1}]"#);
+        let error = run_steps(7, &plan, |_| panic!("a step ran")).unwrap_err();
+        assert!(error.starts_with("step 2: "), "{error}");
+        let plan = steps(r#"[{"op":"click","element":3}]"#);
+        let ran = run_steps(7, &plan, |step| {
+            assert!(matches!(step, Step::Input(op) if op.element() == Some(3)));
+            Ok((json!({}), None))
+        });
+        assert_eq!(ran.unwrap().failed, None);
+    }
+
+    #[test]
+    fn an_element_click_lands_where_the_element_is() {
+        let op = parse_args(&args("click 42 --element 5 --right")).unwrap();
+        assert_eq!(op.point(200., 100.), None);
+        assert_eq!(op.at((30., 40.)).point(200., 100.), Some((30., 40.)));
+        let op = parse_args(&args("type 42 --element 5 hi")).unwrap();
+        assert_eq!(op.clone().at((30., 40.)), op);
+    }
+
+    #[test]
+    fn a_text_wait_needs_its_text() {
+        for bad in [
+            r#"[{"op":"wait","until":"text"}]"#,
+            r#"[{"op":"wait","until":"text","text":" "}]"#,
+        ] {
+            assert!(
+                run_steps(7, &steps(bad), |_| panic!("a step ran")).is_err(),
+                "{bad}"
+            );
+        }
+        let plan = steps(r#"[{"op":"wait","until":"text","text":"Saved"}]"#);
+        let ran = run_steps(7, &plan, |step| {
+            let Step::Wait(wait) = step else {
+                panic!("not a wait");
+            };
+            assert_eq!(wait.until, Until::Text);
+            assert_eq!(wait.text.as_deref(), Some("Saved"));
+            assert_eq!(wait.limit(), Duration::from_secs(5));
+            Ok((json!({}), None))
+        });
+        assert_eq!(ran.unwrap().failed, None);
+    }
+
+    /// Where there are none, the whole op is refused before any input.
+    #[test]
+    fn what_needs_elements_is_known_before_anything_is_sent() {
+        let json = |op: &str| parse_args(&["--json".into(), op.into()]).unwrap();
+        for op in [
+            r#"{"op":"elements","window":1}"#,
+            r#"{"op":"click","window":1,"element":3}"#,
+            r#"{"op":"type","window":1,"text":"x","element":3}"#,
+            r#"{"op":"plan","window":1,"steps":[{"op":"key","keys":"a"},{"op":"key","keys":"a","element":3}]}"#,
+            r#"{"op":"plan","window":1,"steps":[{"op":"key","keys":"a"},{"op":"wait","until":"text","text":"x"}]}"#,
+        ] {
+            assert!(json(op).needs_elements(), "{op}");
+        }
+        for op in [
+            r#"{"op":"windows"}"#,
+            r#"{"op":"click","window":1,"x":1,"y":2}"#,
+            r#"{"op":"plan","window":1,"steps":[{"op":"type","text":"text"},{"op":"wait","until":"stable"}]}"#,
+        ] {
+            assert!(!json(op).needs_elements(), "{op}");
+        }
     }
 }

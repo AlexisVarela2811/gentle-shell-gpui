@@ -1,9 +1,9 @@
 //! The device side of the session relay: one of a host's sessions followed
 //! through this computer's [`Connection`] to it, as a tab follows its own
 //! backend. What the host sends for the session comes out as the
-//! [`Incoming`] items a [`crate::PiProcess`] gives, plus four events of
-//! the relay's own ([`SNAPSHOT`], [`RESOLVED`], [`RECONNECTING`],
-//! [`RECORD_DROPPED`]); requests go out as `request` messages and come
+//! [`Incoming`] items a [`crate::PiProcess`] gives, plus five events of
+//! the relay's own ([`SNAPSHOT`], [`RESOLVED`], [`AGENT_REPLACED`],
+//! [`RECONNECTING`], [`RECORD_DROPPED`]); requests go out as `request` messages and come
 //! back by id, answers as `answer`.
 
 use std::collections::HashMap;
@@ -23,6 +23,9 @@ use crate::{Incoming, Record, Response, StderrTail, UiAnswer, parse_record};
 pub const SNAPSHOT: &str = "remote_snapshot";
 /// The question `id` was answered, from anywhere, or ended unanswered.
 pub const RESOLVED: &str = "remote_resolved";
+/// The session woke with a new agent that gave no [`SNAPSHOT`]: the records
+/// after this are that agent's.
+pub const AGENT_REPLACED: &str = "remote_agent_replaced";
 /// The connection to the host was lost; a [`SNAPSHOT`] comes once it is back.
 pub const RECONNECTING: &str = "remote_reconnecting";
 /// The host dropped one of the session's records, over the relay's line
@@ -30,9 +33,26 @@ pub const RECONNECTING: &str = "remote_reconnecting";
 /// brought the tab up to date without it.
 pub const RECORD_DROPPED: &str = "remote_record_dropped";
 
+/// A request whose line would pass [`super::LINE_LIMIT`]: the peer closes the
+/// connection on such a line, so it is refused here and nothing is sent.
+#[derive(Debug)]
+pub struct RequestTooLarge;
+
+impl std::fmt::Display for RequestTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let limit = super::LINE_LIMIT / (1024 * 1024);
+        write!(f, "the request is over the {limit} MiB limit")
+    }
+}
+
+impl std::error::Error for RequestTooLarge {}
+
 /// The `detached` reason a host gives when a session's agent stopped on its
 /// own.
 const AGENT_STOPPED: &str = "the session's agent stopped";
+
+/// Why nothing goes to the session now. Its server can be this computer's own.
+const NOT_CONNECTED: &str = "this session is not connected right now";
 
 /// How many items a tab can have queued: many UI updates' worth (an update
 /// applies what arrived within a time budget), so a long turn's burst of
@@ -57,6 +77,9 @@ pub struct RemoteSession {
 struct Link {
     /// Set while attached through a live connection.
     connection: Option<Arc<Connection>>,
+    /// Left asleep on this connection instead of attached
+    /// ([`RemoteSession::hold`]): its server is told when the tab goes.
+    held: Option<Arc<Connection>>,
     /// Whether the tab still follows the session: the host has not
     /// detached it, nor has the tab.
     following: bool,
@@ -86,6 +109,7 @@ impl Link {
         self.stale = false;
         self.history_paging = false;
         self.pending.clear();
+        self.held = None;
         self.connection.take()
     }
 }
@@ -130,6 +154,21 @@ impl RemoteSession {
         let mut link = self.state.lock().unwrap();
         link.snapshotted = false;
         self.attach_locked(&mut link, connection);
+    }
+
+    /// Tell the server at the other end of `connection` that this tab is on
+    /// its session, which sleeps and is not attached: attaching would wake
+    /// it. Once per connection, and only to a server that takes it
+    /// ([`wire::supports_hold`]).
+    pub fn hold(&self, connection: Arc<Connection>) {
+        let mut link = self.state.lock().unwrap();
+        let told = link.held.as_ref();
+        if told.is_some_and(|told| Arc::ptr_eq(told, &connection)) {
+            return;
+        }
+        if link.following && connection.send(&wire::hold(&self.session)).is_ok() {
+            link.held = Some(connection);
+        }
     }
 
     fn attach_locked(&self, link: &mut Link, connection: Arc<Connection>) {
@@ -179,7 +218,8 @@ impl RemoteSession {
                     Incoming::Event(json!({"type": SNAPSHOT, "attachment": attachment,
                         "messages": message["messages"], "state": message["state"],
                         "historyPage": message["historyPage"], "historyError": message["historyError"],
-                        "omittedMessages": message["omittedMessages"]})),
+                        "omittedMessages": message["omittedMessages"],
+                        "interrupted": message["interrupted"] == true})),
                 );
                 for question in message["questions"].as_array().into_iter().flatten() {
                     if !link.following {
@@ -212,14 +252,9 @@ impl RemoteSession {
                 };
                 self.end_with_details_locked(&mut link, why, exit_code, &stderr);
             }
-            // A detach names the session, not the attachment. Before the new
-            // snapshot it may still belong to the previous attachment.
-            _ if !link.snapshot => {}
-            Some("detached") => {
-                let connection = connection.clone();
-                self.attach_locked(&mut link, connection);
-            }
-            Some("event") => self.record(&mut link, &message["record"]),
+            // It names its request, and those of the previous attachment are
+            // gone: one the host answers itself (`save_file`) can come before
+            // the snapshot.
             Some("response") => {
                 let id = message["id"].as_str().unwrap_or_default();
                 if let Some(waiting) = link.pending.remove(id) {
@@ -243,11 +278,22 @@ impl RemoteSession {
                     let _ = waiting.try_send(response);
                 }
             }
+            // A detach names the session, not the attachment. Before the new
+            // snapshot it may still belong to the previous attachment.
+            _ if !link.snapshot => {}
+            Some("detached") => {
+                let connection = connection.clone();
+                self.attach_locked(&mut link, connection);
+            }
+            Some("event") => self.record(&mut link, &message["record"]),
             Some("resolved") => {
                 self.emit(
                     &mut link,
                     Incoming::Event(json!({"type": RESOLVED, "id": message["id"]})),
                 );
+            }
+            Some("agent_replaced") => {
+                self.emit(&mut link, Incoming::Event(json!({"type": AGENT_REPLACED})));
             }
             _ => {}
         }
@@ -379,7 +425,7 @@ impl RemoteSession {
     }
 
     fn notify_detach(&self, link: &Link) {
-        if let Some(connection) = &link.connection {
+        if let Some(connection) = link.connection.as_ref().or(link.held.as_ref()) {
             let _ = connection.send(&wire::detach(&self.session));
         }
     }
@@ -419,11 +465,14 @@ impl RemoteSession {
             Some(payload) => wire::desktop(&self.session, &id, payload),
             None => wire::request(&self.session, &id, command),
         };
+        if wire::compact_len(&message, super::LINE_LIMIT).is_none() {
+            return Err(RequestTooLarge.into());
+        }
         let mut link = self.state.lock().unwrap();
         let connection = link
             .connection
             .clone()
-            .ok_or_else(|| anyhow!("not connected to the other machine"))?;
+            .ok_or_else(|| anyhow!(NOT_CONNECTED))?;
         if wire::history_read(&message["command"]) && !link.history_paging {
             return Err(anyhow!("history paging is unavailable"));
         }
@@ -440,7 +489,7 @@ impl RemoteSession {
     pub fn respond_ui(&self, id: &str, answer: UiAnswer) -> Result<()> {
         let connection = self.state.lock().unwrap().connection.clone();
         connection
-            .ok_or_else(|| anyhow!("not connected to the other machine"))?
+            .ok_or_else(|| anyhow!(NOT_CONNECTED))?
             .send(&wire::answer_to(&self.session, id, &answer))
     }
 

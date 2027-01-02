@@ -141,9 +141,14 @@ jobs:
           & ./packaging/windows/check-runtime.ps1 -Exe $exe -Version $env:VERSION
           & ./packaging/windows/check-runtime.ps1 -Exe $server -Version $env:VERSION
           New-Item -ItemType Directory -Force dist | Out-Null
-          # The zip is what the in-app updater downloads: the app and the
-          # server its agents run in, side by side.
-          Compress-Archive -Force -Path $exe, $server `
+          # Microsoft's pseudoconsole for the terminals, checked against a
+          # pinned SHA-256.
+          $conpty = "target/${{ matrix.target }}/dist/conpty"
+          & ./packaging/windows/conpty.ps1 -OutDir $conpty
+          # The zip is what the in-app updater downloads: the app, the
+          # server its agents run in and the pseudoconsole, side by side.
+          Compress-Archive -Force `
+            -Path $exe, $server, "$conpty/conpty.dll", "$conpty/OpenConsole.exe", "$conpty/ConPTY-LICENSE.txt" `
             -DestinationPath "dist/gentle-shell-gpui-$env:VERSION-windows-x86_64.zip"
           # The installer is what people download (per-user, no admin).
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -154,6 +159,7 @@ jobs:
           & $iscc "/DAppVersion=$env:VERSION" `
             "/DSourceExe=$((Resolve-Path $exe).Path)" `
             "/DServerExe=$((Resolve-Path $server).Path)" `
+            "/DConptyDir=$((Resolve-Path $conpty).Path)" `
             "/DOutputDir=$((Resolve-Path dist).Path)" `
             "/DIconFile=$((Resolve-Path packaging/icons/icon.ico).Path)" `
             packaging/windows/installer.iss

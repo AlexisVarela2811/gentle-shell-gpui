@@ -40,6 +40,18 @@ fn link(id: &'static str, label: String, url: &'static str) -> ActionButton {
         .on_click(move |_, _, cx| cx.open_url(url))
 }
 
+/// Keep the current editor or sign-in flow open while reading the same guidance.
+pub(crate) fn privacy_link(id: &'static str, cx: &App) -> ActionButton {
+    link(
+        id,
+        language::text(cx, "settings.about.use"),
+        "https://github.com/Gentleman-Programming/gentle-shell-gpui/blob/main/docs/privacy.md#subscription-agents",
+    )
+    .ghost()
+    .xsmall()
+    .debug_selector(move || id.into())
+}
+
 pub(super) fn about_section(cx: &App) -> Div {
     section(IconName::Info, "Gentle Shell")
         .child(row(
@@ -66,6 +78,92 @@ pub(super) fn about_section(cx: &App) -> Div {
                     LICENSE,
                 )),
         )
+}
+
+pub(super) fn provider_use_section(cx: &App) -> Div {
+    section_described(
+        IconName::Info,
+        language::text(cx, "settings.about.use"),
+        language::text(cx, "settings.about.programs"),
+    )
+    .child(stacked(
+        language::text(cx, "settings.about.accounts"),
+        Some(language::text(cx, "settings.about.plans").into()),
+        div()
+            .text_sm()
+            .text_color(ui::fg())
+            .child(language::text(cx, "settings.about.devices")),
+    ))
+    .child(stacked(
+        language::text(cx, "settings.about.data"),
+        Some(language::text(cx, "settings.about.tools").into()),
+        div()
+            .text_sm()
+            .text_color(ui::fg())
+            .child(language::text(cx, "settings.about.history")),
+    ))
+    .child(stacked(
+        language::text(cx, "settings.about.policies"),
+        Some(language::text(cx, "settings.about.responsibility").into()),
+        div()
+            .text_sm()
+            .text_color(ui::fg())
+            .child(language::text(cx, "settings.about.role_terms")),
+    ))
+    .child(stacked(
+        language::text(cx, "settings.about.claude"),
+        Some(language::text(cx, "settings.about.claude_accounts").into()),
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .child(link(
+                "claude-terms",
+                language::text(cx, "settings.about.claude_terms"),
+                "https://code.claude.com/docs/en/legal-and-compliance",
+            ))
+            .child(link(
+                "claude-personal",
+                language::text(cx, "settings.about.personal"),
+                "https://www.anthropic.com/legal/consumer-terms",
+            ))
+            .child(link(
+                "claude-commercial",
+                language::text(cx, "settings.about.commercial"),
+                "https://www.anthropic.com/legal/commercial-terms",
+            ))
+            .child(link(
+                "claude-usage",
+                language::text(cx, "settings.about.usage_policy"),
+                "https://www.anthropic.com/legal/aup",
+            ))
+            .child(link(
+                "anthropic-privacy",
+                language::text(cx, "settings.about.anthropic_privacy"),
+                "https://www.anthropic.com/legal/privacy",
+            )),
+    ))
+    .child(stacked(
+        language::text(cx, "settings.about.antigravity"),
+        Some(language::text(cx, "settings.about.improvement").into()),
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .child(link(
+                "google-terms",
+                language::text(cx, "settings.about.google_terms"),
+                "https://policies.google.com/terms",
+            ))
+            .child(link(
+                "antigravity-terms",
+                language::text(cx, "settings.about.antigravity_terms"),
+                "https://antigravity.google/terms",
+            ))
+            .child(link(
+                "google-privacy",
+                language::text(cx, "settings.about.google_privacy"),
+                "https://policies.google.com/privacy",
+            )),
+    ))
 }
 
 /// One labelled group per heading in `CREDITS.md`; a name links to the

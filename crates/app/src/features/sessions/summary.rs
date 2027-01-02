@@ -25,6 +25,8 @@ struct LightEntry {
     #[serde(rename = "modelId")]
     model_id: Option<Value>,
     message: Option<LightMessage>,
+    #[serde(rename = "gentleAgent")]
+    agent: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +103,7 @@ pub(super) fn summarize(file: File, path: &Path) -> std::io::Result<Option<Sessi
     let mut line = Vec::new();
     let mut scanned = 0u64;
     let mut header: Option<(String, PathBuf, Option<i64>)> = None;
+    let mut agent = None;
     let mut name = None;
     let mut first_message: Option<String> = None;
     let mut message_count = 0;
@@ -131,6 +134,11 @@ pub(super) fn summarize(file: File, path: &Path) -> std::io::Result<Option<Sessi
                 return Ok(None);
             }
             let cwd = PathBuf::from(str_of(&entry.cwd).unwrap_or_default());
+            agent = entry
+                .agent
+                .as_ref()
+                .and_then(|agent| agent["kind"].as_str())
+                .map(str::to_string);
             header = Some((
                 id.to_string(),
                 cwd,
@@ -205,5 +213,6 @@ pub(super) fn summarize(file: File, path: &Path) -> std::io::Result<Option<Sessi
         message_count,
         truncated,
         model,
+        agent,
     }))
 }

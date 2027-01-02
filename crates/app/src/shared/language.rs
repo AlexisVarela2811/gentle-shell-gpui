@@ -51,6 +51,17 @@ pub fn text_or(cx: &App, key: &str, fallback: &str) -> String {
         .to_string()
 }
 
+/// What a person calls `provider`, wherever a model is chosen: the user's own
+/// Claude and Antigravity by who makes their models, any other as it calls
+/// itself.
+pub fn provider_name(cx: &App, provider: &str) -> String {
+    match provider {
+        "claude-code" => text(cx, "provider.claude_code"),
+        "antigravity" => text(cx, "provider.antigravity"),
+        other => other.to_string(),
+    }
+}
+
 /// Choose and save the language. Written at once (a click, a small file), so
 /// writes can't land out of order.
 pub fn set_language(language: &str, cx: &mut App) {
@@ -93,6 +104,25 @@ fn save(path: Option<&Path>, language: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// S14: the user's own Claude and Antigravity are named after who makes
+    /// their models, apart from the same makers' by API key.
+    #[gpui_kit::test]
+    fn a_provider_by_subscription_says_so(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            for (code, claude, gemini) in [
+                ("en", "Anthropic · subscription", "Gemini · subscription"),
+                ("es", "Anthropic · suscripción", "Gemini · suscripción"),
+            ] {
+                use_for_test(code, cx);
+                assert_eq!(provider_name(cx, "claude-code"), claude);
+                assert_eq!(provider_name(cx, "antigravity"), gemini);
+                for same in ["anthropic", "google", "claude-bridge", "openai-codex"] {
+                    assert_eq!(provider_name(cx, same), same);
+                }
+            }
+        });
+    }
 
     #[test]
     fn the_language_is_saved_and_read_back_while_a_value_the_app_does_not_know_is_english() {

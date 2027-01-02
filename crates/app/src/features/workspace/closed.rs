@@ -3,6 +3,8 @@
 //! recent first). Agents come back with their conversation, terminals in
 //! their folder, files at their path.
 
+use std::cell::Cell;
+
 use super::*;
 use crate::shared::language;
 
@@ -32,9 +34,31 @@ pub(super) struct Closed {
     layout: PaneTree<Slot>,
     /// What the notice names.
     title: SharedString,
+    /// It was brought back, for who follows its close.
+    pub(super) undone: Rc<Cell<bool>>,
 }
 
 impl Closed {
+    /// A session no tab had, only its server's list: it comes back in a tab of
+    /// its own.
+    pub(super) fn listed(
+        space: usize,
+        tab: usize,
+        index: usize,
+        slot: Slot,
+        title: SharedString,
+    ) -> Self {
+        Self {
+            space,
+            tab,
+            index,
+            pinned: false,
+            layout: PaneTree::Leaf(slot),
+            title,
+            undone: Rc::default(),
+        }
+    }
+
     /// A tab closed without ever being built: all its panes come back from
     /// what was saved.
     pub(super) fn unbuilt(
@@ -55,6 +79,7 @@ impl Closed {
             pinned,
             layout,
             title,
+            undone: Rc::default(),
         })
     }
 }
@@ -157,7 +182,13 @@ impl Workspace {
             pinned: tab.pinned,
             layout,
             title,
+            undone: Rc::default(),
         };
+        self.keep_closed(closed);
+    }
+
+    /// The last one closed is the first to come back; the oldest goes.
+    pub(super) fn keep_closed(&mut self, closed: Closed) {
         if self.closed.len() == KEEP {
             self.closed.remove(0);
         }
@@ -244,6 +275,7 @@ impl Workspace {
         let (Some(tree), Some(&focused)) = (tree, reopened.first()) else {
             return;
         };
+        closed.undone.set(true);
 
         let index = match existing {
             Some(index) => {
@@ -440,6 +472,7 @@ mod tests {
                 session: None,
                 title: None,
                 served: None,
+                agent: None,
             }),
             pinned: false,
             focused: 0,
@@ -500,6 +533,12 @@ mod tests {
                     next_id: 3,
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
+                    home: None,
+                    welcomed: Default::default(),
+                    default_model_read: None,
+                    checking_setup: false,
+                    rails_motion: Default::default(),
+                    command_center: None,
                     overlay: None,
                     floating_terminal: None,
                     web_shown: Default::default(),
@@ -555,6 +594,7 @@ mod tests {
                     selected_machine: None,
                     tab_remote_roots: HashMap::new(),
                     remote_closed: Default::default(),
+                    resuming_there: Vec::new(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: vec![closed],
@@ -570,7 +610,6 @@ mod tests {
                     right_sidebar_focus: cx.focus_handle(),
                 });
                 workspace.update(cx, |workspace, cx| workspace.reopen_closed(window, cx));
-                let notices = window.notifications(cx).len();
                 let workspace = workspace.read(cx);
                 assert_eq!(workspace.spaces[0].active, 0);
                 if missing_file {
@@ -587,13 +626,16 @@ mod tests {
                     // Its folder is gone: the terminal opens in the
                     // workspace's, says so, and is still saved with its own.
                     assert_eq!(*builds.borrow(), std::slice::from_ref(&root));
-                    assert_eq!(notices, 1);
                     let pane = workspace.panes.values().next().unwrap();
                     assert_eq!(pane.cwd, root.join("deleted-cwd"));
                 }
             })
         })
         .unwrap();
+        let notices = cx
+            .update(|cx| handle.update(cx, |_, window, cx| window.notifications(cx).len()))
+            .unwrap();
+        assert_eq!(notices, usize::from(!missing_file));
     }
 
     #[gpui::test]
@@ -623,6 +665,9 @@ mod tests {
             title: "Pane".into(),
             running: false,
             needs_you: false,
+            asked: false,
+            done_unseen: false,
+            seen_run: 0,
             todo: None,
             _subscriptions: Vec::new(),
         }
@@ -680,6 +725,7 @@ mod tests {
                 session: None,
                 served: None,
                 title: None,
+                agent: None,
             };
             ws.closed.push(Closed {
                 space: 0,
@@ -693,6 +739,7 @@ mod tests {
                     second: Box::new(PaneTree::Leaf(Slot::Closed(saved))),
                 },
                 title: "Closed".into(),
+                undone: Rc::default(),
             });
             ws.reopen_closed(window, cx);
             let reopened = ws
@@ -780,6 +827,7 @@ mod tests {
                     second: Box::new(PaneTree::Leaf(closed(PaneKind::Terminal, &root))),
                 },
                 title: "Closed".into(),
+                undone: Rc::default(),
             });
             // The window shrinks between the close and the reopen.
             window.resize(size(px(400.), px(600.)));
@@ -805,6 +853,7 @@ mod tests {
             served: None,
             session: None,
             title: None,
+            agent: None,
         }
     }
 
@@ -949,6 +998,7 @@ mod tests {
                     second: Box::new(PaneTree::Leaf(closed(PaneKind::Terminal, &root))),
                 },
                 title: "Closed".into(),
+                undone: Rc::default(),
             });
             ws.reopen_closed(window, cx);
             let reopened = ws
@@ -1043,6 +1093,7 @@ mod tests {
                     second: Box::new(PaneTree::Leaf(closed(PaneKind::Terminal, &root))),
                 },
                 title: "Closed".into(),
+                undone: Rc::default(),
             });
             ws.reopen_closed(window, cx);
             let reopened = ws
@@ -1138,6 +1189,7 @@ mod tests {
                     second: Box::new(PaneTree::Leaf(closed(PaneKind::Terminal, &root))),
                 },
                 title: "Closed".into(),
+                undone: Rc::default(),
             });
             ws.reopen_closed(window, cx);
             let reopened = ws

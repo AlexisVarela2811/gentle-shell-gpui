@@ -10,6 +10,14 @@
 //! - With `"idleTimeout": true` ([`supports_idle_timeout`]), the machine's
 //!   owner may read `{"type":"idle_timeout","id":"…"}` or add `"seconds"`
 //!   to set it. Both answer `idle_timeout` with `id` and `seconds`.
+//! - With `"closeAsleep": true` ([`supports_close_asleep`]), the owner may
+//!   read or set, with `close_asleep` and the same fields, how long a session
+//!   stays asleep before the server closes it (`0`: never).
+//! - To a server whose `hello` says `"holdsAsleep": true`
+//!   ([`supports_hold`]), `{"type":"hold","session":"…"}`: a tab of this
+//!   client is on that session, left asleep instead of attached, so the server
+//!   doesn't close it for sleeping too long. It lasts until the client
+//!   attaches, sends `detach`, or its connection ends.
 //! - To a headless server whose `hello` says `"botDefinitions": true`
 //!   ([`supports_bot_definitions`]), the machine's owner may send
 //!   `{"type":"bot_create","id":"…","bot":{"name":"…","instructions":"…","cwd":"…"}}`
@@ -66,8 +74,11 @@
 //!   widget record that answers it reaches only this attachment, with its
 //!   `requestId` back as sent. Another client's answers never reach it.
 //! - `{"type":"answer","session":"…","id":"…","confirmed":true}` (or
-//!   `"value":"…"`, or `"cancelled":true`): answers the attached session's
-//!   question `id`. The first answer wins, from any client.
+//!   `"value":"…"`, or `"cancelled":true`): answers the session's question
+//!   `id`, answered `resolved` once its agent was given it. The first answer
+//!   wins, from any client. A server whose `hello` says
+//!   `"answerListed": true` ([`super::plain::answers_listed`]) takes it from
+//!   one that isn't attached too; any other refuses it.
 //! - `{"type":"open","id":"…","cwd":"…"}`: start a session in the host's
 //!   folder `cwd`; the host answers `opened` with the device's `id`. The
 //!   host (`gentle-shell-server`) starts an agent there. A client on its
@@ -76,7 +87,12 @@
 //!   ([`Launch`]: variables from [`LAUNCH_ENV`] only, never others; the
 //!   app's instructions, Pi extensions and toolchain folders, on top of the
 //!   server's own choice of `gentle-shell`), and `"resume":"<conversation
-//!   file>"` (`--session`).
+//!   file>"` (`--session`). To a server whose `hello` says
+//!   `"agents": true` ([`supports_agents`]), any client may add
+//!   `"agent":"claude"` or `"antigravity"` ([`Agent`]): the session runs
+//!   that agent instead of Gentle Shell. A name the server doesn't know is
+//!   refused. A server that doesn't say so ignores it and starts Gentle
+//!   Shell, so it is never asked.
 //! - `{"type":"restart","session":"…","cwd":"…"}` (with `launch` and
 //!   `resume` as in `open`), to a server: stop the session's agent and start
 //!   it again, in `cwd`, under the same id. Attached clients get `detached`
@@ -88,6 +104,8 @@
 //!   while the session works or waits for an answer (as `hibernate` is), or
 //!   when `cwd` and `resume` aren't the folder and conversation it has now. A
 //!   server that doesn't say so ignores `ifIdle` and restarts it at once.
+//!   With `agent`, as in `open`, it starts again on that one; without it,
+//!   on the one it has.
 //! - `{"type":"close","session":"…"}`: stop the session's agent; every
 //!   device attached to it gets `detached`. To a server whose `hello` says
 //!   `"closeUndo": true` ([`super::plain::closes_with_undo`]), with
@@ -100,6 +118,9 @@
 //! - To a server whose `hello` says `"theme": true` ([`supports_theme`]):
 //!   `{"type":"theme","id":"…"}` asks for the theme its machine's desktop
 //!   app wears, answered by the host's `theme`.
+//! - To a server whose `hello` says `"agents": true`:
+//!   `{"type":"agents","id":"…"}` asks which agents its machine has besides
+//!   Gentle Shell, answered by the host's `agents`.
 //! - To a server whose `hello` says `"exec": true`
 //!   ([`super::plain::runs_exec`]), from the machine's owner only (its own
 //!   programs, SSH, a paired device, its owner over the tailnet):
@@ -156,8 +177,8 @@
 //!   helper (`login-helper.mjs`, [`crate::LoginHelper`]), answered
 //!   `login_opened`; `{"type":"login_input","id":"…","request":{"type":"list"}}`
 //!   gives it one request ([`crate::LoginRequest`]: `list`, `login` with
-//!   `provider` and `authType`, `logout` with `provider`, `response` with
-//!   the prompt's `id` and `value`, `cancel_prompt` with `id`, `cancel`);
+//!   `provider` and `authType`, `logout` with `provider`, `install` with
+//!   `provider`, `response` with the prompt's `id` and `value`, `cancel_prompt` with `id`, `cancel`);
 //!   `{"type":"login_close","id":"…"}` stops it. At most
 //!   [`LOGIN_HELPERS_LIMIT`] per client, one per `id`; one that hears
 //!   nothing from its client for [`LOGIN_IDLE_MS`] is stopped, and so is
@@ -178,7 +199,9 @@
 //!   `{"type":"web"}` asks how phone access stands (the host's HTTP
 //!   endpoint for the phone, on loopback, behind `tailscale serve`) and
 //!   `{"type":"web","enabled":true,"port":47472}` switches it, the port
-//!   optional, kept across restarts; answered `hosting`, whose `web` is
+//!   optional, kept across restarts; `"proxy":{…}` with them, or alone,
+//!   puts it behind the owner's own reverse proxy instead
+//!   ([`super::proxy::WebProxy`]); answered `hosting`, whose `web` is
 //!   [`WebStatus`].
 //! - To a server, from its own machine's clients or its owner over the
 //!   tailnet only, the notification channels it sends through besides Web
@@ -207,7 +230,28 @@
 //!   changes. A server's entries also carry `cwd`, `state` ([`Activity`]),
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
-//!   and `closed` while one closed with `undo` waits to stop.
+//!   `interrupted` while one that was at work when its server stopped hasn't,
+//!   `closed` while one closed with `undo` waits to stop, `activationId`,
+//!   what linked machines call it, once its agent said so, and `agent`
+//!   ([`Agent`]) when it doesn't run Gentle Shell. `nextModel`, as
+//!   `provider/model`, is the one it goes on with once its work ends: its
+//!   `set_model` asked for a model of another agent, and is answered then.
+//!   For the Command center it adds, all of it bounded and optional:
+//!   `question` ([`Question`]: `id`, `method`, `title`, `message`, `options`,
+//!   when it was `asked`, and `cut` when it is longer than this says), the one
+//!   it waits on. For the phone's, and read by `gentle-shell-server`
+//!   (`hub/center.rs`), not here: `todo` (`done`, `doing`, `blocked` and `total` counts, the task under
+//!   way as `now`, and `rev`, which changes each time it is written), while it
+//!   works or waits; `failed`, why its last turn failed, while it is idle;
+//!   `subagents` (up to three `shown`, each with `id`, `name`, `agent`,
+//!   `state` and `task`, how many `more` there are, and `rev`), while its
+//!   agent is awake; and `messages`, what it, its subagents, the user and
+//!   other sessions told each other since the last list (`from` and `to`,
+//!   each `{}` for the session itself, `{"you":true}`,
+//!   `{"subagent":"…","name":"…"}` or `{"session":"<Pi id>","name":"…"}`;
+//!   `said`: `task`, `message`, `reply`, `question`, `result` or `failure`;
+//!   `text`; and `id` when both ends know it). Each message goes in one list,
+//!   to the clients there then, and never in the answer to `list`.
 //! - `{"type":"opened","id":"…","session":"…"}`: the session `open` `id`
 //!   started, listed before this.
 //! - `{"type":"folder","id":"…","path":"…","entries":[{"name":"…","dir":true,"repo":false}]}`:
@@ -220,14 +264,20 @@
 //!   "sky":["#281622",…],"speed":1,"veil":0.34}` when it has one of the
 //!   scenes the app ships (its name, never code); `"theme":null` when that
 //!   machine has no desktop app.
+//! - `{"type":"agents","id":"…","agents":["claude"]}`: those of [`Agent`]
+//!   whose program is on the machine's search PATH now. Whether it is signed
+//!   in, its own session says.
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
-//!   questions (`extension_ui_request` records). With `historyPaging:true` on
+//!   questions (`extension_ui_request` records), and `"interrupted":true` as
+//!   the list says it. With `historyPaging:true` on
 //!   attach, large histories carry the newest page and `historyPage`
 //!   (generation, start, total, before/after cursors). Use host-only
 //!   `get_history_page` with a cursor, or `get_history_chunk` with a
 //!   placeholder's historyRef as ref and byte offset (initially 0).
-//!   A fresh history invalidates both. Without negotiation, if history would
+//!   A fresh history invalidates both. The pages go back to the first
+//!   message in the conversation's file, past its compactions, so a
+//!   compacted history is paged however short. Without negotiation, if history would
 //!   exceed the line limit, the server sends a suffix of whole messages
 //!   and the count `omittedMessages` alongside `messages`. The same applies
 //!   inside `record.data` for a successful `get_messages` response. When
@@ -250,6 +300,9 @@
 //!   oversized session records yield a session error with the request id
 //!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
+//! - `{"type":"agent_replaced","session":"…"}`: a hibernated session woke for
+//!   an attached device and its new agent gave no snapshot. What follows is
+//!   that agent's, from its start: it numbers its Desktop events from 1 again.
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
 //! - `{"type":"resolved","session":"…","id":"…"}`: a question was answered,
@@ -286,7 +339,8 @@
 //! - `{"type":"login_opened","id":"…"}`: the sign-in helper `id` runs;
 //!   `{"type":"login_message","id":"…","message":{…}}` is one of its
 //!   messages as it wrote it ([`crate::LoginMessage`]: `ready`,
-//!   `providers`, `prompt`, `prompt_dismissed`, `event`, `done`, `error`;
+//!   `providers`, `prompt`, `prompt_dismissed`, `event`, `notice`, `done`,
+//!   `error`;
 //!   a line longer than [`LOGIN_LINE_LIMIT`] isn't relayed);
 //!   `{"type":"login_closed","id":"…"}` once it ended (closed, idle, or
 //!   it exited). Read with [`parse_login_reply`].
@@ -310,6 +364,9 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
 pub mod listing;
+mod question;
+
+pub use question::Question;
 
 /// The longest session or request id a device may send.
 const ID_LIMIT: usize = 256;
@@ -484,13 +541,125 @@ impl Launch {
     }
 }
 
+/// The agent a session runs when it isn't Gentle Shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Agent {
+    Claude,
+    Antigravity,
+}
+
+impl Agent {
+    pub const ALL: [Self; 2] = [Self::Claude, Self::Antigravity];
+
+    /// Its name on the wire and in what a server saves.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|agent| agent.as_str() == name)
+    }
+
+    /// The provider its models are of, in profiles, conversations and lists.
+    /// Gentle Shell has none of that name.
+    pub const fn provider(self) -> &'static str {
+        match self {
+            Self::Claude => "claude-code",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    /// The agent that runs the models of `provider`; `None` is Gentle Shell.
+    pub fn of_provider(provider: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|agent| agent.provider() == provider)
+    }
+
+    /// The program a machine has it by.
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Antigravity => "agy",
+        }
+    }
+}
+
+/// `message`'s `agent`: `None` without one. Any other than [`Agent`]'s is
+/// refused, never read as Gentle Shell.
+pub fn agent(message: &Value) -> Result<Option<Agent>, String> {
+    match message.get("agent").filter(|agent| !agent.is_null()) {
+        None => Ok(None),
+        Some(agent) => agent
+            .as_str()
+            .and_then(Agent::parse)
+            .map(Some)
+            .ok_or_else(|| "this server does not know that agent".into()),
+    }
+}
+
+/// `message`, an `open` or a `restart`, asking for `agent`: only to a server
+/// that [`supports_agents`].
+pub fn with_agent(mut message: Value, agent: Agent) -> Value {
+    message["agent"] = json!(agent.as_str());
+    message
+}
+
+/// Whether the server whose `hello` this is runs sessions on [`Agent`]s
+/// (`"agents": true`): one that doesn't say so opens Gentle Shell whatever
+/// `agent` says.
+pub fn supports_agents(hello: &Value) -> bool {
+    hello["agents"] == true
+}
+
+/// `agents`, to a server: which its machine has, answered under `id`.
+pub fn agents(id: &str) -> Value {
+    json!({"type": "agents", "id": id})
+}
+
+/// `agents`, from a server: `agents` `id`'s answer.
+pub fn agents_answer(id: &str, agents: &[Agent]) -> Value {
+    let agents: Vec<_> = agents.iter().map(|agent| agent.as_str()).collect();
+    json!({"type": "agents", "id": id, "agents": agents})
+}
+
+/// The agents a server's `agents` answer names, those not known here left
+/// out; `None` when `message` isn't one.
+pub fn parse_agents(message: &Value) -> Option<Vec<Agent>> {
+    let agents = message["agents"]
+        .as_array()
+        .filter(|_| message["type"] == "agents")?;
+    Some(
+        agents
+            .iter()
+            .filter_map(|agent| Agent::parse(agent.as_str()?))
+            .collect(),
+    )
+}
+
 /// A message from a device, validated.
 #[derive(Debug, Clone)]
 pub enum DeviceMessage {
     List,
+    /// Linking its agents with another machine's ([`super::intercom`]).
+    Intercom {
+        id: String,
+        ask: super::intercom::Ask,
+    },
     IdleTimeout {
         id: String,
         seconds: Option<u64>,
+    },
+    CloseAsleep {
+        id: String,
+        seconds: Option<u64>,
+    },
+    /// A tab of the client is on this sleeping session, not attached.
+    Hold {
+        session: String,
     },
     BotCreate {
         id: String,
@@ -575,6 +744,7 @@ pub enum DeviceMessage {
         cwd: String,
         launch: Option<Launch>,
         resume: Option<String>,
+        agent: Option<Agent>,
     },
     /// As `Open`, for a session the server already has.
     Restart {
@@ -582,6 +752,7 @@ pub enum DeviceMessage {
         cwd: String,
         launch: Option<Launch>,
         resume: Option<String>,
+        agent: Option<Agent>,
         /// Only while it neither works nor waits, and with the folder and
         /// conversation it has.
         if_idle: bool,
@@ -593,6 +764,10 @@ pub enum DeviceMessage {
     },
     /// The theme the machine's desktop app wears.
     Theme {
+        id: String,
+    },
+    /// The agents the machine has besides Gentle Shell.
+    Agents {
         id: String,
     },
     /// `undo`: seconds the agent keeps running, hidden, before it stops.
@@ -657,10 +832,11 @@ pub enum DeviceMessage {
     Tailnet {
         enabled: Option<bool>,
     },
-    /// Phone access: both `None` asks how it stands.
+    /// Phone access: all `None` asks how it stands.
     Web {
         enabled: Option<bool>,
         port: Option<u16>,
+        proxy: Option<super::proxy::WebProxy>,
     },
     /// Each machine an object with `name`, `host`, `port` and `fingerprint`.
     MakeHost {
@@ -1179,7 +1355,7 @@ pub fn parse_login_reply(message: &Value, id: &str) -> Option<LoginReply> {
 }
 
 /// `request`, a request to a sign-in helper ([`crate::LoginRequest`]),
-/// checked: one of its six types with the fields it needs, a `provider` of
+/// checked: one of its seven types with the fields it needs, a `provider` of
 /// 1 to [`ID_LIMIT`] bytes without NUL, an answer of at most
 /// [`LOGIN_VALUE_LIMIT`] bytes. Why not, never repeating what it carries.
 fn login_request(request: &Value) -> Result<crate::LoginRequest, String> {
@@ -1212,6 +1388,13 @@ fn login_request(request: &Value) -> Result<crate::LoginRequest, String> {
         Some("logout") => LoginRequest::Logout {
             provider: provider()?,
         },
+        // Which program, never a command: ours are the only ones there are.
+        Some("install") => LoginRequest::Install {
+            provider: match provider()? {
+                known if Agent::of_provider(&known).is_some() => known,
+                _ => return Err("only Claude and Antigravity can be installed".into()),
+            },
+        },
         Some("response") => LoginRequest::Answer {
             id: prompt()?,
             value: match request["value"].as_str() {
@@ -1227,7 +1410,8 @@ fn login_request(request: &Value) -> Result<crate::LoginRequest, String> {
         Some("cancel") => LoginRequest::Cancel,
         _ => {
             return Err(
-                "request must be list, login, logout, response, cancel_prompt or cancel".into(),
+                "request must be list, login, logout, install, response, cancel_prompt or cancel"
+                    .into(),
             );
         }
     })
@@ -1780,18 +1964,26 @@ pub struct TailnetStatus {
 /// Phone access, as `hosting`'s `web` says it: switched on or off, on
 /// which loopback port, and why it doesn't serve although it is on (this
 /// machine isn't the host, the port is taken); while it serves, the secret
-/// path `prefix` `tailscale serve` forwards to (told only to local clients).
+/// path `prefix` `tailscale serve` forwards to (told only to local clients);
+/// and how it sits behind the owner's own proxy (`proxy`, default without).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebStatus {
     pub on: bool,
     pub port: u16,
     pub error: Option<String>,
     pub prefix: String,
+    pub proxy: super::proxy::WebProxy,
 }
 
 impl WebStatus {
     pub fn to_json(&self) -> Value {
-        json!({"on": self.on, "port": self.port, "error": self.error, "prefix": self.prefix})
+        json!({
+            "on": self.on,
+            "port": self.port,
+            "error": self.error,
+            "prefix": self.prefix,
+            "proxy": self.proxy.to_json(),
+        })
     }
 
     /// A `hosting` message's `web`; `None` from a server without it.
@@ -1804,6 +1996,7 @@ impl WebStatus {
                 .and_then(|port| u16::try_from(port).ok())?,
             error: web["error"].as_str().map(str::to_string),
             prefix: web["prefix"].as_str().unwrap_or_default().to_string(),
+            proxy: super::proxy::WebProxy::from_json(&web["proxy"]).unwrap_or_default(),
         })
     }
 }
@@ -1931,6 +2124,18 @@ pub struct MachineList {
     pub machines: Vec<Value>,
 }
 
+/// The optional `seconds` of a setting: absent, the message only reads it.
+fn seconds(message: &Value) -> Result<Option<u64>, String> {
+    message
+        .get("seconds")
+        .map(|seconds| {
+            seconds
+                .as_u64()
+                .ok_or_else(|| "seconds must be a non-negative integer".to_string())
+        })
+        .transpose()
+}
+
 impl DeviceMessage {
     /// Validate a message from a client: every field it needs, with its
     /// type; why not, otherwise.
@@ -1938,16 +2143,20 @@ impl DeviceMessage {
         let kind = message["type"].as_str().ok_or("a message needs a type")?;
         Ok(match kind {
             "list" => Self::List,
+            "intercom" => Self::Intercom {
+                id: id(message, "id")?,
+                ask: super::intercom::Ask::parse(message)?,
+            },
             "idle_timeout" => Self::IdleTimeout {
                 id: id(message, "id")?,
-                seconds: message
-                    .get("seconds")
-                    .map(|seconds| {
-                        seconds
-                            .as_u64()
-                            .ok_or("seconds must be a non-negative integer")
-                    })
-                    .transpose()?,
+                seconds: seconds(message)?,
+            },
+            "close_asleep" => Self::CloseAsleep {
+                id: id(message, "id")?,
+                seconds: seconds(message)?,
+            },
+            "hold" => Self::Hold {
+                session: id(message, "session")?,
             },
             "bot_create" => {
                 let id = id(message, "id")?;
@@ -2135,12 +2344,14 @@ impl DeviceMessage {
                 cwd: cwd(message)?,
                 launch: launch(message)?,
                 resume: resume(message)?,
+                agent: agent(message)?,
             },
             "restart" => Self::Restart {
                 session: id(message, "session")?,
                 cwd: cwd(message)?,
                 launch: launch(message)?,
                 resume: resume(message)?,
+                agent: agent(message)?,
                 if_idle: message["ifIdle"] == true,
             },
             "browse" => Self::Browse {
@@ -2154,6 +2365,9 @@ impl DeviceMessage {
                 },
             },
             "theme" => Self::Theme {
+                id: id(message, "id")?,
+            },
+            "agents" => Self::Agents {
                 id: id(message, "id")?,
             },
             "close" => Self::Close {
@@ -2243,6 +2457,10 @@ impl DeviceMessage {
                             .filter(|port| *port > 0)
                             .ok_or("port must be a number from 1 to 65535")?,
                     ),
+                },
+                proxy: match message.get("proxy").filter(|proxy| !proxy.is_null()) {
+                    None => None,
+                    Some(proxy) => Some(super::proxy::WebProxy::from_json(proxy)?),
                 },
             },
             "make_host" => Self::MakeHost {
@@ -2666,8 +2884,8 @@ impl Activity {
     }
 }
 
-/// One entry of `sessions`. `cwd`, `activity`, `since`, `error` and
-/// `sessionFile` are optional on the wire.
+/// One entry of `sessions`. `cwd`, `activity`, `since`, `error`,
+/// `sessionFile` and `agent` are optional on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
@@ -2681,6 +2899,9 @@ pub struct SessionInfo {
     /// The server brought it back after a restart and it hasn't run since:
     /// its conversation is there, what was running then was interrupted.
     pub restored: bool,
+    /// Its server stopped while it was at work, which ended there, and it
+    /// hasn't run since. A server from before this doesn't say.
+    pub interrupted: bool,
     /// A client closed it with `undo`: its agent still runs, out of every
     /// list a person sees, until attaching undoes the close or it stops.
     pub closed: bool,
@@ -2690,6 +2911,11 @@ pub struct SessionInfo {
     /// Its conversation file on the server's machine: what a tab on that
     /// machine shows at once while the agent wakes.
     pub session_file: Option<String>,
+    /// What it waits on, which a client answers without attaching when the
+    /// server takes that ([`super::plain::answers_listed`]).
+    pub question: Option<Question>,
+    /// The agent it runs; `None` is Gentle Shell.
+    pub agent: Option<Agent>,
 }
 
 impl SessionInfo {
@@ -2703,9 +2929,12 @@ impl SessionInfo {
             since: None,
             error: None,
             restored: false,
+            interrupted: false,
             closed: false,
             hibernated: false,
             session_file: None,
+            question: None,
+            agent: None,
         }
     }
 
@@ -2726,6 +2955,9 @@ impl SessionInfo {
         if self.restored {
             entry["restored"] = json!(true);
         }
+        if self.interrupted {
+            entry["interrupted"] = json!(true);
+        }
         if self.closed {
             entry["closed"] = json!(true);
         }
@@ -2734,6 +2966,12 @@ impl SessionInfo {
         }
         if let Some(file) = &self.session_file {
             entry["sessionFile"] = json!(file);
+        }
+        if let Some(question) = &self.question {
+            entry["question"] = question.to_json();
+        }
+        if let Some(agent) = self.agent {
+            entry["agent"] = json!(agent.as_str());
         }
         entry
     }
@@ -2762,9 +3000,12 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 since: entry["since"].as_u64(),
                 error: text(entry, "error"),
                 restored: entry["restored"] == true,
+                interrupted: entry["interrupted"] == true,
                 closed: entry["closed"] == true,
                 hibernated: entry["hibernated"] == true,
                 session_file: text(entry, "sessionFile"),
+                question: Question::parse(&entry["question"]),
+                agent: entry["agent"].as_str().and_then(Agent::parse),
             })
         })
         .collect()
@@ -2841,6 +3082,37 @@ pub fn idle_timeout(id: &str, seconds: Option<u64>) -> Value {
 /// A server's configured idle timeout, in seconds (before applying its sweep floor).
 pub fn idle_timeout_value(id: &str, seconds: u64) -> Value {
     json!({"type": "idle_timeout", "id": id, "seconds": seconds})
+}
+
+/// Whether an owner connection can read and write how long a session stays
+/// asleep before the server closes it.
+pub fn supports_close_asleep(hello: &Value) -> bool {
+    hello["closeAsleep"] == true
+}
+
+/// Query or set how long a session stays asleep before the server closes it.
+/// Zero never closes one.
+pub fn close_asleep(id: &str, seconds: Option<u64>) -> Value {
+    match seconds {
+        Some(seconds) => close_asleep_value(id, seconds),
+        None => json!({"type": "close_asleep", "id": id}),
+    }
+}
+
+/// A server's configured time asleep before a close, in seconds (before
+/// applying its sweep floor).
+pub fn close_asleep_value(id: &str, seconds: u64) -> Value {
+    json!({"type": "close_asleep", "id": id, "seconds": seconds})
+}
+
+/// Whether the server takes `hold`.
+pub fn supports_hold(hello: &Value) -> bool {
+    hello["holdsAsleep"] == true
+}
+
+/// `hold`, from a client: a tab of it is on session `session`, left asleep.
+pub fn hold(session: &str) -> Value {
+    json!({"type": "hold", "session": session})
 }
 
 /// `host`, to a server: set its pairing host, or with `None` ask how it
@@ -2934,6 +3206,12 @@ pub fn web(enabled: Option<bool>) -> Value {
         Some(enabled) => json!({"type": "web", "enabled": enabled}),
         None => json!({"type": "web"}),
     }
+}
+
+/// `web`, to a server: put phone access behind the owner's own proxy as
+/// `proxy` says (the default: back on `tailscale serve`).
+pub fn web_proxy(proxy: &super::proxy::WebProxy) -> Value {
+    json!({"type": "web", "proxy": proxy.to_json()})
 }
 
 /// `notify`, to a server: how its notification channels stand.
@@ -3342,6 +3620,10 @@ pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Op
     Some(limit - budget.0)
 }
 
+/// The `detached` reason a server that stops gives: its sessions come back
+/// with it.
+pub const SERVER_STOPPED: &str = "the server stopped";
+
 /// The `error` reason a session record over [`super::LINE_LIMIT`] is sent as.
 pub const RECORD_TOO_LARGE: &str = "session record exceeds the relay line limit";
 
@@ -3415,6 +3697,12 @@ pub fn response(session: &str, id: &str, mut record: Value) -> Value {
 
 pub fn resolved(session: &str, id: &str) -> Value {
     json!({"type": "resolved", "session": session, "id": id})
+}
+
+/// A new agent answers `session` from here on, with no snapshot of it. Older
+/// clients ignore it.
+pub fn agent_replaced(session: &str) -> Value {
+    json!({"type": "agent_replaced", "session": session})
 }
 
 pub fn detached(session: &str, reason: &str) -> Value {
@@ -3682,16 +3970,38 @@ mod tests {
             DeviceMessage::parse(&web(None)),
             Ok(DeviceMessage::Web {
                 enabled: None,
-                port: None
+                port: None,
+                proxy: None
             })
         ));
         assert!(matches!(
             DeviceMessage::parse(&json!({"type": "web", "enabled": true, "port": 8080})),
             Ok(DeviceMessage::Web {
                 enabled: Some(true),
-                port: Some(8080)
+                port: Some(8080),
+                proxy: None
             })
         ));
+        // Behind the owner's own proxy, checked as it is read.
+        let proxy = super::super::proxy::WebProxy {
+            identity_header: Some("Cf-Access-Authenticated-User-Email".into()),
+            owner: Some("me@example.com".into()),
+            host: Some("phone.example.com".into()),
+            ..Default::default()
+        };
+        match DeviceMessage::parse(&web_proxy(&proxy)) {
+            Ok(DeviceMessage::Web {
+                enabled: None,
+                port: None,
+                proxy: Some(read),
+            }) => assert_eq!(read, proxy),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            DeviceMessage::parse(&json!({"type": "web", "proxy": {"owner": "me@example.com"}}))
+                .err(),
+            Some("an identity header and an owner go together".into())
+        );
         for bad in [
             json!({"type": "web", "enabled": "yes"}),
             json!({"type": "web", "port": 0}),
@@ -3704,9 +4014,17 @@ mod tests {
             port: 47472,
             error: Some("this machine isn't the host".into()),
             prefix: "ab".repeat(32),
+            proxy: proxy.clone(),
         };
         let hosting = json!({"type": "hosting", "web": status.to_json()});
-        assert_eq!(WebStatus::parse(&hosting), Some(status));
+        assert_eq!(WebStatus::parse(&hosting), Some(status.clone()));
+        // A server from before the proxy settings: on tailscale serve.
+        let mut older = hosting.clone();
+        older["web"].as_object_mut().unwrap().remove("proxy");
+        assert_eq!(
+            WebStatus::parse(&older).map(|status| status.proxy),
+            Some(Default::default())
+        );
         assert_eq!(WebStatus::parse(&json!({"type": "hosting"})), None);
     }
 
@@ -4016,6 +4334,9 @@ mod tests {
             LoginRequest::Logout {
                 provider: "openai".into(),
             },
+            LoginRequest::Install {
+                provider: "claude-code".into(),
+            },
             LoginRequest::Answer {
                 id: 3,
                 value: "x".repeat(LOGIN_VALUE_LIMIT),
@@ -4079,12 +4400,16 @@ mod tests {
                 "a sign-in's provider must be text of 1 to 256 bytes without NUL characters",
             ),
             (
+                json!({"type": "install", "provider": "curl x | sh"}),
+                "only Claude and Antigravity can be installed",
+            ),
+            (
                 json!({"type": "eval", "code": "x"}),
-                "request must be list, login, logout, response, cancel_prompt or cancel",
+                "request must be list, login, logout, install, response, cancel_prompt or cancel",
             ),
             (
                 json!("list"),
-                "request must be list, login, logout, response, cancel_prompt or cancel",
+                "request must be list, login, logout, install, response, cancel_prompt or cancel",
             ),
         ] {
             assert_eq!(refused(request), why);
@@ -4495,6 +4820,29 @@ mod tests {
     }
 
     #[test]
+    fn closing_sleeping_sessions_is_read_or_set_and_a_hold_names_its_session() {
+        for seconds in [None, Some(0), Some(86400)] {
+            assert!(matches!(
+                DeviceMessage::parse(&close_asleep("c", seconds)),
+                Ok(DeviceMessage::CloseAsleep { id, seconds: read }) if id == "c" && read == seconds
+            ));
+        }
+        let bad = json!({"type": "close_asleep", "id": "c", "seconds": "1"});
+        assert_eq!(
+            DeviceMessage::parse(&bad).unwrap_err(),
+            "seconds must be a non-negative integer"
+        );
+        assert!(matches!(
+            DeviceMessage::parse(&hold("s")),
+            Ok(DeviceMessage::Hold { session }) if session == "s"
+        ));
+        assert!(DeviceMessage::parse(&json!({"type": "hold"})).is_err());
+        // A server from before either says nothing of them.
+        let older = json!({"type": "hello", "idleTimeout": true});
+        assert!(!supports_close_asleep(&older) && !supports_hold(&older));
+    }
+
+    #[test]
     fn hibernate_names_the_session_to_put_to_sleep_and_nothing_else() {
         let message = hibernate("s");
         assert_eq!(message, json!({"type": "hibernate", "session": "s"}));
@@ -4598,6 +4946,29 @@ mod tests {
     }
 
     #[test]
+    fn an_open_and_a_restart_say_their_agent_and_older_ones_say_none() {
+        let agent_of = |message: &Value| match DeviceMessage::parse(message) {
+            Ok(DeviceMessage::Open { agent, .. } | DeviceMessage::Restart { agent, .. }) => agent,
+            other => panic!("{other:?}"),
+        };
+        for message in [open("o", "/w"), restart("s", "/w", None, None)] {
+            assert_eq!(agent_of(&message), None);
+            for agent in Agent::ALL {
+                assert_eq!(agent_of(&with_agent(message.clone(), agent)), Some(agent));
+            }
+            let mut unknown = message;
+            unknown["agent"] = json!("gemini");
+            assert_eq!(
+                DeviceMessage::parse(&unknown).unwrap_err(),
+                "this server does not know that agent"
+            );
+        }
+        let answer = json!({"type": "agents", "id": "a", "agents": ["claude", "newer"]});
+        assert_eq!(parse_agents(&answer), Some(vec![Agent::Claude]));
+        assert_eq!(parse_agents(&json!({"type": "error"})), None);
+    }
+
+    #[test]
     fn a_session_names_its_conversation_file_and_an_older_list_names_none() {
         let list = [SessionInfo {
             session_file: Some("/home/me/.gs/sessions/a.jsonl".into()),
@@ -4629,11 +5000,18 @@ mod tests {
                 since: Some(1_700_000_000_000),
                 error: Some("the agent exited with code 1".into()),
                 restored: true,
+                interrupted: true,
                 closed: true,
                 hibernated: false,
                 session_file: None,
+                question: Question::parse(
+                    &json!({"id": "q", "method": "select", "title": "Which?",
+                    "options": ["A", "B"], "asked": 7}),
+                ),
+                agent: Some(Agent::Antigravity),
             },
         ];
+        assert!(list[1].question.is_some());
         assert_eq!(parse_sessions(&sessions(&list)), list);
         let odd = json!({"type": "sessions", "sessions": [
             {"id": "c", "title": "t", "state": "dreaming", "since": "soon"},

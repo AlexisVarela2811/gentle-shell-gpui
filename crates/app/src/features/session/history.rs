@@ -2,11 +2,14 @@
 //! events, seeds the prompt picker or changes the live agent's context.
 use std::collections::{HashSet, VecDeque};
 
+use gentle_core::notices::{self, Mark};
+use gentle_core::resources::Resource;
 use gentle_core::transcript::{Item, Transcript};
 use gpui_kit::{Context, SharedString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::command_center::{points_to, said};
 use super::{SessionView, state::Link};
 use crate::shared::language;
 
@@ -214,10 +217,21 @@ pub(super) struct History {
     // None for local sessions and known legacy/truncated snapshots.
     checkpoint_total: Option<u64>,
     pages: VecDeque<Page>,
+    // The rows of `pages`, with the notices put back among them.
     projected: usize,
     // When the newest page leaves the window the event reducer keeps going
     // here, not in the older rows the reader is looking at.
     detached: Option<Transcript>,
+    // The rows the live end left then, when there were notices among them:
+    // they come back with the newest page.
+    left: Vec<Item>,
+    // What was last said before it, what that pointed to and what it told of
+    // the messages between sessions: from the oldest page read since, the one
+    // that starts at `told_from`.
+    told_from: u64,
+    last_said: Option<String>,
+    points: Vec<Resource>,
+    marks: Vec<Mark>,
     status: Option<SharedString>,
     retry: Option<(Side, Fetch)>,
 }
@@ -304,6 +318,7 @@ impl History {
 
     fn project(&mut self, side: Side, page: Page, transcript: &mut Transcript) -> isize {
         let old_len = self.projected;
+        let covered = self.pages.front().map(|page| page.bounds.start);
         let mut removed = None;
         // Byte length is not a valid reverse cursor (UTF-8 boundaries).
         // Older hosts without historyLast only provide offset zero.
@@ -358,18 +373,48 @@ impl History {
         let at_end = latest.bounds.after.is_none()
             && latest.fragment.as_ref().is_none_or(|f| f.next.is_none());
         if at_end {
+            // Its open calls wait still, as on the live end.
+            let live = self.detached.as_ref().unwrap_or(transcript);
+            if live.running && live.running_tools() > 0 {
+                projection.resume(&messages);
+            }
+            let whole = self.pages[0].bounds.start == 0;
             let prior = if let Some(live) = self.detached.take() {
+                let left = std::mem::take(&mut self.left);
+                keep_local(&left, &mut projection.items, whole);
                 *transcript = live;
                 0
             } else {
+                let old = &transcript.items[..old_len.min(transcript.items.len())];
+                keep_local(old, &mut projection.items, whole);
                 old_len
             };
+            self.projected = projection.items.len();
             transcript.replace_history(prior, projection);
         } else {
             if self.detached.is_none() {
                 let mut live = std::mem::take(transcript);
+                // What the live end keeps is read there, as it changes.
+                let goes = &live.items[..old_len.min(live.items.len())];
+                self.last_said = None;
+                self.points.clear();
+                self.marks.clear();
+                self.told_from = covered.unwrap_or(u64::MAX);
+                self.tells(goes);
+                if goes.iter().any(is_local) {
+                    self.left = goes.to_vec();
+                }
                 live.replace_history(old_len, Transcript::default());
                 self.detached = Some(live);
+            }
+            let oldest = &self.pages[0];
+            if oldest.bounds.start < self.told_from {
+                self.told_from = oldest.bounds.start;
+                // Its items are the first ones, with the results that came in
+                // the next pages.
+                let mut alone = Transcript::default();
+                alone.load_window(&oldest.messages, true);
+                self.tells(&projection.items[..alone.items.len()]);
             }
             projection.running = self.detached.as_ref().unwrap().running;
             *transcript = projection;
@@ -377,9 +422,62 @@ impl History {
         delta
     }
 
+    /// Keep what `older` items, from before the ones known, tell.
+    fn tells(&mut self, older: &[Item]) {
+        if self.last_said.is_none() {
+            self.last_said = older.iter().rev().find_map(said).map(str::to_string);
+        }
+        self.points.splice(..0, older.iter().flat_map(points_to));
+        // The result of a call may have told it, from the page after.
+        let known = |mark: &Mark| match mark {
+            Mark::Sent(sent) => self.marks.iter().any(|mark| match mark {
+                Mark::Sent(known) => known.call == sent.call,
+                _ => false,
+            }),
+            _ => false,
+        };
+        let marks = older.iter().flat_map(notices::marks);
+        let marks: Vec<_> = marks.filter(|mark| !known(mark)).collect();
+        self.marks.splice(..0, marks);
+    }
+
+    /// Leave the live end for older pages, none of them read.
+    #[cfg(test)]
+    pub(super) fn detach(&mut self, transcript: &mut Transcript) {
+        self.detached = Some(std::mem::take(transcript));
+    }
+
     /// Whether the rows on screen are older pages, not the live end.
     pub(super) fn is_detached(&self) -> bool {
         self.detached.is_some()
+    }
+
+    /// What the pages the live end was left without point to, while the rows on
+    /// screen are older ones.
+    pub(super) fn points(&self) -> &[Resource] {
+        match self.is_detached() {
+            true => &self.points,
+            false => &[],
+        }
+    }
+
+    /// The same of what they tell of the messages between sessions.
+    pub(super) fn marks(&self) -> &[Mark] {
+        match self.is_detached() {
+            true => &self.marks,
+            false => &[],
+        }
+    }
+
+    /// What was last said in the pages the live end was left without, while
+    /// the rows on screen are older ones.
+    pub(super) fn last_said(&self) -> Option<&str> {
+        self.last_said.as_deref().filter(|_| self.is_detached())
+    }
+
+    /// The live end, while the rows on screen are older pages.
+    pub(super) fn live(&self) -> Option<&Transcript> {
+        self.detached.as_ref()
     }
 
     pub(super) fn detached(&mut self) -> Option<&mut Transcript> {
@@ -392,8 +490,13 @@ fn checkpoint_rows(transcript: &Transcript, projected: usize) -> usize {
         .items
         .iter()
         .skip(projected)
-        .filter(|item| !matches!(item, Item::Notice { .. } | Item::CommandOutput { .. }))
+        .filter(|item| !is_local(item))
         .count()
+}
+
+/// Whether no message of the host keeps this row.
+fn is_local(item: &Item) -> bool {
+    matches!(item, Item::Notice { .. } | Item::CommandOutput { .. })
 }
 
 // Compare persisted fields only: streaming, running and tool duration are local.
@@ -412,6 +515,86 @@ fn same_row(old: &Item, new: &Item) -> bool {
     compare!(Shell, command, output, exit_code);
     compare!(Custom, kind, text, details);
     false
+}
+
+/// Which of the `new` rows each `old` one is: the most that match in order
+/// and, among equal ones, the latest.
+fn matches(old: &[&Item], new: &[Item]) -> Vec<Option<usize>> {
+    let mut found = vec![None; old.len()];
+    let (mut i, mut j) = (old.len(), new.len());
+    // Most often the whole end is the same, however long the turn was.
+    while i > 0 && j > 0 && same_row(old[i - 1], &new[j - 1]) {
+        (i, j) = (i - 1, j - 1);
+        found[i] = Some(j);
+    }
+    // The most matches among the first rows of what is left of each.
+    let mut most = vec![vec![0usize; j + 1]; i + 1];
+    for (i, row) in old[..i].iter().enumerate() {
+        for (j, candidate) in new[..j].iter().enumerate() {
+            most[i + 1][j + 1] = if same_row(row, candidate) {
+                most[i][j] + 1
+            } else {
+                most[i][j + 1].max(most[i + 1][j])
+            };
+        }
+    }
+    while i > 0 && j > 0 {
+        if same_row(old[i - 1], &new[j - 1]) {
+            (i, j) = (i - 1, j - 1);
+            found[i] = Some(j);
+        } else if most[i][j - 1] == most[i][j] {
+            j -= 1;
+        } else {
+            i -= 1;
+        }
+    }
+    found
+}
+
+/// Put the notices and commands' output of `old` among the `new` rows of the
+/// same conversation, each after the message it followed. One that followed a
+/// message older than the `new` ones goes with it; one that followed none
+/// stays first while the conversation is `whole`.
+fn keep_local(old: &[Item], new: &mut Vec<Item>, whole: bool) {
+    let rows: Vec<_> = old.iter().filter(|item| !is_local(item)).collect();
+    if rows.len() == old.len() {
+        return;
+    }
+    let found = matches(&rows, new);
+    // Where what came after the first `seen` rows goes.
+    let place = |seen: usize| {
+        if seen == 0 {
+            return whole.then_some(0);
+        }
+        if let Some(at) = found[seen - 1] {
+            return Some(at + 1);
+        }
+        // That message is gone or reads differently now: count back from the
+        // next one found, without passing the one found before.
+        let from = found[..seen]
+            .iter()
+            .rev()
+            .find_map(|at| at.map(|at| at + 1));
+        let (rest, end) = found[seen..]
+            .iter()
+            .enumerate()
+            .find_map(|(rest, at)| at.map(|at| (rest, at)))
+            .unwrap_or((rows.len() - seen, new.len()));
+        let at = end.saturating_sub(rest).max(from.unwrap_or(0));
+        (at > 0).then_some(at)
+    };
+    let mut seen = 0;
+    let mut local = Vec::new();
+    for item in old {
+        if !is_local(item) {
+            seen += 1;
+        } else if let Some(at) = place(seen) {
+            local.push((at, item.clone()));
+        }
+    }
+    for (at, item) in local.into_iter().rev() {
+        new.insert(at, item);
+    }
 }
 
 impl SessionView {
@@ -516,10 +699,10 @@ impl SessionView {
                 let mut snapshot = Transcript::default();
                 snapshot.load_messages(messages);
                 let mut rows = snapshot.items.iter();
-                self.transcript.items.iter().all(|old| {
-                    matches!(old, Item::Notice { .. } | Item::CommandOutput { .. })
-                        || rows.any(|new| same_row(old, new))
-                })
+                self.transcript
+                    .items
+                    .iter()
+                    .all(|old| is_local(old) || rows.any(|new| same_row(old, new)))
             }
             None => false,
         }
@@ -559,19 +742,19 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         // Agent notices and command output have no persisted counterpart.
-        // Keep them in the live suffix, including arrivals during either RPC.
-        let local = self
-            .transcript
-            .items
-            .drain(self.history.projected.min(self.transcript.items.len())..)
-            .filter(|item| matches!(item, Item::Notice { .. } | Item::CommandOutput { .. }))
-            .collect::<Vec<_>>();
+        // Keep them where they were, arrivals during either RPC at the end.
+        let old = std::mem::take(&mut self.transcript.items);
+        let whole = page.as_ref().is_none_or(|page| page.bounds.start == 0);
         let messages = page.as_ref().map_or(messages, |p| p.messages.as_slice());
         // A complete short response cannot distinguish a capable host from a legacy one.
         let count = messages.len();
         self.apply_messages(messages);
         self.install_history(page, Some(count), cx);
-        self.transcript.items.extend(local);
+        let items = &mut self.transcript.items;
+        keep_local(&old, items, whole);
+        // Those after the last message are of the live suffix.
+        let last = items.iter().rposition(|item| !is_local(item));
+        self.history.projected = last.map_or(0, |last| last + 1);
     }
 
     pub(super) fn install_history(
@@ -594,6 +777,9 @@ impl SessionView {
             self.history.projected = self.transcript.items.len();
         }
         self.history.checkpoint_total = Some(page.bounds.total);
+        if page.bounds.start > 0 {
+            self.title_from_file(cx);
+        }
         let needs_fragment = page.fragment.as_ref().is_some_and(|f| f.start.is_none());
         self.history.pages.push_back(page);
         if needs_fragment {

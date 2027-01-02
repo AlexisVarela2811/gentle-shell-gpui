@@ -80,12 +80,16 @@ pub(super) fn run_checks(choice: &Backend, words: &Words) -> Vec<Check> {
     backend::forget_paths();
     let label = choice.label();
     let launcher = gentle::launcher();
-    let shell_path = backend::gentle_shell_path(choice);
+    let shell_path = backend::own_shell(choice);
+    let managed = backend::managed_install(choice);
     let version = launcher.as_ref().ok().and_then(|l| l.version.clone());
-    let home = version
+    let home = managed
         .as_ref()
-        .and_then(|v| v.home_dir.as_ref())
-        .map(|dir| dir.to_string_lossy().into_owned());
+        .map(pi_rpc::ManagedInstall::agent_there)
+        .or_else(|| {
+            let dir = version.as_ref()?.home_dir.as_ref()?;
+            Some(dir.to_string_lossy().into_owned())
+        });
     backend::use_home(choice, home.as_deref());
     let read_json = |path: &str| {
         backend::read(choice, path).and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -113,25 +117,17 @@ pub(super) fn run_checks(choice: &Backend, words: &Words) -> Vec<Check> {
         .map(|id| {
             let (status, fix) = match id {
                 CheckId::Node => node(choice, &label, words),
-                CheckId::GentleShell => match (&version, &shell_path) {
-                    // WSL appends Windows' PATH: a Windows install answers, but
-                    // it isn't the distro's own.
-                    (_, Some(path)) if gentle_core::backend::is_windows_file(path) => (
-                        Status::Missing(format!("{} {label} ({path})", words.remote_windows_shell)),
-                        terminal(&npm_global("gentle-pi")),
-                    ),
-                    (Some(_), _) => match gentle::check_gentle_shell(&launcher, words) {
-                        (Status::Ok(found), _) => (Status::Ok(found), Fix::None),
-                        (status, _) => (status, terminal("gentle-shell upgrade")),
-                    },
-                    (None, _) => (
-                        Status::Missing(format!("{} {label}", words.remote_shell_missing)),
-                        terminal(&npm_global("gentle-pi")),
-                    ),
-                },
-                CheckId::Setup => {
-                    setup(choice, version.as_ref(), home.as_deref(), &settings, words)
+                CheckId::GentleShell => {
+                    gentle_shell(&launcher, shell_path.as_deref(), &label, words)
                 }
+                CheckId::Setup => setup(
+                    choice,
+                    managed.as_ref(),
+                    version.as_ref(),
+                    home.as_deref(),
+                    &settings,
+                    words,
+                ),
                 CheckId::Provider => {
                     let mut found = keys(agent_file("auth.json"), None);
                     found.extend(keys(agent_file("models.json"), Some("providers")));
@@ -176,6 +172,11 @@ pub(super) fn run_checks(choice: &Backend, words: &Words) -> Vec<Check> {
                 // Go builds Gentle AI on Windows itself; a backend's setup brings its own.
                 CheckId::Go => (Status::Ok(words.remote_go_not_needed.clone()), Fix::None),
             };
+            let (status, fix) = if managed.is_some() {
+                super::for_managed_install(id, status, fix, words)
+            } else {
+                (status, fix)
+            };
             let (title, summary, need) = meta(id);
             Check {
                 id,
@@ -184,6 +185,8 @@ pub(super) fn run_checks(choice: &Backend, words: &Words) -> Vec<Check> {
                 need,
                 status,
                 fix,
+                subscriptions: Vec::new(),
+                unchecked: None,
             }
         })
         .collect()
@@ -243,9 +246,42 @@ fn node(choice: &Backend, label: &str, words: &Words) -> (Status, Fix) {
     }
 }
 
-/// The launcher's setup marker in the backend's `~/.gentle-shell/config.json`.
+/// The backend's `gentle-shell`, at `path` on its login PATH.
+fn gentle_shell(
+    launcher: &Result<gentle::Launcher, String>,
+    path: Option<&str>,
+    label: &str,
+    words: &Words,
+) -> (Status, Fix) {
+    let launched = launcher.as_ref().ok();
+    let managed = launched.is_some_and(|l| l.spec.managed_by_gentle_ai());
+    match path {
+        // WSL appends Windows' PATH: a Windows install answers, but it isn't
+        // the distro's own.
+        Some(path) if gentle_core::backend::is_windows_file(path) => (
+            Status::Missing(format!("{} {label} ({path})", words.remote_windows_shell)),
+            terminal(&npm_global("gentle-pi")),
+        ),
+        _ if launched.is_some_and(|l| l.version.is_some()) => {
+            match gentle::check_gentle_shell(launcher, words) {
+                (Status::Ok(found), _) => (Status::Ok(found), Fix::None),
+                (status, _) => (status, terminal("gentle-shell upgrade")),
+            }
+        }
+        // There, but it doesn't answer: its own error.
+        _ if managed => gentle::check_gentle_shell(launcher, words),
+        _ => (
+            Status::Missing(format!("{} {label}", words.remote_shell_missing)),
+            terminal(&npm_global("gentle-pi")),
+        ),
+    }
+}
+
+/// The launcher's setup marker in the backend's `~/.gentle-shell/config.json`,
+/// or in the config of its `managed` install.
 fn setup(
     choice: &Backend,
+    managed: Option<&pi_rpc::ManagedInstall>,
     version: Option<&gentle::LauncherVersion>,
     home: Option<&str>,
     settings: &Value,
@@ -267,14 +303,17 @@ fn setup(
             )
         };
     }
-    let config = run(
-        choice,
-        "sh",
-        &[
-            "-c",
-            r#"cat "${GENTLE_SHELL_CONFIG:-$HOME/.gentle-shell/config.json}""#,
-        ],
-    )
+    let config = match managed {
+        Some(managed) => backend::read(choice, &managed.config_file_there()),
+        None => run(
+            choice,
+            "sh",
+            &[
+                "-c",
+                r#"cat "${GENTLE_SHELL_CONFIG:-$HOME/.gentle-shell/config.json}""#,
+            ],
+        ),
+    }
     .and_then(|text| serde_json::from_str::<Value>(&text).ok())
     .unwrap_or(Value::Null);
     match gentle::marker_state(&config, home, None, &version.gentle_shell) {
@@ -317,4 +356,71 @@ fn keys(value: Option<Value>, field: Option<&str>) -> Vec<String> {
         .as_object()
         .map(|o| o.keys().cloned().collect())
         .unwrap_or_default()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A managed launcher that prints no version is there and broken: its own
+    /// error shows, and gentle-ai repairs it.
+    #[test]
+    fn a_managed_launcher_without_a_version_shows_its_own_error() {
+        let words = Words::english();
+        let managed = backend::managed_at("/i");
+        let launch = ["sh", "-c", "echo 'Error: broken install' >&2; exit 1"].map(str::to_string);
+        let launcher = Ok(gentle::Launcher {
+            spec: pi_rpc::remote_backend(&launch, Some(&managed), None, &[], |_| None).unwrap(),
+            version: None,
+        });
+        let (status, fix) = gentle_shell(&launcher, Some("/bin/gentle-shell"), "WSL", &words);
+        assert!(
+            matches!(&status, Status::Failed(why)
+                if why.contains("/i/bin/gentle-shell") && why.contains("broken install")),
+            "{status:?}"
+        );
+        let (_, fix) = super::super::for_managed_install(CheckId::GentleShell, status, fix, &words);
+        assert_eq!(fix, terminal("gentle-ai"));
+
+        // Any other launcher is still installed with npm.
+        let launcher = Ok(gentle::Launcher {
+            spec: pi_rpc::remote_backend(&launch, None, None, &[], |_| None).unwrap(),
+            version: None,
+        });
+        let (status, fix) = gentle_shell(&launcher, Some("/bin/gentle-shell"), "WSL", &words);
+        assert!(matches!(status, Status::Missing(_)), "{status:?}");
+        assert_eq!(fix, terminal(&npm_global("gentle-pi")));
+    }
+
+    #[test]
+    fn a_managed_installs_setup_marker_is_in_its_own_config() {
+        let words = Words::english();
+        let root = std::env::temp_dir().join(format!("gpui-managed-marker-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let managed = backend::managed_at(root.to_str().unwrap());
+        let home = managed.agent_there();
+        std::fs::write(
+            root.join("config").join("gentle-shell.json"),
+            serde_json::json!({
+                "provisioned": { &home: { "gentleAi": "4.3.1", "gentlePi": "5.0.0", "at": "2026-12-01T00:00:00Z" } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // `env` runs what follows it: this computer, reached by a command.
+        let choice = Backend::Command {
+            prefix: vec!["env".into()],
+        };
+        let version = gentle::parse_launcher_version("gentle-shell 5.0.0\npi 1.5.0\n");
+        let found = setup(
+            &choice,
+            Some(&managed),
+            version.as_ref(),
+            Some(&home),
+            &Value::Null,
+            &words,
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(matches!(found, (Status::Ok(_), Fix::None)), "{found:?}");
+    }
 }
