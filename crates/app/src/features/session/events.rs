@@ -296,6 +296,7 @@ impl SessionView {
             // A stopped turn needs no alert: the user just stopped it.
             if event["aborted"] != true {
                 self.identity.finished();
+                self.wait_to_offer(window, cx);
                 cx.emit(SessionEvent::Activity);
                 let active = window.is_window_active();
                 crate::features::alerts::fire(

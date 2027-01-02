@@ -868,6 +868,14 @@ App paths: `dirs::data_dir()/gentle-shell-gpui/` (on macOS, `~/Library/Applicati
 
 ## Other integrations
 
+### GitHub star invitation
+
+After six composer prompts across launches, the desktop app can offer a GitHub action below the latest finished reply in a local chat. It waits for 30 seconds of inactivity in the focused pane, with an empty composer and the conversation scrolled to the end. The invitation is a view-only row, not part of the conversation sent to the agent.
+
+**Star all 4 repos** uses the local GitHub CLI account on github.com. Only a click runs `gh api --method PUT` for the four displayed repositories under `Gentleman-Programming`: `gentle-shell`, `gentle-ai`, `engram`, and `gentle-shell-gpui`. Already-starred repositories stay starred. If a request fails, check your GitHub CLI sign-in and permissions. Retry targets only the remaining repositories.
+
+The invitation appears at most once per app launch. **Don’t ask again** and a successful batch save the dismissal in `githubStarPrompt` in desktop settings, separate from the terminal’s star prompt. No GitHub credentials are stored by the invitation.
+
 ### Provider sign-in (`crates/pi-rpc/src/login.rs`)
 
 Pi has no RPC login command. `LoginHelper::spawn(spec, homes, harness)` writes `login-helper.mjs` (embedded with `include_str!`) to the temp directory as `gentle-shell-gpui-login-<version>.mjs` and runs it with Node: the one from the self-contained or managed install (`spec.bundled`) or `resolve_node`. Arguments: the script, the Pi package (`pi_package`) and, when the launch knows it, the gentle-pi package (`gentle_pi_root`); environment: `PI_CODING_AGENT_DIR=<agent>` and the combined PATH. The helper uses Pi's `ModelRuntime.login` and writes `auth.json` itself. Its `providers` list passes on each provider's `baseUrl` from the runtime, which is how the dialog knows where its requests go.

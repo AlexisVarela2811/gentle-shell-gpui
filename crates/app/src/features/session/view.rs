@@ -1026,6 +1026,8 @@ impl SessionView {
             if idle_tail && self.live.relay.is_none() {
                 tail.push(Tail::Between(count));
             }
+        } else if let Some(offer) = self.star_offer() {
+            tail.push(Tail::Star(offer));
         }
         tail
     }
@@ -2871,6 +2873,7 @@ impl SessionView {
                     div().w_full().px_3().py_2().child(indicator),
                 )
             }
+            Row::Tail(Tail::Star(offer)) => self.star_row(offer, cx).into_any_element(),
             // The column's bottom padding.
             Row::Footer => return div().h(rems(32. / 16.)).into_any_element(),
         };
@@ -3066,6 +3069,7 @@ impl Render for SessionView {
                         // A wheel or trackpad scroll takes over from a glide and
                         // shows the rail's thumb.
                         .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                            this.star_activity(window, cx);
                             this.on_user_scroll(cx);
                             this.page_on_scroll(
                                 event.delta.pixel_delta(window.line_height()).y,
@@ -3289,7 +3293,13 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::delete_to_line_end))
             .on_action(cx.listener(Self::clear_composer))
             .capture_action(cx.listener(Self::copy_selection))
-            .capture_key_down(cx.listener(Self::on_dialog_key))
+            .capture_any_mouse_down(
+                cx.listener(|this, _, window, cx| this.star_activity(window, cx)),
+            )
+            .capture_key_down(cx.listener(|this, event, window, cx| {
+                this.star_activity(window, cx);
+                this.on_dialog_key(event, window, cx)
+            }))
             .capture_key_down(cx.listener(Self::on_voice_key_repeat))
             .capture_key_up(cx.listener(Self::on_key_up))
             .relative()

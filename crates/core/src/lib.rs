@@ -84,6 +84,7 @@ pub mod session_title;
 pub mod sessions;
 pub mod setup;
 pub mod skill_source;
+pub mod star_prompt;
 pub mod system_open;
 pub mod tab_attention;
 pub mod terminal_drop;

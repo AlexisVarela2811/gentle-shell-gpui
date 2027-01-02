@@ -24,6 +24,7 @@ pub(super) enum Tail {
     Pending(usize),
     /// "Working…" between tool calls, at this item count.
     Between(usize),
+    Star(gentle_core::star_prompt::Offer),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

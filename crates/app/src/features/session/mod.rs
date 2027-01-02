@@ -55,6 +55,7 @@ pub(crate) mod message;
 mod reads;
 mod rpc;
 mod sleep;
+pub(crate) mod star_prompt;
 mod state;
 mod submit;
 pub mod thinking_view;
@@ -343,6 +344,7 @@ pub struct SessionView {
     /// attachment's first one.
     remote_shown: Option<(usize, u64)>,
     composer: Entity<TextareaState>,
+    star_prompt: star_prompt::Prompt,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
     /// The draft region voice owns while recording: the live partial text,
@@ -574,6 +576,7 @@ impl SessionView {
                         // Measured before `sync_tokens`: its renumbering is
                         // the app's rewrite, not typing.
                         let edited_len = this.composer.read(cx).value().len();
+                        this.star_activity(window, cx);
                         this.sync_tokens(window, cx);
                         this.voice_provisional_check(cx);
                         this.blow_kiss(edited_len, cx);
@@ -727,6 +730,7 @@ impl SessionView {
             end_remote: false,
             remote_shown: None,
             composer,
+            star_prompt: Default::default(),
             composer_focused: false,
             voice_provisional: Default::default(),
             voice_send_pending: false,

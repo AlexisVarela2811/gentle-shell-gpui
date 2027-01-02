@@ -105,7 +105,7 @@ fn pane_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestCon
 
 /// The same tab in a window with the app's root, so a warning it raises is
 /// shown (and can be counted): [`warnings`].
-fn rooted_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+pub(super) fn rooted_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
@@ -10142,4 +10142,87 @@ fn a_turn_at_work_is_one_line_whose_title_moves_on(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "run-line:4"));
     assert!(drawn(cx, "step-row:Read:src/list.rs"));
     assert!(!drawn(cx, "working-indicator"));
+}
+
+#[gpui::test]
+fn star_prompt_waits_for_idle_and_dismisses_without_changing_the_reply(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use std::time::Duration;
+
+    let file = std::env::temp_dir().join(format!("gs-star-{}.json", std::process::id()));
+    std::fs::write(&file, r#"{"unrelated":true}"#).unwrap();
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        super::star_prompt::init_at(file.clone(), cx);
+        window.activate_window();
+        view.focus_composer(window, cx);
+        for _ in 0..6 {
+            view.star_prompt_sent(cx);
+        }
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("Finished".into())],
+            streaming: false,
+            error: None,
+        });
+        view.handle_batch(
+            [pi_rpc::Incoming::Event(json!({"type":"agent_settled"}))],
+            window,
+            cx,
+        );
+    });
+    assert!(!drawn(cx, "star-repos"));
+    cx.executor().advance_clock(Duration::from_secs(29));
+    cx.simulate_keystrokes("left");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    assert!(!drawn(cx, "star-repos"));
+    cx.executor().advance_clock(Duration::from_secs(28));
+    assert!(drawn(cx, "star-repos"));
+    click(cx, "dismiss-star-prompt");
+    assert!(!drawn(cx, "star-repos"));
+    view.read_with(cx, |view, _| assert_eq!(view.transcript.items.len(), 1));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["githubStarPrompt"]["dismissed"], true);
+    assert_eq!(saved["unrelated"], true);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[gpui::test]
+fn star_prompt_cannot_follow_a_different_conversation(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use std::time::Duration;
+
+    let file = std::env::temp_dir().join(format!("gs-star-switch-{}.json", std::process::id()));
+    std::fs::write(&file, "{}").unwrap();
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        super::star_prompt::init_at(file.clone(), cx);
+        window.activate_window();
+        view.focus_composer(window, cx);
+        for _ in 0..6 {
+            view.star_prompt_sent(cx);
+        }
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("Finished".into())],
+            streaming: false,
+            error: None,
+        });
+        view.apply_state(&json!({"sessionId":"initial"}));
+        view.wait_to_offer(window, cx);
+        view.apply_state(&json!({"sessionId":"second"}));
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(31));
+    assert!(!drawn(cx, "star-repos"));
+
+    view.update_in(cx, |view, window, cx| view.wait_to_offer(window, cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(31));
+    assert!(drawn(cx, "star-repos"));
+
+    view.update(cx, |view, cx| {
+        view.apply_state(&json!({"sessionId":"third"}));
+        cx.notify();
+    });
+    assert!(!drawn(cx, "star-repos"));
+    std::fs::remove_file(file).unwrap();
 }
