@@ -9316,8 +9316,23 @@ fn free_port() -> u16 {
     let start = ((std::process::id() + call * 101) % 10_000) as u16;
     (0..10_000)
         .map(|step| 20_000 + (start + step * 7) % 10_000)
-        .find(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_err())
+        .find(|port| !in_use(*port) && std::net::TcpStream::connect(("127.0.0.1", *port)).is_err())
         .expect("a free port")
+}
+
+/// Whether Linux has `port` taken. A container can listen on it and still
+/// refuse a connection from loopback. Only reads: a listener opened to try the
+/// port could live on in a child that another test is forking.
+fn in_use(port: u16) -> bool {
+    let end = format!(":{port:04X}");
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|table| {
+        std::fs::read_to_string(table).is_ok_and(|table| {
+            let mut local = table
+                .lines()
+                .filter_map(|line| line.split_whitespace().nth(1));
+            local.any(|address| address.ends_with(&end))
+        })
+    })
 }
 
 /// Pair `identity` with `link` on its own thread: the code the device shows

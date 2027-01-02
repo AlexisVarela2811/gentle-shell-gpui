@@ -224,9 +224,10 @@ pub fn here_only(machine: &str, cx: &App) -> String {
 /// 20000-29999, which no system hands out for port 0 (the ephemeral ranges
 /// start at 32768 or 49152), so tests that bind port 0 in parallel can't
 /// take it between this choice and the host's listen. A port counts as free
-/// when nothing answers on it: probing by binding would leave a listening
-/// socket that a child another test is forking can hold on to until it
-/// execs, and the host's listen would then fail.
+/// when nothing answers on it and Linux doesn't have it taken (a container can
+/// listen on it and still refuse a connection from loopback): probing by
+/// binding would leave a listening socket that a child another test is forking
+/// can hold on to until it execs, and the host's listen would then fail.
 #[cfg(test)]
 pub(crate) fn test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
@@ -236,10 +237,24 @@ pub(crate) fn test_port() -> u16 {
         .map(|_| 20_000 + (start + NEXT.fetch_add(1, Ordering::SeqCst)) % 10_000)
         .find(|port| {
             let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, *port));
-            std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(200))
-                .is_err()
+            let wait = std::time::Duration::from_millis(200);
+            !in_use(*port) && std::net::TcpStream::connect_timeout(&address, wait).is_err()
         })
         .expect("a free port in 20000-29999")
+}
+
+/// Whether Linux has `port` taken, whoever it answers.
+#[cfg(test)]
+fn in_use(port: u16) -> bool {
+    let end = format!(":{port:04X}");
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|table| {
+        std::fs::read_to_string(table).is_ok_and(|table| {
+            let mut local = table
+                .lines()
+                .filter_map(|line| line.split_whitespace().nth(1));
+            local.any(|address| address.ends_with(&end))
+        })
+    })
 }
 
 /// Key of the app's `settings.json`.
